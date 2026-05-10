@@ -429,15 +429,12 @@ export class Leaderboard {
       tiers[Math.max(0, tierIdx)].players.push(entry);
     });
 
-    embed.setDescription(
-      `Tier cutoffs by ordinal percentile (raw, no decay applied). ` +
-        `Players with σ > ${PROVISIONAL_SIGMA} are counted as **Provisional**.`,
-    );
-
     for (const tier of tiers) {
       embed.addFields({
         name: `${tier.emoji} Tier ${tier.label} (${tier.players.length})`,
-        value: formatTierPlayers(tier.players),
+        // Trailing zero-width space gives Discord a blank line so the next
+        // tier doesn't sit flush against this one.
+        value: `${formatTierPlayers(tier.players)}\n​`,
         inline: false,
       });
     }
