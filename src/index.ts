@@ -97,6 +97,13 @@ class QueueBot {
         displayName: 'gCTF - Grenade Capture the Flag',
         queues: [
           {
+            id: 'gctf_1v1',
+            displayName: 'gCTF 1v1',
+            mapPool: ['ctf4_old', 'ctf3', 'ctf_blanyon', 'ctf_tantum'],
+            playerCount: 2,
+            matchmakingAlgorithm: MatchmakingAlgorithm.RANDOM_TEAMS,
+          },
+          {
             id: 'gctf_2v2',
             displayName: 'gCTF 2v2',
             mapPool: [
