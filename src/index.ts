@@ -6,6 +6,7 @@ import { StartupResetService } from './services/startup_reset';
 import { Mutex } from './utils/mutex';
 import { GamemodeConfig } from './types';
 import { deployCommands } from './commands/deploy';
+import { handleExportCommand } from './commands/export';
 import { MatchmakingAlgorithm } from './services/matchmaking';
 
 class QueueBot {
@@ -245,6 +246,32 @@ class QueueBot {
   private async handleSlashCommand(interaction: ChatInputCommandInteraction): Promise<void> {
     try {
       const { commandName, channelId } = interaction;
+
+      if (commandName === 'export_matches' || commandName === 'export_players') {
+        let targetGamemode = null;
+        for (const gamemode of this.gamemodes.values()) {
+          if (gamemode.getLeaderboardChannelId() === channelId) {
+            targetGamemode = gamemode;
+            break;
+          }
+        }
+
+        if (!targetGamemode) {
+          await interaction.reply({
+            content: 'This command can only be used in a leaderboard channel.',
+            ephemeral: true,
+          });
+          return;
+        }
+
+        if (!this.guild) {
+          await interaction.reply({ content: 'Guild is not ready yet.', ephemeral: true });
+          return;
+        }
+
+        await handleExportCommand(interaction, targetGamemode.getId(), this.guild);
+        return;
+      }
 
       if (
         commandName === 'queue_disable' ||

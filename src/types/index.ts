@@ -1,6 +1,7 @@
 export interface IPlayer {
   discordId: string;
   username: string;
+  displayName?: string;
   currentQueues: string[];
   currentMatch: string | null;
 }

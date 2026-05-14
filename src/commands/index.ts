@@ -1,4 +1,5 @@
 import { SlashCommandBuilder, PermissionFlagsBits } from 'discord.js';
+import { exportCommands } from './export';
 
 // Simple array of command data for deployment
 export const commands = [
@@ -41,4 +42,6 @@ export const commands = [
     .setDescription('Remove a map from the queue map pool (Admin only)')
     .addStringOption((option) => option.setName('map').setDescription('The map name to remove').setRequired(true))
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  ...exportCommands,
 ];

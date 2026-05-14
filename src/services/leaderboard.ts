@@ -102,6 +102,10 @@ export class Leaderboard {
     this.gamemodeDisplayName = gamemodeDisplayName;
   }
 
+  getLeaderboardChannelId(): string | null {
+    return this.leaderboardChannel?.id ?? null;
+  }
+
   async initialize(category: CategoryChannel): Promise<void> {
     try {
       const channelName = `${this.gamemodeId}-leaderboard`;

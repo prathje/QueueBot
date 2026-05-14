@@ -277,6 +277,10 @@ export class Gamemode {
     return this.ratingService;
   }
 
+  getLeaderboardChannelId(): string | null {
+    return this.leaderboardService.getLeaderboardChannelId();
+  }
+
   async resetRating(): Promise<void> {
     console.log(`Resetting ratings for gamemode: ${this.config.displayName}`);
     await this.ratingService.resetRatings();
