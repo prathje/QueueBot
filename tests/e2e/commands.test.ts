@@ -1,5 +1,5 @@
 import { EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
-import { CLOSE_DELAY_MS, MESSAGE_UPDATE_MS, fields, joinQueue, startMatch, vote } from './helpers';
+import { CLOSE_DELAY_MS, MESSAGE_UPDATE_MS, RunningMatch, fields, joinQueue, startMatch, vote } from './helpers';
 
 const FOUR = ['alice', 'bob', 'carol', 'dave'];
 
@@ -231,18 +231,74 @@ describe('slash commands', () => {
         );
       });
 
-      // BUG (queue.ts addSinglePlayerProgrammatically): auto-join does not check whether the queue is disabled, so
-      // players end up waiting in a queue that will never produce a match.
-      it.failing('does not auto-join players into a disabled queue', async () => {
-        const match = await startMatch(world, 'duel-2v2', FOUR);
-        await vote(match, [match.red[0], match.red[1], match.blue[0]], 'Red Wins');
-        await world.advance(MESSAGE_UPDATE_MS);
-        await match.players[0].clickIn(match.channel, 'Auto-join');
-        await admin.slash('queue_disable', { in: queue });
+      describe('auto-join after a match, with the queue disabled meanwhile', () => {
+        const REFUSED =
+          'The **Duel 2v2** queue is currently disabled, so you were not put back into it automatically. ' +
+          'Please join again once it is enabled.';
+        const refusals = (player: ScriptedPlayer) =>
+          player
+            .dms()
+            .map((message) => message.content)
+            .filter((content) => content.includes('disabled'));
+        let match: RunningMatch;
 
-        await world.advance(CLOSE_DELAY_MS);
+        beforeEach(async () => {
+          match = await startMatch(world, 'duel-2v2', FOUR);
+          await vote(match, [match.red[0], match.red[1], match.blue[0]], 'Red Wins');
+          await world.advance(MESSAGE_UPDATE_MS);
+          await match.players[0].clickIn(match.channel, 'Auto-join');
+          await match.players[1].clickIn(match.channel, 'Auto-join');
+          await admin.slash('queue_disable', { in: queue });
+        });
 
-        expect(world.playerDoc(match.players[0])?.currentQueues).toEqual([]);
+        // Auto-join used not to check whether the queue is disabled, so players ended up waiting in a queue that
+        // never produces a match.
+        it('does not auto-join players into a disabled queue', async () => {
+          await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
+
+          expect(world.playerDoc(match.players[0])?.currentQueues).toEqual([]);
+          expect(world.playerDoc(match.players[1])?.currentQueues).toEqual([]);
+          expect(world.matches({ matchId: match.id })[0].state).toBe('closed');
+          expect(fields(queue.history[0])).toEqual({ Status: '🚫 **Queue Disabled**', Algorithm: 'fair teams' });
+        });
+
+        it('tells the players who asked for it by DM, and nobody else', async () => {
+          await world.advance(CLOSE_DELAY_MS);
+
+          expect(refusals(match.players[0])).toEqual([REFUSED]);
+          expect(refusals(match.players[1])).toEqual([REFUSED]);
+          expect(refusals(match.players[2])).toEqual([]);
+          expect(refusals(match.players[3])).toEqual([]);
+        });
+
+        it('still closes the match when a player cannot be DMed', async () => {
+          match.players[0].user.dmsOpen = false;
+
+          await world.advance(CLOSE_DELAY_MS);
+
+          expect(world.playerDoc(match.players[0])).toMatchObject({ currentQueues: [], currentMatch: null });
+          expect(refusals(match.players[1])).toEqual([REFUSED]);
+        });
+
+        it('auto-joins again when the queue was enabled before the match closed', async () => {
+          await admin.slash('queue_enable', { in: queue });
+
+          await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
+
+          expect(world.playerDoc(match.players[0])?.currentQueues).toEqual(['duel_2v2']);
+          expect(refusals(match.players[0])).toEqual([]);
+          expect(fields(queue.history[0])['Players in Queue']).toBe('2/4');
+        });
+
+        it('lets the refused players join by hand once the queue is enabled', async () => {
+          await world.advance(CLOSE_DELAY_MS);
+          await admin.slash('queue_enable', { in: queue });
+          await world.advance(MESSAGE_UPDATE_MS);
+
+          const reply = await match.players[0].clickIn(queue, 'Join Queue');
+
+          expect(reply.content).toBe('You joined the Duel 2v2 queue!');
+        });
       });
     });
 

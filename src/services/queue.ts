@@ -419,6 +419,12 @@ export class Queue {
 
   private async addSinglePlayerProgrammatically(playerId: string): Promise<boolean> {
     try {
+      // A disabled queue never produces a match, so nobody may end up waiting in it.
+      if (this.disabled) {
+        console.log(`Player ${playerId} tried to auto-join queue ${this.config.id} but it is disabled`);
+        return false;
+      }
+
       // Check if player is already in a match
       if (this.playerService.isPlayerInMatch(playerId)) {
         console.log(`Player ${playerId} tried to auto-join queue but is in match`);
@@ -448,8 +454,17 @@ export class Queue {
 
     console.log(`Processing batch autojoin for ${playerIds.length} players in queue ${this.config.id}`);
 
+    // The players who are not put back because the queue is disabled (it can also get disabled part-way through).
+    const refusedByDisabledQueue: string[] = [];
+
     // Add players one by one in shuffled order
     for (const playerId of playerIds) {
+      if (this.disabled) {
+        refusedByDisabledQueue.push(playerId);
+        failed.push(playerId);
+        continue;
+      }
+
       const success = await this.addSinglePlayerProgrammatically(playerId);
       if (success) {
         successful.push(playerId);
@@ -468,7 +483,40 @@ export class Queue {
       );
     }
 
+    if (refusedByDisabledQueue.length > 0) {
+      console.log(
+        `Queue ${this.config.id} is disabled: ${refusedByDisabledQueue.length} players were not auto-joined ` +
+          `(${refusedByDisabledQueue.join(', ')})`,
+      );
+      await this.notifyPlayersOfRefusedAutojoin(refusedByDisabledQueue);
+    }
+
     return { successful, failed };
+  }
+
+  /**
+   * Best effort: tells players who asked to be put back into this queue that it did not happen because the queue is
+   * disabled - their match channel, where they clicked auto-join, is already gone. Never throws.
+   */
+  private async notifyPlayersOfRefusedAutojoin(playerIds: string[]): Promise<void> {
+    const message =
+      `The **${this.config.displayName}** queue is currently disabled, so you were not put back into it ` +
+      `automatically. Please join again once it is enabled.`;
+
+    await Promise.all(
+      playerIds.map(async (playerId) => {
+        try {
+          const user = await this.client.users.fetch(playerId);
+          await user.send({ content: message });
+        } catch (dmError) {
+          // DMs may be disabled or the user unreachable.
+          console.error(
+            `Could not tell player ${playerId} that the auto-join into queue ${this.config.id} was refused:`,
+            dmError instanceof Error ? dmError.message : String(dmError),
+          );
+        }
+      }),
+    );
   }
 
   async checkForMatch(): Promise<void> {
