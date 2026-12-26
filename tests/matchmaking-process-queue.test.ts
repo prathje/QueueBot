@@ -549,23 +549,9 @@ describe('MatchmakingService.processQueue', () => {
       expect([...sizes].sort()).toEqual([`${small}v${large}`, `${large}v${small}`].sort());
     });
 
-    test('with 3 players the first selected player is always on the two-player team', async () => {
-      queued('a', 'b', 'c');
-      seedRating('a', 30);
-      seedRating('b', 16);
-      seedRating('c', 14);
-
-      const match = (await service.processQueue(
-        makeQueue({ playerCount: 3, matchmakingAlgorithm: MatchmakingAlgorithm.FAIR_TEAMS }),
-      ))!;
-
-      // Of the two splits that keep a on the larger team, a+c vs b is the less uneven one.
-      expect(split(match)).toEqual([['a', 'c'], ['b']]);
-    });
-
-    // Bug: for odd player counts the first selected player is pinned to the larger team, so the even split
-    // a (30) vs b+c (16+14) is never considered.
-    it.failing('with 3 players the fairest split is found even if it leaves the first player alone', async () => {
+    // For odd player counts every split is evaluated, also those that leave the first selected player on the smaller
+    // team: here the even split a (30) vs b+c (16+14).
+    it('with 3 players the fairest split is found even if it leaves the first player alone', async () => {
       queued('a', 'b', 'c');
       seedRating('a', 30);
       seedRating('b', 16);

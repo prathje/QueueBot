@@ -122,11 +122,16 @@ export class MatchmakingService {
     // This avoids duplicate combinations that are just team swaps
     const firstPlayer = players[0];
     const remainingPlayers = players.slice(1);
-    const remainingCombinations = generateCombinations(remainingPlayers, teamSize - 1);
+    const candidateTeams = generateCombinations(remainingPlayers, teamSize - 1).map((rest) => [firstPlayer, ...rest]);
+
+    // With an odd number of players the teams differ in size, and the above only covers the splits that have the
+    // first player on the larger team. The splits that have them on the smaller one are no team swaps of those.
+    if (players.length % 2 === 1) {
+      candidateTeams.push(...generateCombinations(remainingPlayers, teamSize));
+    }
 
     // Calculate rating differences for each combination
-    for (const remainingTeam1 of remainingCombinations) {
-      const team1 = [firstPlayer, ...remainingTeam1];
+    for (const team1 of candidateTeams) {
       const team2 = players.filter((player) => !team1.includes(player));
 
       const team1Ratings = team1.map((playerId) => playerRatings.get(playerId)!);
