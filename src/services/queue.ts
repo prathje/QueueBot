@@ -40,6 +40,8 @@ export class Queue {
   private disabled: boolean = false;
   /** Set first thing in shutdown(): from then on nobody joins this queue and it creates no more matches. */
   private shuttingDown: boolean = false;
+  /** Per user: the LFG role updates of this queue that are running or waiting, see runRoleUpdate. */
+  private roleUpdates: Map<string, Promise<void>> = new Map();
   private pingRole: string | null = null;
 
   constructor(
@@ -223,6 +225,8 @@ export class Queue {
 
       // Map customId → handler. Match BEFORE acking so we don't defer on buttons that aren't ours.
       let handler: (() => Promise<void>) | null = null;
+      // The LFG buttons do not touch the queue: they must not wait for joins and leaves, nor hold those up.
+      let isRoleUpdate = false;
       if (customId === `join_queue_${this.config.id}`) {
         handler = () => this.handleJoinQueue(interaction);
       } else if (customId === `leave_queue_${this.config.id}`) {
@@ -231,8 +235,10 @@ export class Queue {
         handler = () => this.handleRefreshQueue(interaction);
       } else if (customId === `ping_role_add_${this.config.id}`) {
         handler = () => this.handlePingRoleAdd(interaction);
+        isRoleUpdate = true;
       } else if (customId === `ping_role_remove_${this.config.id}`) {
         handler = () => this.handlePingRoleRemove(interaction);
+        isRoleUpdate = true;
       }
       if (!handler) return;
 
@@ -246,7 +252,11 @@ export class Queue {
       }
 
       try {
-        await m.runExclusive(handler);
+        if (isRoleUpdate) {
+          await this.runRoleUpdate(interaction.user.id, handler);
+        } else {
+          await m.runExclusive(handler);
+        }
       } catch (error) {
         // The handlers catch their own errors; this only keeps a bug in one of them from becoming an unhandled
         // rejection of the event listener.
@@ -255,6 +265,27 @@ export class Queue {
     };
 
     this.client.on('interactionCreate', this.interactionListener);
+  }
+
+  /**
+   * Runs an LFG role handler outside the queue's mutex, so that a slow role update (Discord being slow or rate
+   * limiting the role endpoint) does not keep anybody from joining or leaving. The clicks of one user still run
+   * one after the other: a double click must see the role the first click has set.
+   */
+  private async runRoleUpdate(userId: string, handler: () => Promise<void>): Promise<void> {
+    const previous = this.roleUpdates.get(userId) ?? Promise.resolve();
+    const current = previous.then(handler);
+    // The chain itself never rejects, so that one failed update does not fail the clicks queued behind it.
+    const settled = current.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.roleUpdates.set(userId, settled);
+    try {
+      await current;
+    } finally {
+      if (this.roleUpdates.get(userId) === settled) this.roleUpdates.delete(userId);
+    }
   }
 
   private cleanupInteractionHandlers(): void {

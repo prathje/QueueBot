@@ -752,10 +752,10 @@ describe('griefing', () => {
       expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
   });
 
-  // EXPLOIT (queue.ts setupInteractionHandlers): the LFG role buttons run under the same mutex as join and leave.
-  // While one role update is in flight (slow Discord, or the role endpoint rate limited by someone toggling the
-  // role), nobody can join or leave that queue.
-  it.failing('a slow LFG role update for one player does not hold up the others joining the queue', async () => {
+  // The LFG role buttons run outside the mutex of join and leave (queue.ts setupInteractionHandlers): while one role
+  // update is in flight (slow Discord, or the role endpoint rate limited by someone toggling the role), the others
+  // can still join and leave that queue.
+  it('a slow LFG role update for one player does not hold up the others joining the queue', async () => {
     const [eve, alice] = world.players('eve', 'alice');
     const gate = world.discord.pause('member.roles.add');
     const toggle = eve.tryClickIn(duel, 'Enable LFG');
@@ -768,6 +768,25 @@ describe('griefing', () => {
     await Promise.all([toggle, join]);
 
     expect(queuedMeanwhile).toEqual(['duel_1v1']);
+  });
+
+  it('a double click on the LFG button is answered click by click and gives the role once', async () => {
+    const eve = world.player('eve');
+    const gate = world.discord.pause('member.roles.add');
+    const first = eve.tryClickIn(duel, 'Enable LFG');
+    await gate.reached;
+    const second = eve.tryClickIn(duel, 'Enable LFG');
+    await world.settle();
+    gate.release();
+
+    const replies = await Promise.all([first, second]);
+
+    expect(replies.map((reply) => reply.content)).toEqual([
+      '🚀 Notifications Enabled!',
+      'You already have LFG notifications enabled!',
+    ]);
+    expect([...eve.member!.roles.cache.values()].filter((role: any) => role.name === 'duel-lfg')).toHaveLength(1);
+    expectNoErrors(...replies);
   });
 
   // DESIGN GAP (no cooldown anywhere): two colluding accounts ready up, vote to cancel and auto-join in a loop. Every
