@@ -1,15 +1,18 @@
 import { ChannelType, OverwriteType } from 'discord.js';
 import { EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
 import {
+  CANCEL_COOLDOWN_MS,
   CLOSE_DELAY_MS,
   MESSAGE_UPDATE_MS,
   READY_TIMEOUT_MS,
   RunningMatch,
   VOTE_TIMEOUT_MS,
+  cancelCooldownRefusal,
   fields,
   findMatch,
   joinQueue,
   matchOf,
+  penaltyOf,
   readyUp,
   staleClick,
   startMatch,
@@ -526,7 +529,9 @@ describe('2v2 match', () => {
   });
 
   describe('cancellation', () => {
-    async function expectCancelled(match: RunningMatch, reason: string): Promise<void> {
+    /** `cooldown`: the players have to wait a minute (from the cancellation) before they can queue again. */
+    async function expectCancelled(match: RunningMatch, reason: string, cooldown: boolean = false): Promise<void> {
+      const cancelledAt = Date.now();
       expect(match.doc()).toMatchObject({ state: 'cancelled', outcome: 'cancelled', winningTeam: null });
       expect(match.channel.latest?.content).toBe(`❌ **Match cancelled:** ${reason}`);
       expect(match.channel.latest?.embed?.description).toBe(
@@ -549,6 +554,16 @@ describe('2v2 match', () => {
       expect(world.ratings()).toEqual([]);
       expect(fields(world.channel('duel-leaderboard').history[0])).toEqual({});
       expect(fields(queue.history[0])['Players in Queue']).toBe('0/4');
+      if (cooldown) {
+        // A minute from the cancellation, which (for the vote timeout) was at most two seconds before this check.
+        const until = penaltyOf(world, match.players[0]).blockedUntil!;
+        expect(until).toBeLessThanOrEqual(cancelledAt + CANCEL_COOLDOWN_MS);
+        expect(until).toBeGreaterThan(cancelledAt + CANCEL_COOLDOWN_MS - 2 * MESSAGE_UPDATE_MS);
+        for (const player of match.players) {
+          expect((await player.clickIn(queue, 'Join Queue')).content).toBe(cancelCooldownRefusal(until));
+        }
+        await world.advance(until - Date.now());
+      }
       expect((await match.players[0].clickIn(queue, 'Join Queue')).content).toBe('You joined the Duel 2v2 queue!');
       expect(world.logs.error).toEqual([]);
     }
@@ -582,7 +597,7 @@ describe('2v2 match', () => {
       const reply = await match.players[2].clickIn(match.channel, 'Cancel Match');
 
       expect(reply.content).toBe('You voted for Cancel!');
-      await expectCancelled(match, 'Match cancelled by player vote');
+      await expectCancelled(match, 'Match cancelled by player vote', true);
     });
 
     it('cancels a started match that has no result after two hours', async () => {
@@ -594,7 +609,7 @@ describe('2v2 match', () => {
       expect(match.doc().state).toBe('in_progress');
       await world.advance(2 * MESSAGE_UPDATE_MS);
 
-      await expectCancelled(match, 'Vote timeout exceeded');
+      await expectCancelled(match, 'Vote timeout exceeded', true);
     });
 
     it('does not cancel a started match at the ready timeout', async () => {
@@ -606,15 +621,21 @@ describe('2v2 match', () => {
       expect(match.channel.deleted).toBe(false);
     });
 
-    it('offers auto-join after a cancelled match too', async () => {
+    it('offers auto-join after a cancelled match too, but the cooldown keeps it from putting the player back', async () => {
       const match = await startMatch(world, 'duel-2v2', FOUR);
       await vote(match, match.players.slice(0, 3), 'Cancel Match');
+      const cancelledAt = Date.now();
       await world.advance(MESSAGE_UPDATE_MS);
 
-      await match.players[0].clickIn(match.channel, 'Auto-join');
+      const reply = await match.players[0].clickIn(match.channel, 'Auto-join');
       await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
 
-      expect(world.playerDoc(match.players[0])?.currentQueues).toEqual(['duel_2v2']);
+      expect(reply.content).toContain('Added to auto-join list');
+      expect(world.playerDoc(match.players[0])?.currentQueues).toEqual([]);
+      expect(match.players[0].dms().at(-1)?.content).toBe(
+        'You were not put back into the **Duel 2v2** queue automatically. Your last match was cancelled, so there ' +
+          `is a short cooldown before you can queue again. You can join again <t:${(cancelledAt + CANCEL_COOLDOWN_MS) / 1000}:R>.`,
+      );
     });
   });
 

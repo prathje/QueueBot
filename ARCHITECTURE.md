@@ -58,6 +58,10 @@ A player can be blocked from joining queues for a while. The state is part of th
 
 - Missed ready-up: when the ready timeout cancels a match, every player who had not readied up is banned for 1 minute, then 5, 30 and 60 minutes for every further miss in a row (`PlayerService.penalizeReadyMiss`, escalation in the pure `nextReadyMiss`). The count starts again 24 hours after the last miss. The players who were ready get nothing. The ban runs from the timeout, so its first seconds pass while the match channel is still open.
 
+- Cancel cooldown: after a match was cancelled by the players' cancel vote or by the vote timeout, every player of that match waits 1 minute (from the cancellation) before they can queue again (`PlayerService.applyCancelCooldown`). No escalation, and the count of missed ready-ups is not touched. It is what stops a cancel + auto-join loop: the auto-join of the cancelled match is skipped.
+
+A new block never shortens one that already runs longer.
+
 All durations are in `QUEUE_PENALTY_CONFIG` (queue_penalties.ts).
 
 The penalties are applied by the queue, in the `onMatchEnd` callback it gives its match handlers (`Queue.penalizeAfterMatch`), going by `event.reason`: a force-cancelled match (admin, shutdown, failed setup) and a match that the startup reset cancels carry none. `MatchHandler` itself knows nothing about them, so a match that is run by something else than a queue (a tournament) never penalises anybody.

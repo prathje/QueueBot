@@ -204,6 +204,7 @@ describe('MatchHandler', () => {
     const TOURNAMENT_OPTIONS = { withAutojoin: false } as const;
     const expectNoPenalties = (players: string[]) => {
       expect(playerService.penalizeReadyMiss).not.toHaveBeenCalled();
+      expect(playerService.applyCancelCooldown).not.toHaveBeenCalled();
       for (const id of players) {
         expect(playerService.getQueueBlock(id)).toBeNull();
         expect(playerService.get(id)).toEqual({
@@ -226,6 +227,25 @@ describe('MatchHandler', () => {
       );
       expect(t.handler.getState()).toBe(MatchState.CLOSED);
       expectNoPenalties(t.players);
+    });
+
+    it('a cancel vote and a vote timeout put nobody on a queue cooldown', async () => {
+      const voted = await setup(4, TOURNAMENT_OPTIONS);
+      await voted.readyAll();
+      await voted.vote([
+        ['p1', 'cancel'],
+        ['p2', 'cancel'],
+        ['p3', 'cancel'],
+      ]);
+      await advanceTime(CLOSE_DELAY);
+      expect(voted.onMatchEnd).toHaveBeenCalledWith(expect.objectContaining({ reason: 'cancel_vote' }));
+      expectNoPenalties(voted.players);
+
+      const timedOut = await setup(4, TOURNAMENT_OPTIONS);
+      await timedOut.readyAll();
+      await advanceTime(VOTE_TIMEOUT + CLOSE_DELAY);
+      expect(timedOut.onMatchEnd).toHaveBeenCalledWith(expect.objectContaining({ reason: 'vote_timeout' }));
+      expectNoPenalties(timedOut.players);
     });
 
     it('a tournament match with tournament players the queues never saw penalises nobody either', async () => {

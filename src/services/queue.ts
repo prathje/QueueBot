@@ -602,6 +602,8 @@ export class Queue {
    * players are still held in the match):
    * - ready timeout: the players who had not readied up are banned from all queues (PlayerService.penalizeReadyMiss);
    *   those who were ready get nothing.
+   * - cancel vote and vote timeout: every player of the match gets a short cooldown before they can queue again
+   *   (PlayerService.applyCancelCooldown), which also keeps the auto-join of that match from putting them back.
    * A match that was force-cancelled (admin, shutdown, failed setup) and a completed match carry no penalty.
    *
    * This lives here and not in MatchHandler on purpose: a match that is run by something else than a queue (a
@@ -625,6 +627,15 @@ export class Queue {
             console.error(`Error penalizing player ${playerId} for missing the ready-up of match ${match.id}:`, error);
           }
         }
+      } else if (event.reason === 'cancel_vote' || event.reason === 'vote_timeout') {
+        for (const playerId of match.players) {
+          try {
+            await this.playerService.applyCancelCooldown(playerId, endedAt);
+          } catch (error) {
+            console.error(`Error applying the cancel cooldown of match ${match.id} to player ${playerId}:`, error);
+          }
+        }
+        console.log(`Match ${match.id} was cancelled (${event.reason}): its players are on a queue cooldown`);
       }
     };
     this.pendingPenalties = this.pendingPenalties.then(apply).catch((error) => {

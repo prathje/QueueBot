@@ -18,6 +18,10 @@ describe('QUEUE_PENALTY_CONFIG', () => {
     expect(QUEUE_PENALTY_CONFIG.readyMissResetMs).toBe(24 * HOUR);
   });
 
+  it('has a cooldown of one minute after a cancelled match', () => {
+    expect(QUEUE_PENALTY_CONFIG.cancelCooldownMs).toBe(MINUTE);
+  });
+
   it('cannot be changed by accident at runtime', () => {
     expect(Object.isFrozen(QUEUE_PENALTY_CONFIG)).toBe(true);
     expect(Object.isFrozen(QUEUE_PENALTY_CONFIG.readyMissBanMs)).toBe(true);
@@ -101,7 +105,7 @@ describe('nextReadyMiss', () => {
   });
 
   it('follows the given configuration', () => {
-    const config: QueuePenaltyConfig = { readyMissBanMs: [10, 20], readyMissResetMs: 1000 };
+    const config: QueuePenaltyConfig = { readyMissBanMs: [10, 20], readyMissResetMs: 1000, cancelCooldownMs: 5 };
 
     expect(nextReadyMiss({}, NOW, config)).toEqual({ readyMisses: 1, banMs: 10 });
     expect(nextReadyMiss({ readyMisses: 1, lastReadyMissAt: NOW - 999 }, NOW, config).banMs).toBe(20);
@@ -159,6 +163,17 @@ describe('the texts for a blocked player', () => {
     expect(queueBlockAutojoinRefusal({ until, reason: 'ready_miss' }, 'Duel 1v1')).toBe(
       'You were not put back into the **Duel 1v1** queue automatically. You did not ready up in time for your ' +
         `last match, so you are temporarily banned from the queues. You can join again <t:${unix}:R>.`,
+    );
+  });
+
+  it('name the cancelled match as the reason for a cooldown', () => {
+    expect(queueBlockJoinRefusal({ until, reason: 'match_cancelled' })).toBe(
+      'Your last match was cancelled, so there is a short cooldown before you can queue again. ' +
+        `You can join again <t:${unix}:R>.`,
+    );
+    expect(queueBlockAutojoinRefusal({ until, reason: 'match_cancelled' }, 'Duel 1v1')).toBe(
+      'You were not put back into the **Duel 1v1** queue automatically. Your last match was cancelled, so there ' +
+        `is a short cooldown before you can queue again. You can join again <t:${unix}:R>.`,
     );
   });
 

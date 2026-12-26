@@ -1,6 +1,6 @@
 import { Player } from '../models/Player';
 import { IPlayer } from '../types';
-import { QueueBlock, activeQueueBlock, nextReadyMiss } from './queue_penalties';
+import { QUEUE_PENALTY_CONFIG, QueueBlock, activeQueueBlock, nextReadyMiss } from './queue_penalties';
 
 /** The penalty fields as they come out of the database (absent on old documents, dates possibly as strings). */
 type StoredPenaltyState = Pick<IPlayer, 'queueBlockedUntil' | 'queueBlockReason' | 'readyMisses' | 'lastReadyMissAt'>;
@@ -326,6 +326,20 @@ export class PlayerService {
       cached.lastReadyMissAt = new Date(now);
       return { until: new Date(now + miss.banMs), reason: 'ready_miss' };
     });
+  }
+
+  /**
+   * The cooldown after a match that was cancelled by its players (cancel vote) or by the vote timeout: keeps the
+   * player out of all queues for `durationMs` from `now`. It does not escalate and does not touch the count of
+   * missed ready-ups; a block that already runs longer stays as it is. Returns the block that applies afterwards,
+   * or null for a player the service does not know.
+   */
+  async applyCancelCooldown(
+    discordId: string,
+    now: number = Date.now(),
+    durationMs: number = QUEUE_PENALTY_CONFIG.cancelCooldownMs,
+  ): Promise<QueueBlock | null> {
+    return this.blockPlayer(discordId, now, () => ({ until: new Date(now + durationMs), reason: 'match_cancelled' }));
   }
 
   isPlayerInQueue(discordId: string, queueId: string): boolean {

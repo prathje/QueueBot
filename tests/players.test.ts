@@ -741,6 +741,75 @@ describe('PlayerService', () => {
       });
     });
 
+    describe('applyCancelCooldown', () => {
+      it('blocks the player for a minute without counting a miss', async () => {
+        seedDatabase('p1');
+
+        const block = await service.applyCancelCooldown('p1', NOW);
+
+        expect(block).toEqual({ until: new Date(NOW + MINUTE), reason: 'match_cancelled' });
+        expect(penaltyInDatabase('p1')).toEqual({
+          queueBlockedUntil: NOW + MINUTE,
+          queueBlockReason: 'match_cancelled',
+          readyMisses: 0,
+          lastReadyMissAt: null,
+        });
+        expect(service.getQueueBlock('p1', NOW + MINUTE)).toBeNull();
+      });
+
+      it('does not escalate and takes the duration it is given', async () => {
+        seedDatabase('p1');
+        for (let i = 0; i < 5; i++) await service.applyCancelCooldown('p1', NOW + i * HOUR);
+
+        expect(penaltyInDatabase('p1').queueBlockedUntil).toBe(NOW + 4 * HOUR + MINUTE);
+        expect((await service.applyCancelCooldown('p1', NOW + 9 * HOUR, 5000))?.until).toEqual(
+          new Date(NOW + 9 * HOUR + 5000),
+        );
+      });
+
+      it('leaves a longer ban and the count of misses alone', async () => {
+        seedDatabase('p1');
+        await service.penalizeReadyMiss('p1', NOW);
+        await service.penalizeReadyMiss('p1', NOW + 1);
+        const before = penaltyInDatabase('p1');
+
+        const block = await service.applyCancelCooldown('p1', NOW + 2);
+
+        expect(block).toEqual({ until: new Date(NOW + 1 + 5 * MINUTE), reason: 'ready_miss' });
+        expect(penaltyInDatabase('p1')).toEqual(before);
+      });
+
+      it('replaces a block that would end sooner, keeping the count of misses', async () => {
+        seedDatabase('p1');
+        await service.penalizeReadyMiss('p1', NOW);
+
+        await service.applyCancelCooldown('p1', NOW + 30 * 1000);
+
+        expect(penaltyInDatabase('p1')).toEqual({
+          queueBlockedUntil: NOW + 30 * 1000 + MINUTE,
+          queueBlockReason: 'match_cancelled',
+          readyMisses: 1,
+          lastReadyMissAt: NOW,
+        });
+      });
+
+      it('returns null for a player nobody knows', async () => {
+        await expect(service.applyCancelCooldown('nobody', NOW)).resolves.toBeNull();
+      });
+
+      it('is undone when it cannot be stored', async () => {
+        seedDatabase('p1');
+        await service.getPlayer('p1');
+        const error = new Error('database unavailable');
+        PlayerModel.updateOne.mockRejectedValueOnce(error);
+
+        await expect(service.applyCancelCooldown('p1', NOW)).rejects.toBe(error);
+
+        expect(service.getQueueBlock('p1', NOW)).toBeNull();
+        expect(penaltyInDatabase('p1')).toEqual(NO_PENALTY);
+      });
+    });
+
     it('other changes of a player keep the penalties in memory and in the database', async () => {
       seedDatabase('p1');
       await service.penalizeReadyMiss('p1', NOW);

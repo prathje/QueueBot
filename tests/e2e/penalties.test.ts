@@ -2,17 +2,21 @@
  * Queue penalties: what happens to the players of a queue match that did not take place.
  *
  * A player who has not readied up when the ready timeout cancels the match is banned from all queues, longer with
- * every miss in a row. Nothing in here applies to matches that are not run by a queue (see the MatchHandler tests
+ * every miss in a row. After a match that its players cancelled (by vote, or by never agreeing on a result until the
+ * vote timeout) everybody in it waits a minute before queueing again. Nothing in here applies to matches that are not run by a queue (see the MatchHandler tests
  * for a handler without a queue).
  */
 import { EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
 import {
+  CANCEL_COOLDOWN_MS,
   CLOSE_DELAY_MS,
   MESSAGE_UPDATE_MS,
   MINUTE_MS,
   READY_MISS_BAN_MS,
   READY_MISS_RESET_MS,
   READY_TIMEOUT_MS,
+  VOTE_TIMEOUT_MS,
+  cancelCooldownRefusal,
   fields,
   findMatch,
   isBlocked,
@@ -22,6 +26,8 @@ import {
   penaltyOf,
   readyMissRefusal,
   relativeTime,
+  startMatch,
+  vote,
 } from './helpers';
 
 const JOINED_DUEL = 'You joined the Duel 1v1 queue!';
@@ -346,5 +352,162 @@ describe('auto-join while banned', () => {
 
     expect(match.doc().state).toBe('closed');
     expect(world.playerDoc(shy)).toMatchObject({ currentQueues: [], currentMatch: null });
+  });
+});
+
+describe('the cooldown after a cancelled match', () => {
+  const FOUR = ['alice', 'bob', 'carol', 'dave'];
+  const NO_PENALTY = { misses: 0, blockedUntil: null, reason: null, lastMissAt: null };
+
+  it('after a cancel vote keeps every player of the match out of the queues for one minute', async () => {
+    const match = await startMatch(world, 'duel-2v2', FOUR);
+    // Three of four cancel; the fourth, who did not vote for it, waits just the same.
+    await vote(match, match.players.slice(0, 3), 'Cancel Match');
+    const until = Date.now() + CANCEL_COOLDOWN_MS;
+    await world.advance(CLOSE_DELAY_MS);
+
+    for (const player of match.players) {
+      expect(penaltyOf(world, player)).toEqual({ ...NO_PENALTY, blockedUntil: until, reason: 'match_cancelled' });
+      const refused = await player.clickIn(queue, 'Join Queue');
+      expect(refused.content).toBe(cancelCooldownRefusal(until));
+      expect(refused.ephemeral).toBe(true);
+      expect((await player.clickIn(duel, 'Join Queue')).content).toBe(cancelCooldownRefusal(until));
+    }
+    await advanceTo(until - 1000);
+    expect((await match.players[0].clickIn(queue, 'Join Queue')).content).toBe(cancelCooldownRefusal(until));
+    await advanceTo(until);
+    for (const player of match.players) {
+      expect((await player.clickIn(queue, 'Join Queue')).content).toBe('You joined the Duel 2v2 queue!');
+    }
+    expect(world.logs.error).toEqual([]);
+  });
+
+  it('after the vote timeout does the same', async () => {
+    const match = await startMatch(world, 'duel-1v1', ['alice', 'bob']);
+    const timesOutAt = Date.now() - MESSAGE_UPDATE_MS + VOTE_TIMEOUT_MS;
+    await advanceTo(timesOutAt);
+    await world.advance(CLOSE_DELAY_MS);
+    const until = timesOutAt + CANCEL_COOLDOWN_MS;
+
+    expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'cancelled' });
+    for (const player of match.players) {
+      expect(penaltyOf(world, player)).toEqual({ ...NO_PENALTY, blockedUntil: until, reason: 'match_cancelled' });
+      expect((await player.clickIn(duel, 'Join Queue')).content).toBe(cancelCooldownRefusal(until));
+    }
+    await advanceTo(until);
+    expect((await match.players[0].clickIn(duel, 'Join Queue')).content).toBe(JOINED_DUEL);
+  });
+
+  it('does not grow: the tenth cancelled match in a row still costs one minute and no miss is counted', async () => {
+    for (let round = 0; round < 10; round++) {
+      const match = await startMatch(world, 'duel-1v1', ['alice', 'bob']);
+      await vote(match, match.players, 'Cancel Match');
+      const until = Date.now() + CANCEL_COOLDOWN_MS;
+      await world.advance(CLOSE_DELAY_MS);
+
+      expect(penaltyOf(world, match.players[0])).toEqual({
+        ...NO_PENALTY,
+        blockedUntil: until,
+        reason: 'match_cancelled',
+      });
+      await advanceTo(until);
+    }
+  });
+
+  it('does not shorten a ban for a missed ready-up, and does not reset its count', async () => {
+    // Three misses of the dodger within a day, then a cancelled match right after the third ban.
+    for (let miss = 0; miss < 3; miss++) {
+      await dodgeOnce();
+      await advanceTo(penaltyOf(world, dodger).blockedUntil!);
+    }
+    await joinQueue(duel, [dodger, partner]);
+    const match = matchOf(world, dodger);
+    for (const player of match.players) await player.clickIn(match.channel, 'Ready Up!');
+    await world.advance(MESSAGE_UPDATE_MS);
+    await vote(match, match.players, 'Cancel Match');
+    await world.advance(CLOSE_DELAY_MS + CANCEL_COOLDOWN_MS);
+
+    const fourthMiss = await dodgeOnce();
+
+    expect(penaltyOf(world, dodger)).toMatchObject({ misses: 4, blockedUntil: fourthMiss + 60 * MINUTE_MS });
+  });
+
+  it('keeps the auto-join of the cancelled match from putting the players back, and tells them by DM', async () => {
+    const match = await startMatch(world, 'duel-1v1', ['alice', 'bob']);
+    await vote(match, match.players, 'Cancel Match');
+    const until = Date.now() + CANCEL_COOLDOWN_MS;
+    await world.advance(MESSAGE_UPDATE_MS);
+    const [asked, other] = match.players;
+    await asked.clickIn(match.channel, 'Auto-join');
+
+    await world.advance(CLOSE_DELAY_MS);
+
+    expect(world.playerDoc(asked)).toMatchObject({ currentQueues: [], currentMatch: null });
+    expect(asked.dms().at(-1)?.content).toBe(
+      'You were not put back into the **Duel 1v1** queue automatically. Your last match was cancelled, so there ' +
+        `is a short cooldown before you can queue again. You can join again ${relativeTime(until)}.`,
+    );
+    expect(other.dms().filter((message) => message.content.includes('automatically'))).toEqual([]);
+  });
+
+  describe('is not applied', () => {
+    async function expectFree(players: ScriptedPlayer[], channel: EmulatedTextChannel, joined: string) {
+      for (const player of players) {
+        expect(penaltyOf(world, player)).toEqual(NO_PENALTY);
+        expect((await player.clickIn(channel, 'Join Queue')).content).toBe(joined);
+      }
+    }
+
+    it('after a completed match', async () => {
+      const match = await startMatch(world, 'duel-1v1', ['alice', 'bob']);
+      await vote(match, match.players, 'Red Wins');
+      await world.advance(CLOSE_DELAY_MS);
+
+      await expectFree(match.players, duel, JOINED_DUEL);
+    });
+
+    it.each([
+      ['waiting for ready-ups', false],
+      ['in progress', true],
+    ])('after a match that was force-cancelled by a graceful shutdown while %s', async (_name, started) => {
+      const match = started ? await startMatch(world, 'duel-2v2', FOUR) : await findMatch(world, 'duel-2v2', FOUR);
+
+      await world.restartBot();
+      await world.advance(MESSAGE_UPDATE_MS);
+
+      expect(match.doc()).toMatchObject({ outcome: 'cancelled' });
+      await expectFree(match.players.slice(0, 3), queue, 'You joined the Duel 2v2 queue!');
+    });
+
+    it('after a match that a crash killed and the startup reset cancelled', async () => {
+      const match = await startMatch(world, 'duel-1v1', ['alice', 'bob']);
+
+      await world.restartBot({ kill: true });
+      await world.advance(MESSAGE_UPDATE_MS);
+
+      expect(match.doc()).toMatchObject({ state: 'cancelled', outcome: 'cancelled' });
+      await expectFree(match.players, duel, JOINED_DUEL);
+    });
+
+    it('after a match that an administrator force-cancelled through the handler', async () => {
+      const match = await startMatch(world, 'duel-1v1', ['alice', 'bob']);
+      const handler = world.bot!.getGamemodes()[0].getQueueByChannelId(duel.id)!.getActiveMatches()[0];
+
+      await handler.forceCancel('Decided by an administrator');
+      await world.settle();
+
+      expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'cancelled' });
+      await expectFree(match.players, duel, JOINED_DUEL);
+    });
+
+    it('after a match that could not be set up', async () => {
+      world.discord.failNext('channels.create');
+      const [alice, bob] = world.players('alice', 'bob');
+
+      await joinQueue(duel, [alice, bob]);
+
+      expect(world.matches()[0]).toMatchObject({ state: 'closed', outcome: 'cancelled' });
+      await expectFree([alice, bob], duel, JOINED_DUEL);
+    });
   });
 });

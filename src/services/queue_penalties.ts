@@ -11,11 +11,17 @@ export interface QueuePenaltyConfig {
   readyMissBanMs: readonly number[];
   /** The miss counter starts again at zero after this long without a missed ready-up (since the last miss). */
   readyMissResetMs: number;
+  /**
+   * How long every player of a match is kept out of the queues after it was cancelled by its players' votes or by
+   * the vote timeout. Counted from the moment the match was cancelled.
+   */
+  cancelCooldownMs: number;
 }
 
 export const QUEUE_PENALTY_CONFIG: Readonly<QueuePenaltyConfig> = Object.freeze({
   readyMissBanMs: Object.freeze([1 * MINUTE_MS, 5 * MINUTE_MS, 30 * MINUTE_MS, 60 * MINUTE_MS]),
   readyMissResetMs: 24 * 60 * MINUTE_MS,
+  cancelCooldownMs: 1 * MINUTE_MS,
 });
 
 /** The part of a player that the ready-up penalty depends on. */
@@ -73,6 +79,8 @@ function blockCause(reason: QueueBlockReason): string {
   switch (reason) {
     case 'ready_miss':
       return 'You did not ready up in time for your last match, so you are temporarily banned from the queues';
+    case 'match_cancelled':
+      return 'Your last match was cancelled, so there is a short cooldown before you can queue again';
   }
 }
 

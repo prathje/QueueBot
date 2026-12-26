@@ -13,6 +13,7 @@
  */
 import { EmulatedMessage, EmulatedTextChannel, InteractionResult, ScriptedPlayer, World } from '../emulator';
 import {
+  CANCEL_COOLDOWN_MS,
   CLOSE_DELAY_MS,
   MESSAGE_UPDATE_MS,
   MINUTE_MS,
@@ -20,6 +21,7 @@ import {
   READY_TIMEOUT_MS,
   RunningMatch,
   VOTE_TIMEOUT_MS,
+  cancelCooldownRefusal,
   fields,
   findMatch,
   isBlocked,
@@ -744,6 +746,81 @@ describe('dodging the ready-up', () => {
   });
 });
 
+describe('the cooldown after a cancelled match', () => {
+  let match: RunningMatch;
+  let until: number;
+
+  beforeEach(async () => {
+    match = await startMatch(world, 'duel-1v1', ['alice', 'bob']);
+    await vote(match, match.players, 'Cancel Match');
+    until = Date.now() + CANCEL_COOLDOWN_MS;
+    await world.advance(MESSAGE_UPDATE_MS);
+  });
+
+  it('cannot be skipped by hammering the join buttons of every queue', async () => {
+    await passCloseDelay();
+    const [alice] = match.players;
+
+    const replies = await Promise.all([
+      ...Array.from({ length: 15 }, () => alice.tryClickIn(duel, 'Join Queue')),
+      ...Array.from({ length: 15 }, () => alice.tryClickIn(queue, 'Join Queue')),
+      ...Array.from({ length: 5 }, () => forge(alice, 'join_queue_duel_2v2')),
+    ]);
+
+    expect(new Set(replies.map((reply) => reply.content))).toEqual(new Set([cancelCooldownRefusal(until)]));
+    expect(world.playerDoc(alice)?.currentQueues).toEqual([]);
+    expect(penaltyOf(world, alice).blockedUntil).toBe(until);
+    expectNoErrors(...replies);
+  });
+
+  it('cannot be skipped through the auto-join of the cancelled match, however often it is toggled', async () => {
+    for (const player of match.players) {
+      await player.clickIn(match.channel, 'Auto-join');
+      await forge(player, `autojoin_queue_${match.id}`, match.channel.history[0]);
+      await forge(player, `autojoin_queue_${match.id}`, match.channel.history[0]);
+    }
+    await passCloseDelay();
+
+    expect(world.matches()).toHaveLength(1);
+    for (const player of match.players) {
+      expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
+    }
+    expect(await fillState(duel)).toBe('0/2');
+  });
+
+  it.each([
+    ['a graceful restart', false],
+    ['a crash', true],
+  ])('is still running after %s of the bot', async (_name, kill) => {
+    await world.restartBot({ kill });
+    await world.advance(MESSAGE_UPDATE_MS);
+
+    for (const player of match.players) {
+      expect((await player.clickIn(duel, 'Join Queue')).content).toBe(cancelCooldownRefusal(until));
+    }
+    await world.advance(until - Date.now());
+    expect((await match.players[0].clickIn(duel, 'Join Queue')).content).toBe('You joined the Duel 1v1 queue!');
+  });
+
+  it('does not make a later missed ready-up cheaper, nor the other way round', async () => {
+    const [alice, bob] = match.players;
+    await world.advance(until - Date.now());
+    await joinQueue(duel, [alice, bob]);
+    const timedOutAt = await letReadyUpTimeOut(world, matchOf(world, alice), [bob]);
+    await passCloseDelay();
+
+    expect(penaltyOf(world, alice)).toEqual({
+      misses: 1,
+      blockedUntil: timedOutAt + MINUTE_MS,
+      reason: 'ready_miss',
+      lastMissAt: timedOutAt,
+    });
+    // bob was ready: the cooldown he had is long over, and he has no miss.
+    expect(isBlocked(world, bob)).toBe(false);
+    expect(penaltyOf(world, bob).misses).toBe(0);
+  });
+});
+
 describe('griefing', () => {
   it('ready-timeout cycles do not leak channels or timers', async () => {
     const [dodger, friend] = world.players('dodger', 'friend');
@@ -992,25 +1069,47 @@ describe('griefing', () => {
     expectNoErrors(...replies);
   });
 
-  // DESIGN GAP (no cooldown anywhere): two colluding accounts ready up, vote to cancel and auto-join in a loop. Every
-  // round takes ~11 seconds and costs three channel creations and deletions, two DMs and a post in the public
-  // results channel - unbounded channel churn against Discord's rate limits (which stall the matchmaking of every
-  // gamemode, as it runs under one global mutex) and a spammed results channel.
-  it.failing('two accounts cannot churn through matches in a cancel and auto-join loop without any limit', async () => {
+  // Two colluding accounts ready up, vote to cancel and auto-join in a loop. Without a limit every round took ~11
+  // seconds and cost three channel creations and deletions and two DMs - unbounded channel churn against Discord's
+  // rate limits (which stall the matchmaking of every gamemode, as it runs under one global mutex). Now a cancelled
+  // match puts its players on a one-minute cooldown, which the auto-join does not get around.
+  it('two accounts cannot churn through matches in a cancel and auto-join loop: each round costs them a minute', async () => {
     let match = await startMatch(world, 'duel-1v1', ['alt-one', 'alt-two']);
+    const [one, two] = match.players;
     const started = Date.now();
-    for (let round = 0; round < 10; round++) {
+    let refusals = 0;
+
+    // Three minutes of looping as fast as the bot lets them: auto-join, and a join click every five seconds.
+    while (Date.now() - started < 3 * MINUTE_MS) {
       await vote(match, match.players, 'Cancel Match');
+      const cancelledAt = Date.now();
       await world.advance(MESSAGE_UPDATE_MS);
       for (const player of match.players) await player.clickIn(match.channel, 'Auto-join');
       await passCloseDelay();
-      match = matchOf(world, match.players[0]);
+      // The auto-join was skipped: no new match, nobody waiting.
+      expect(world.matches({ state: 'closed' })).toHaveLength(world.matches().length);
+      expect(await fillState(duel)).toBe('0/2');
+
+      for (;;) {
+        const replies = [await one.clickIn(duel, 'Join Queue'), await two.clickIn(duel, 'Join Queue')];
+        if (replies.every((reply) => reply.content === 'You joined the Duel 1v1 queue!')) break;
+        expect(replies.map((reply) => reply.content)).toEqual(
+          Array(2).fill(cancelCooldownRefusal(cancelledAt + CANCEL_COOLDOWN_MS)),
+        );
+        expect(Date.now()).toBeLessThan(cancelledAt + CANCEL_COOLDOWN_MS);
+        refusals++;
+        await world.advance(5000);
+      }
+      match = matchOf(world, one);
       await readyUp(world, match);
     }
 
-    expect(Date.now() - started).toBeLessThan(3 * 60 * 1000);
-    expect(world.matches().length).toBeLessThan(10);
-    expect(world.channel('duel-results').history.length).toBeLessThan(10);
+    // It used to be 16 matches in three minutes.
+    expect(world.matches().length).toBeLessThanOrEqual(4);
+    expect(refusals).toBeGreaterThan(20);
+    // Cancelling is not a missed ready-up: the cooldown does not grow and nothing is counted.
+    expect(penaltyOf(world, one)).toMatchObject({ misses: 0, reason: 'match_cancelled' });
+    expectNoErrors();
   });
 
   it('clicking every button during the close delay does not keep the match channel alive', async () => {

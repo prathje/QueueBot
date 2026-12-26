@@ -101,6 +101,9 @@ export const READY_MISS_BAN_MS = [1 * MINUTE_MS, 5 * MINUTE_MS, 30 * MINUTE_MS, 
 /** The count of missed ready-ups starts again after this long without one. */
 export const READY_MISS_RESET_MS = 24 * 60 * MINUTE_MS;
 
+/** How long the players of a match that was cancelled by vote or by the vote timeout cannot queue again. */
+export const CANCEL_COOLDOWN_MS = 1 * MINUTE_MS;
+
 /** How Discord is asked to show "in 5 minutes" for a point in time (ms). */
 export function relativeTime(at: number): string {
   return `<t:${Math.ceil(at / 1000)}:R>`;
@@ -110,6 +113,14 @@ export function relativeTime(at: number): string {
 export function readyMissRefusal(until: number): string {
   return (
     'You did not ready up in time for your last match, so you are temporarily banned from the queues. ' +
+    `You can join again ${relativeTime(until)}.`
+  );
+}
+
+/** What a player on the cooldown after a cancelled match (until `until`, in ms) is told when clicking "Join Queue". */
+export function cancelCooldownRefusal(until: number): string {
+  return (
+    'Your last match was cancelled, so there is a short cooldown before you can queue again. ' +
     `You can join again ${relativeTime(until)}.`
   );
 }

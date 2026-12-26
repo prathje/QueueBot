@@ -21,8 +21,9 @@ export interface IPlayer {
 /**
  * Why a player is kept out of the queues for a while.
  * - 'ready_miss': they did not ready up in time (escalating ban)
+ * - 'match_cancelled': their match was cancelled by its players or ran into the vote timeout (short cooldown)
  */
-export type QueueBlockReason = 'ready_miss';
+export type QueueBlockReason = 'ready_miss' | 'match_cancelled';
 
 export interface IGamemode {
   id: string;
