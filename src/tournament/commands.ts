@@ -49,12 +49,19 @@ import {
  *
  * Roles: 'council' may do everything. 'system' (the bot itself) runs the tournament: teams, layout, pairings,
  * games, no-shows. 'player' may only withdraw the own team or oneself.
+ *
+ * Once the council has cancelled the tournament, every command is refused with 'cancelled' except revertEvent
+ * (reverting the cancellation continues the tournament where it was).
  */
 
 const reject = (code: ErrorCode, message: string): CommandResult => ({ ok: false, error: { code, message } });
 const NOTHING: CommandResult = { ok: true, events: [] };
 
 function emit(state: TournamentState, ctx: CommandContext, ...bodies: EventBody[]): CommandResult {
+  // A cancelled tournament takes nothing but the revert that brings it back (or any other revert).
+  if (state.cancelled && bodies.some((body) => body.type !== 'eventReverted')) {
+    return reject('cancelled', 'the tournament was cancelled');
+  }
   const events = bodies.map(
     (body, index) =>
       ({
@@ -445,6 +452,41 @@ export function substitutePlayer(
   });
 }
 
+/**
+ * Brings a player back into a team they were part of (they withdrew or were substituted out), as long as the team
+ * has a free place and the player is not in another team by now. A withdrawal from standby is undone by reverting
+ * it instead. `teamId` is only needed when the player was in more than one team.
+ */
+export function reinstatePlayer(
+  state: TournamentState,
+  input: { playerId: PlayerId; teamId?: TeamId; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  if (state.teams.some((team) => team.players.includes(input.playerId))) {
+    return reject('playerAlreadyInTeam', `player ${input.playerId} already plays in a team`);
+  }
+  const former = state.teams.filter((team) => team.formerPlayers.includes(input.playerId));
+  if (input.teamId !== undefined && !state.teams.some((team) => team.id === input.teamId)) {
+    return reject('unknownTeam', `unknown team ${input.teamId}`);
+  }
+  if (former.length === 0) return reject('unknownPlayer', `player ${input.playerId} was not in a team`);
+  const team = input.teamId === undefined ? former[0] : former.find((candidate) => candidate.id === input.teamId);
+  if (!team) return reject('playerNotInTeam', `player ${input.playerId} was never in team ${input.teamId}`);
+  if (input.teamId === undefined && former.length > 1) {
+    return reject('invalidInput', `player ${input.playerId} was in several teams, say which one`);
+  }
+  if (team.players.length >= currentSettings(state).teamSize) {
+    return reject('teamFull', 'the team is complete; substitute the player in instead');
+  }
+  return emit(state, ctx, {
+    type: 'playerReinstated',
+    teamId: team.id,
+    playerId: input.playerId,
+    ...withReason(input.reason),
+  });
+}
+
 /** One team (or both) forfeits an encounter. Also possible after it was decided by games. */
 export function forfeitEncounter(
   state: TournamentState,
@@ -561,6 +603,20 @@ export function resume(state: TournamentState, input: { reason?: string }, ctx: 
   if (!isCouncil(ctx)) return COUNCIL_ONLY;
   if (!state.paused) return reject('notPaused', 'the tournament is not paused');
   return emit(state, ctx, { type: 'resumed', ...withReason(input.reason) });
+}
+
+/**
+ * Ends the tournament without a ranking, at any time: nothing is played or paired any more, and every command but
+ * revertEvent is refused. Everything that happened stays in the log; reverting the cancellation continues the
+ * tournament exactly where it was.
+ */
+export function cancelTournament(
+  state: TournamentState,
+  input: { reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  return emit(state, ctx, { type: 'tournamentCancelled', ...withReason(input.reason) });
 }
 
 /**

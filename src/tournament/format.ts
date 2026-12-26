@@ -273,6 +273,7 @@ export function formatCurrentEncounters(
 ): string[] {
   const nameOf = teamNames(state, options.nameWidth ?? DEFAULT_NAME_WIDTH);
   const nameColumn = nameColumnFor(state, nameOf);
+  if (state.cancelled) return chunkLines(['The tournament was cancelled.'], options);
   if (state.paused) return chunkLines(['The tournament is paused.'], options);
   const active = activeEncounters(state, now);
   if (active.length === 0) {
@@ -296,8 +297,13 @@ export function formatCurrentEncounters(
 export function formatFinal(state: TournamentState, options: FormatOptions = {}): string[] {
   const nameOf = teamNames(state, options.nameWidth ?? DEFAULT_NAME_WIDTH);
   if (!state.final) {
+    const phase = getPhase(state);
     const text =
-      getPhase(state) === 'completed' ? 'No final was played.' : 'The final is played by the top two of the standings.';
+      phase === 'cancelled'
+        ? 'The tournament was cancelled.'
+        : phase === 'completed'
+          ? 'No final was played.'
+          : 'The final is played by the top two of the standings.';
     return chunkLines([text], options);
   }
   const encounter = state.encounters[state.final.encounterId];
@@ -344,7 +350,8 @@ export function formatSchedule(state: TournamentState, now: Timestamp, options: 
     const start = minutes(entry.start);
     return `${label} ${start <= 0 ? 'now' : `in ${formatDuration(start)}`}`;
   });
-  if (getPhase(state) !== 'completed')
-    lines.push(`Expected end in about ${formatDuration(minutes(schedule.estimatedEnd))}`);
+  const phase = getPhase(state);
+  if (phase === 'cancelled') lines.push('Cancelled.');
+  else if (phase !== 'completed') lines.push(`Expected end in about ${formatDuration(minutes(schedule.estimatedEnd))}`);
   return chunkLines(lines, options);
 }

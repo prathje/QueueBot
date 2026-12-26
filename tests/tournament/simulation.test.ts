@@ -6,6 +6,7 @@ import {
   advance,
   allEncounters,
   applyEvents,
+  cancelTournament,
   changeSettings,
   CommandResult,
   createRng,
@@ -29,6 +30,7 @@ import {
   pause,
   planLayout,
   recordNoShow,
+  reinstatePlayer,
   reinstateTeam,
   replay,
   reportGame,
@@ -88,6 +90,7 @@ interface Stats {
   revertRoundTrips: number;
   finalsUnpaired: number;
   warnings: number;
+  cancellations: number;
 }
 
 const newStats = (): Stats => ({
@@ -97,6 +100,7 @@ const newStats = (): Stats => ({
   revertRoundTrips: 0,
   finalsUnpaired: 0,
   warnings: 0,
+  cancellations: 0,
 });
 
 /** Checks a freshly paired round against the state it was paired from. */
@@ -307,6 +311,27 @@ class Simulation {
       () => this.attempt(rng() < 0.5 ? addSwissRound(state, {}, c) : dropSwissRound(state, {}, c)),
       () => this.attempt(state.paused ? resume(state, {}, c) : pause(state, {}, c)),
       () => this.attempt(recordNoShow(state, { kind: 'missedReadyUp', teamId: pick(rng, teams).id }, system(this.now))),
+      () => {
+        // Cancelled: nothing goes any more but a revert, which continues the tournament exactly where it was.
+        if (!this.attempt(cancelTournament(state, { reason: 'enough' }, c))) return;
+        expect(getPhase(this.state)).toBe('cancelled');
+        expect(activeEncounters(this.state)).toEqual([]);
+        expect(advance(this.state, system(this.now))).toEqual({ ok: true, events: [] });
+        expect(recordNoShow(this.state, { kind: 'other', teamId: teams[0].id }, system(this.now))).toMatchObject({
+          ok: false,
+          error: { code: 'cancelled' },
+        });
+        const cancellation = this.state.events[this.state.events.length - 1].id;
+        this.attempt(revertEvent(this.state, { eventId: cancellation }, c));
+        expect(derived(this.state)).toBe(derived(state));
+        this.stats.cancellations++;
+      },
+      () => {
+        const former = teams.filter((candidate) => candidate.formerPlayers.length > 0);
+        if (former.length === 0) return;
+        const team = pick(rng, former);
+        this.attempt(reinstatePlayer(state, { playerId: pick(rng, team.formerPlayers), teamId: team.id }, c));
+      },
       () => this.revertSomething(c),
       () => this.revertSomething(c),
       () => {
@@ -423,6 +448,14 @@ class Simulation {
         this.inHostile = true;
         this.hostile();
         this.inHostile = false;
+        continue;
+      }
+      if (this.state.cancelled) {
+        // A revert of a revert has cancelled the tournament again: the council takes the cancellation back.
+        const taken = this.attempt(
+          revertEvent(this.state, { eventId: this.state.cancelled.eventId }, council(this.now)),
+        );
+        expect(taken).toBe(true);
         continue;
       }
       const next = advance(this.state, system(this.now));
@@ -579,6 +612,7 @@ describe('whole tournaments, 4 to 16 teams', () => {
     // The run really exercised the hostile paths.
     expect(events).toBeGreaterThan(2000);
     expect(stats.revertRoundTrips).toBeGreaterThan(50);
+    expect(stats.cancellations).toBeGreaterThan(10);
     expect(drawnGames).toBeGreaterThan(20);
     expect(stats.rejections.get('drawNotAllowed') ?? 0).toBeGreaterThan(0);
     for (const code of [

@@ -85,8 +85,11 @@ export function mainStageOpen(state: TournamentState): boolean {
  * even played, the phase is 'rounds' again until that encounter has a result. A final that has not started is
  * then taken back by advance() and paired again afterwards; a final that has started stands (see getWarnings).
  * 'completed' therefore always means: nothing is open, and there is a final ranking.
+ *
+ * 'cancelled' wins over everything else for as long as the cancellation is not reverted.
  */
 export function getPhase(state: TournamentState): Phase {
+  if (state.cancelled) return 'cancelled';
   if (state.teams.length === 0) return 'registration';
   if (!state.layout) return 'seeded';
   if (state.final) {
@@ -100,6 +103,11 @@ export function getPhase(state: TournamentState): Phase {
 
 export function isComplete(state: TournamentState): boolean {
   return getPhase(state) === 'completed';
+}
+
+/** Cancelled by the council: over without a ranking, nothing is played, every command but a revert is refused. */
+export function isCancelled(state: TournamentState): boolean {
+  return state.cancelled !== null;
 }
 
 /** The layout the current teams and settings would get. Before the freeze this is what will be frozen. */
@@ -206,12 +214,12 @@ function scheduledStartOf(state: TournamentState, encounter: EncounterState): Ti
 /**
  * The encounters that should be running now.
  *
- * Nothing while paused. Otherwise the open encounters whose round has started (`now` given: whose break is
+ * Nothing while paused or cancelled. Otherwise the open encounters whose round has started (`now` given: whose break is
  * over), in playing order, at most maxParallelEncounters of them and never two with the same team. Encounters
  * that already have a game come first, so lowering the limit does not swap a running encounter for a new one.
  */
 export function activeEncounters(state: TournamentState, now?: Timestamp): ActiveEncounter[] {
-  if (state.paused) return [];
+  if (state.paused || state.cancelled) return [];
   // A final that has not started waits while the main stage is open again: it may have to be paired anew.
   const finalOnHold = finalUntouched(state) && mainStageOpen(state);
   const due = openEncounters(state).filter(
@@ -243,6 +251,8 @@ export type PlayerAction =
   /** In a team, the tournament has not started. */
   | { kind: 'waitForStart'; teamId: TeamId }
   | { kind: 'withdrawn'; teamId: TeamId }
+  /** The council cancelled the tournament. */
+  | { kind: 'cancelled'; teamId: TeamId }
   | { kind: 'paused'; teamId: TeamId }
   | { kind: 'play'; teamId: TeamId; encounterId: EncounterId; opponentId: TeamId; side: Side; gameNumber: number }
   /** The encounter is paired, the round starts after the break. */
@@ -262,6 +272,7 @@ export function nextActionFor(state: TournamentState, playerId: PlayerId, now?: 
   if (team.withdrawn) return { kind: 'withdrawn', teamId };
 
   const phase = getPhase(state);
+  if (phase === 'cancelled') return { kind: 'cancelled', teamId };
   if (phase === 'registration' || phase === 'seeded') return { kind: 'waitForStart', teamId };
   if (phase === 'completed') {
     const rank = getFinalRanking(state)?.find((entry) => entry.teamId === teamId)?.rank ?? 0;
@@ -306,7 +317,7 @@ export interface FinalRankingEntry {
 }
 
 /**
- * The final ranking once the tournament is complete, null before: the winner of the final, the loser of the
+ * The final ranking once the tournament is complete, null before and for a cancelled tournament: the winner of the final, the loser of the
  * final, then everybody else in the order of the standings. Without a final (fewer than two teams left) or
  * without a winner of it (double forfeit) it is the standings as they are. Every team appears exactly once.
  */

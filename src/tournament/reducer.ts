@@ -1,5 +1,5 @@
 import { encounterOutcome, nextGameNumber, sideOf } from './encounter';
-import { applySettingsPatch } from './settings';
+import { applySettingsPatch, resolveSettings } from './settings';
 import {
   ApplyResult,
   EncounterState,
@@ -26,11 +26,13 @@ export const REVERTIBLE_EVENT_TYPES: ReadonlyArray<EventType> = [
   'teamReinstated',
   'playerWithdrawn',
   'playerSubstituted',
+  'playerReinstated',
   'settingsChanged',
   'swissRoundAdded',
   'swissRoundDropped',
   'paused',
   'resumed',
+  'tournamentCancelled',
   'noShowRecorded',
   'warningAcknowledged',
   'eventReverted',
@@ -52,6 +54,7 @@ function emptyDraft(config: TournamentConfig): Draft {
     final: null,
     encounters: {},
     paused: null,
+    cancelled: null,
     noShows: [],
     acknowledgements: [],
     reverted: [],
@@ -337,6 +340,23 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       return null;
     }
 
+    case 'playerReinstated': {
+      const team = findTeam(event.teamId);
+      if (!team) return fail('unknownTeam', `unknown team ${event.teamId}`);
+      const index = team.formerPlayers.indexOf(event.playerId);
+      if (index === -1) return fail('playerNotInTeam', `player ${event.playerId} was never in team ${team.id}`);
+      if (draft.teams.some((candidate) => candidate.players.includes(event.playerId))) {
+        return fail('playerAlreadyInTeam', `player ${event.playerId} already plays in a team`);
+      }
+      // The team size is fixed once the teams are made, so the settings as they are now are the right ones.
+      const { teamSize } = resolveSettings({ gamemode: draft.config.gamemodeSettings, tournament: draft.settings });
+      if (team.players.length >= teamSize) return fail('teamFull', `team ${team.id} is complete`);
+      team.players.push(event.playerId);
+      team.formerPlayers.splice(index, 1);
+      draft.standby = draft.standby.filter((player) => player !== event.playerId);
+      return null;
+    }
+
     case 'settingsChanged':
       draft.settings = applySettingsPatch(draft.settings, event.target, structuredClone(event.patch));
       return null;
@@ -356,6 +376,17 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
     case 'resumed':
       if (!draft.paused) return fail('notPaused', 'the tournament is not paused');
       draft.paused = null;
+      return null;
+
+    case 'tournamentCancelled':
+      // What comes after it in the log still applies (nothing is unplayed); the tournament just stays cancelled
+      // until this event is reverted.
+      if (draft.cancelled) return fail('cancelled', 'the tournament is already cancelled');
+      draft.cancelled = {
+        at: event.at,
+        eventId: event.id,
+        ...(event.reason !== undefined ? { reason: event.reason } : {}),
+      };
       return null;
 
     case 'noShowRecorded':

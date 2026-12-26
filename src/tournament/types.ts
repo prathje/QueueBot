@@ -281,7 +281,9 @@ export type Phase =
    */
   | 'rounds'
   | 'final'
-  | 'completed';
+  | 'completed'
+  /** Ended by the council without a ranking (cancelTournament). Reverting the cancellation brings it back. */
+  | 'cancelled';
 
 export interface SkippedEvent {
   eventId: EventId;
@@ -303,6 +305,8 @@ export interface TournamentState {
   final: FinalState | null;
   encounters: Record<EncounterId, EncounterState>;
   paused: { at: Timestamp; reason?: string } | null;
+  /** Set while the tournament is cancelled. */
+  cancelled: { at: Timestamp; eventId: EventId; reason?: string } | null;
   noShows: NoShowRecord[];
   /** Warnings the council has acknowledged, see getWarnings(). */
   acknowledgements: Acknowledgement[];
@@ -370,11 +374,14 @@ export type EventBody =
   | { type: 'teamReinstated'; teamId: TeamId; reason?: string }
   | { type: 'playerWithdrawn'; playerId: PlayerId; reason?: string }
   | { type: 'playerSubstituted'; teamId: TeamId; out: PlayerId; in: PlayerId; reason?: string }
+  /** A former player of the team (withdrawn or substituted out) is back in it. */
+  | { type: 'playerReinstated'; teamId: TeamId; playerId: PlayerId; reason?: string }
   | { type: 'settingsChanged'; target: SettingsTarget; patch: SettingsPatch; reason?: string }
   | { type: 'swissRoundAdded'; reason?: string }
   | { type: 'swissRoundDropped'; reason?: string }
   | { type: 'paused'; reason?: string }
   | { type: 'resumed'; reason?: string }
+  | { type: 'tournamentCancelled'; reason?: string }
   | {
       type: 'noShowRecorded';
       kind: NoShowKind;
@@ -424,6 +431,8 @@ export type ErrorCode =
   | 'notInSchedule'
   | 'playerNotInTeam'
   | 'playerAlreadyInTeam'
+  | 'teamFull'
+  | 'cancelled'
   | 'notSwiss'
   | 'roundLimit'
   | 'notRevertible'

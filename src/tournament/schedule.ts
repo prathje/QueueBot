@@ -42,7 +42,7 @@ function lastActivity(encounters: EncounterState[], fallback: Timestamp): Timest
  * map time limit plus overhead, times the waves needed with limited servers) and at least until `now`. Rounds
  * that are not paired yet follow one break after the previous end, with the settings as they are now. Before the
  * layout is frozen the previewed layout is used, starting at `now`. null while there is no layout to show (too
- * few teams).
+ * few teams). A cancelled tournament only has what was played.
  */
 export function getSchedule(state: TournamentState, now: Timestamp): Schedule | null {
   const plan = state.layout?.plan ?? previewLayout(state).chosen;
@@ -74,7 +74,7 @@ export function getSchedule(state: TournamentState, now: Timestamp): Schedule | 
     );
   }
   const encountersPerRound = Math.floor(activeTeams(state).length / 2);
-  if (!state.final) {
+  if (!state.final && !state.cancelled) {
     for (let round = state.rounds.length + 1; round <= rounds; round++) {
       const start = started ? Math.max(now, cursor + main.breakMinutes * MINUTE) : now;
       const end = start + roundMinutes(encountersPerRound, main) * MINUTE;
@@ -86,7 +86,7 @@ export function getSchedule(state: TournamentState, now: Timestamp): Schedule | 
 
   if (state.final) {
     addPlayed('final', null, state.final.scheduledStart, [state.encounters[state.final.encounterId]]);
-  } else if (getPhase(state) !== 'completed') {
+  } else if (getPhase(state) !== 'completed' && !state.cancelled) {
     const start = started ? Math.max(now, cursor + final.breakMinutes * MINUTE) : now;
     const end = start + encounterMinutes(final) * MINUTE;
     entries.push({ kind: 'final', round: null, status: 'upcoming', start, end });

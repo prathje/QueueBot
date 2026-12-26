@@ -3,6 +3,7 @@ import {
   addSwissRound,
   advance,
   applyEvent,
+  cancelTournament,
   changeSettings,
   createTournament,
   dropSwissRound,
@@ -14,12 +15,14 @@ import {
   getPhase,
   getSchedule,
   getStandings,
+  isCancelled,
   isComplete,
   nextActionFor,
   overrideGame,
   pause,
   previewLayout,
   recordNoShow,
+  reinstatePlayer,
   reinstateTeam,
   replay,
   reportGame,
@@ -653,6 +656,128 @@ describe('council actions and reverts', () => {
     expect(getStandings(state)).toEqual(before);
     state = run(state, revertEvent(state, { eventId: lastEvent(state).id }, council()));
     expect(state.noShows).toEqual([]);
+  });
+});
+
+describe('cancelling the tournament', () => {
+  it('ends it without a ranking, refuses everything but a revert, and a revert continues where it was', () => {
+    let state = adv(started(4));
+    state = report(state, 'weekly:r1m1', 1, 'A');
+    const before = state;
+    expect(errorCode(cancelTournament(state, {}, system()))).toBe('notAllowed');
+    expect(errorCode(cancelTournament(state, {}, player('T1a')))).toBe('notAllowed');
+    state = run(state, cancelTournament(state, { reason: 'server outage' }, council(T0 + MINUTE)));
+    const cancellation = lastEvent(state).id;
+    expect(state.cancelled).toEqual({ at: T0 + MINUTE, eventId: cancellation, reason: 'server outage' });
+    expect(getPhase(state)).toBe('cancelled');
+    expect(isCancelled(state)).toBe(true);
+    expect(isComplete(state)).toBe(false);
+    expect(getFinalRanking(state)).toBeNull();
+    expect(activeEncounters(state)).toEqual([]);
+    expect(nextActionFor(state, 'T2a')).toEqual({ kind: 'cancelled', teamId: 'T2' });
+    expect(getSchedule(state, T0)!.entries.map((entry) => entry.kind)).toEqual(['round']);
+    // What was played is still there.
+    expect(getStandings(state)[0]).toMatchObject({ teamId: 'T1', points: 1 });
+
+    expect(advance(state, system())).toEqual({ ok: true, events: [] });
+    const refused = [
+      reportGame(state, { encounterId: 'weekly:r1m2', gameNumber: 1, winner: 'A' }, system()),
+      startGame(state, { encounterId: 'weekly:r1m2' }, system()),
+      withdrawTeam(state, { teamId: 'T1' }, player('T1a')),
+      withdrawPlayer(state, { playerId: 'T1a' }, player('T1a')),
+      forfeitEncounter(state, { encounterId: 'weekly:r1m2', by: 'A' }, council()),
+      overrideGame(state, { encounterId: 'weekly:r1m1', gameNumber: 1, winner: 'B' }, council()),
+      changeSettings(state, { patch: { bestOf: 3 } }, council()),
+      pause(state, {}, council()),
+      recordNoShow(state, { kind: 'other', teamId: 'T1' }, system()),
+      cancelTournament(state, {}, council()),
+    ];
+    expect(refused.map(errorCode)).toEqual(refused.map(() => 'cancelled'));
+
+    state = run(state, revertEvent(state, { eventId: cancellation }, council()));
+    expect(derived({ ...state, reverted: [] })).toEqual(derived(before));
+    expect(getPhase(state)).toBe('rounds');
+    // The revert of the revert cancels it again.
+    const again = run(state, revertEvent(state, { eventId: lastEvent(state).id }, council()));
+    expect(getPhase(again)).toBe('cancelled');
+    // Played on, and then the old revert is taken back after all: cancelled, with everything that was played.
+    state = report(state, 'weekly:r1m2', 1, 'A');
+    state = adv(state);
+    const late = run(state, revertEvent(state, { eventId: state.events[state.events.length - 4].id }, council()));
+    expect(getPhase(late)).toBe('cancelled');
+    expect(late.rounds).toHaveLength(2);
+    expect(late.skipped).toEqual([]);
+  });
+
+  it('is possible before the start and after the end', () => {
+    const fresh = createTournament(makeConfig());
+    const early = run(fresh, cancelTournament(fresh, {}, council()));
+    expect(getPhase(early)).toBe('cancelled');
+    expect(errorCode(finaliseTeams(early, { teams: makeTeams(4) }, system()))).toBe('cancelled');
+
+    let state = started(4);
+    for (let round = 1; round <= 3; round++) state = playRound(adv(state), round, ['A', 'A']);
+    state = adv(state);
+    state = report(state, 'weekly:final', 1, 'A');
+    state = report(state, 'weekly:final', 2, 'A');
+    const ranking = getFinalRanking(state);
+    expect(ranking).not.toBeNull();
+    state = run(state, cancelTournament(state, { reason: 'cheating all over' }, council()));
+    expect(getFinalRanking(state)).toBeNull();
+    state = run(state, revertEvent(state, { eventId: lastEvent(state).id }, council()));
+    expect(getFinalRanking(state)).toEqual(ranking);
+  });
+});
+
+describe('reinstating a player', () => {
+  it('brings a player who left back into the team, if there is room', () => {
+    let state = adv(started(4));
+    state = run(state, withdrawPlayer(state, { playerId: 'T1a' }, player('T1a')));
+    expect(state.teams[0]).toMatchObject({ players: ['T1b'], formerPlayers: ['T1a'] });
+    expect(errorCode(reinstatePlayer(state, { playerId: 'T1a' }, player('T1a')))).toBe('notAllowed');
+    expect(errorCode(reinstatePlayer(state, { playerId: 'T1a' }, system()))).toBe('notAllowed');
+    expect(errorCode(reinstatePlayer(state, { playerId: 'T1b' }, council()))).toBe('playerAlreadyInTeam');
+    expect(errorCode(reinstatePlayer(state, { playerId: 'nobody' }, council()))).toBe('unknownPlayer');
+    expect(errorCode(reinstatePlayer(state, { playerId: 'T1a', teamId: 'T2' }, council()))).toBe('playerNotInTeam');
+    expect(errorCode(reinstatePlayer(state, { playerId: 'T1a', teamId: 'T9' }, council()))).toBe('unknownTeam');
+    state = run(state, reinstatePlayer(state, { playerId: 'T1a', reason: 'misclick' }, council()));
+    expect(state.teams[0]).toMatchObject({ players: ['T1b', 'T1a'], formerPlayers: [] });
+    expect(lastEvent(state)).toMatchObject({ type: 'playerReinstated', teamId: 'T1', playerId: 'T1a' });
+    const reverted = run(state, revertEvent(state, { eventId: lastEvent(state).id }, council()));
+    expect(reverted.teams[0]).toMatchObject({ players: ['T1b'], formerPlayers: ['T1a'] });
+
+    // Substituted out: the place is taken.
+    state = run(state, substitutePlayer(state, { teamId: 'T2', out: 'T2a', in: 'sub1' }, council()));
+    expect(errorCode(reinstatePlayer(state, { playerId: 'T2a' }, council()))).toBe('teamFull');
+    state = run(state, withdrawPlayer(state, { playerId: 'sub1' }, council()));
+    state = run(state, reinstatePlayer(state, { playerId: 'T2a' }, council()));
+    expect(state.teams[1]).toMatchObject({ players: ['T2b', 'T2a'], formerPlayers: ['sub1'] });
+    // A substitute who left standby was never in a team: revert the withdrawal instead.
+    state = run(state, withdrawPlayer(state, { playerId: 'sub2' }, player('sub2')));
+    expect(errorCode(reinstatePlayer(state, { playerId: 'sub2' }, council()))).toBe('unknownPlayer');
+  });
+
+  it('asks which team when the player was in several, and never overfills a team through reverts', () => {
+    let state = adv(started(4));
+    const c = council();
+    state = run(state, withdrawPlayer(state, { playerId: 'T1a' }, c));
+    state = run(state, substitutePlayer(state, { teamId: 'T2', out: 'T2a', in: 'T1a' }, c));
+    state = run(state, withdrawPlayer(state, { playerId: 'T1a' }, c));
+    expect(errorCode(reinstatePlayer(state, { playerId: 'T1a' }, c))).toBe('invalidInput');
+    state = run(state, reinstatePlayer(state, { playerId: 'T1a', teamId: 'T1' }, c));
+    expect(state.teams[0].players).toEqual(['T1b', 'T1a']);
+    expect(state.teams[1].players).toEqual(['T2b']);
+
+    // T3: a leaves, b is replaced by c; b comes back, that is reverted, a comes back, the revert is reverted.
+    state = run(state, withdrawPlayer(state, { playerId: 'T3a' }, c));
+    state = run(state, substitutePlayer(state, { teamId: 'T3', out: 'T3b', in: 'sub1' }, c));
+    state = run(state, reinstatePlayer(state, { playerId: 'T3b' }, c));
+    state = run(state, revertEvent(state, { eventId: lastEvent(state).id }, c));
+    const revert = lastEvent(state).id;
+    state = run(state, reinstatePlayer(state, { playerId: 'T3a' }, c));
+    state = run(state, revertEvent(state, { eventId: revert }, c));
+    expect(state.teams[2].players).toEqual(['sub1', 'T3b']);
+    expect(state.skipped).toEqual([{ eventId: state.events[state.events.length - 2].id, code: 'teamFull' }]);
   });
 });
 
