@@ -692,10 +692,17 @@ export class MatchHandler {
       }
 
       this.match.readyPlayers.push(user.id);
-      await interaction.editReply({ content: 'You are ready!' });
 
-      if (this.match.readyPlayers.length === this.match.players.length) {
-        await this.startMatch(); // this will update the match and the message
+      // Decided before anything is awaited: once everyone is ready the match is in progress and the ready timer is
+      // gone, so the timer can never cancel a match "nobody was not ready" for. As long as the state is READY_UP
+      // there is at least one player who is not ready.
+      const allReady = this.match.players.every((id) => this.match.readyPlayers.includes(id));
+      if (allReady) this.beginMatch();
+
+      await this.answer(interaction, 'You are ready!');
+
+      if (allReady) {
+        await this.announceMatchStart(); // this will update the match and the message
       } else {
         await this.updateMatch();
         await this.updateMatchMessage();
@@ -709,9 +716,20 @@ export class MatchHandler {
     }
   }
 
-  private async startMatch(): Promise<void> {
-    if (this.match.state !== MatchState.READY_UP) return;
+  /**
+   * Answers a click whose effect has already been applied. The answer is only a courtesy: if it cannot be sent, the
+   * click still counts and its consequences are still persisted.
+   */
+  private async answer(interaction: ButtonInteraction, content: string): Promise<void> {
+    try {
+      await interaction.editReply({ content });
+    } catch (error) {
+      console.error(`Error answering a click in match ${this.match.id}:`, error);
+    }
+  }
 
+  /** READY_UP -> IN_PROGRESS, synchronously. Follow it with announceMatchStart. */
+  private beginMatch(): void {
     if (this.readyTimeout) {
       clearTimeout(this.readyTimeout);
       this.readyTimeout = null;
@@ -725,9 +743,13 @@ export class MatchHandler {
       this.voteTimeout = null;
       this.runGuarded('vote timeout', () => this.cancelMatch('Vote timeout exceeded', 'vote_timeout'));
     }, this.options.voteTimeoutMs);
+  }
 
+  /** Persists and announces the start. The match may already have moved on (a forced result, say): then it is skipped. */
+  private async announceMatchStart(): Promise<void> {
     await this.updateMatch();
     await this.updateMatchMessage();
+    if (this.match.state !== MatchState.IN_PROGRESS) return;
     await this.sendToChannel({ content: '🎮 **Match started!** Good luck and have fun!', embeds: [] });
   }
 
@@ -757,10 +779,19 @@ export class MatchHandler {
 
       this.match.votes[voteType].push(user.id);
 
-      const voteLabels = { team1: TeamName.TEAM1, team2: TeamName.TEAM2, cancel: 'Cancel' };
-      await interaction.editReply({ content: `You voted for ${voteLabels[voteType]}!` });
+      // Decided before anything is awaited: a vote that decides the match ends it right here, so neither the vote
+      // timeout nor a forced result or cancel can get in between the vote and its consequence.
+      const ending = this.applyVotes();
 
-      await this.checkVoteResults();
+      const voteLabels = { team1: TeamName.TEAM1, team2: TeamName.TEAM2, cancel: 'Cancel' };
+      await this.answer(interaction, `You voted for ${voteLabels[voteType]}!`);
+
+      if (ending) {
+        await ending;
+      } else {
+        await this.updateMatch();
+        await this.updateMatchMessage();
+      }
     } catch (error) {
       console.error('Error handling vote:', error);
       try {
@@ -769,27 +800,21 @@ export class MatchHandler {
     }
   }
 
-  private async checkVoteResults(): Promise<void> {
-    // Only process votes if match is still in progress
-    if (this.match.state !== MatchState.IN_PROGRESS) {
-      await this.updateMatchMessage();
-      return;
-    }
+  /**
+   * Ends the match if the votes decide it. Synchronous up to and including the state change; returns the reporting
+   * of the end (see finalizeResult / cancelMatch), or null while the match is undecided.
+   */
+  private applyVotes(): Promise<void> | null {
+    if (this.match.state !== MatchState.IN_PROGRESS) return null;
 
     // Without the cancel vote, cancel votes are never counted (none can be cast, but a restored match might have some).
     const votes = this.options.allowCancelVote ? this.match.votes : { ...this.match.votes, cancel: [] };
     const decision = evaluateVotes(votes, this.match.players.length);
 
-    if (decision === 'cancel') {
-      await this.cancelMatch('Match cancelled by player vote', 'cancel_vote');
-    } else if (decision === 'team1') {
-      await this.finalizeResult(1, 'votes');
-    } else if (decision === 'team2') {
-      await this.finalizeResult(2, 'votes');
-    } else {
-      await this.updateMatch();
-      await this.updateMatchMessage();
-    }
+    if (decision === 'cancel') return this.cancelMatch('Match cancelled by player vote', 'cancel_vote');
+    if (decision === 'team1') return this.finalizeResult(1, 'votes');
+    if (decision === 'team2') return this.finalizeResult(2, 'votes');
+    return null;
   }
 
   /**

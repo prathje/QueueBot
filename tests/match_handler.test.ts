@@ -2135,6 +2135,207 @@ describe('MatchHandler', () => {
     });
   });
 
+  // A click is answered (editReply) before its consequences are persisted. Whatever happens during that await - a
+  // timer, a forced result - must find the match in the state the click has already put it in.
+  describe('a click that is still being answered', () => {
+    /** Clicks a button whose answer stays pending until `answered` is resolved. */
+    const slowClick = async (t: Awaited<ReturnType<typeof setup>>, button: Button, userId: string) => {
+      const answered = createDeferred<any>();
+      const interaction = createFakeButtonInteraction(`${button}_${MATCH_ID}`, userId);
+      interaction.editReply.mockImplementationOnce(() => answered.promise);
+      t.client.emit('interactionCreate', interaction);
+      await flushPromises();
+      expect(interaction.editReply).toHaveBeenCalledTimes(1);
+      return { interaction, answered };
+    };
+
+    it('starts the match when the ready timeout fires while the last Ready click is being answered', async () => {
+      const t = await setup(2);
+      await t.click('ready', 'p1');
+      await advanceTime(READY_TIMEOUT - 1);
+      const { answered } = await slowClick(t, 'ready', 'p2');
+
+      await advanceTime(1);
+
+      expect(t.handler.getState()).toBe(MatchState.IN_PROGRESS);
+      expect(t.onMatchEnd).not.toHaveBeenCalled();
+
+      answered.resolve(undefined);
+      await flushPromises();
+
+      expect(t.handler.getState()).toBe(MatchState.IN_PROGRESS);
+      expect(persistedState()).toBe(MatchState.IN_PROGRESS);
+      expect(t.match.startedAt).toBeInstanceOf(Date);
+      expect(t.textChannel.sentMessages.some((m) => /Match started/.test(m.payload.content))).toBe(true);
+      expect(t.onMatchEnd).not.toHaveBeenCalled();
+
+      // It is an ordinary running match from here on: the vote timeout counts from the last Ready click, which
+      // came 1 ms before the ready timeout.
+      await advanceTime(VOTE_TIMEOUT - 2);
+      expect(t.handler.getState()).toBe(MatchState.IN_PROGRESS);
+      await advanceTime(1);
+      expect(t.onMatchEnd).toHaveBeenCalledWith(expect.objectContaining({ reason: 'vote_timeout' }));
+    });
+
+    it('cancels with the players who are really not ready when a Ready click that is not the last is being answered', async () => {
+      const t = await setup(4);
+      await t.click('ready', 'p1');
+      await advanceTime(READY_TIMEOUT - 1);
+      const { answered } = await slowClick(t, 'ready', 'p3');
+
+      await advanceTime(1);
+
+      expect(t.handler.getState()).toBe(MatchState.CANCELLED);
+      expect(t.onMatchEnd).toHaveBeenCalledTimes(1);
+      expect(t.onMatchEnd).toHaveBeenCalledWith({
+        matchId: MATCH_ID,
+        outcome: 'cancelled',
+        reason: 'ready_timeout',
+        notReadyPlayers: ['p2', 'p4'],
+      });
+
+      answered.resolve(undefined);
+      await flushPromises();
+      expect(t.handler.getState()).toBe(MatchState.CANCELLED);
+      expect(persistedState()).toBe(MatchState.CANCELLED);
+      expect(t.match.startedAt).toBeNull();
+
+      await advanceTime(CLOSE_DELAY);
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(t.onMatchClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('starts the match even if the last Ready click cannot be answered', async () => {
+      const t = await setup(2);
+      await t.click('ready', 'p1');
+      const interaction = createFakeButtonInteraction(`ready_${MATCH_ID}`, 'p2');
+      failAlways(interaction.editReply, new Error('Unknown interaction'));
+      t.client.emit('interactionCreate', interaction);
+      await flushPromises();
+
+      expect(t.handler.getState()).toBe(MatchState.IN_PROGRESS);
+      expect(persistedState()).toBe(MatchState.IN_PROGRESS);
+
+      await advanceTime(READY_TIMEOUT + CLOSE_DELAY);
+      expect(t.handler.getState()).toBe(MatchState.IN_PROGRESS);
+      expect(t.onMatchEnd).not.toHaveBeenCalled();
+    });
+
+    it('persists a Ready click that is not the last even if it cannot be answered', async () => {
+      const t = await setup(4);
+      const interaction = createFakeButtonInteraction(`ready_${MATCH_ID}`, 'p2');
+      failAlways(interaction.editReply, new Error('Unknown interaction'));
+      t.client.emit('interactionCreate', interaction);
+      await flushPromises();
+
+      expect(t.handler.getState()).toBe(MatchState.READY_UP);
+      expect(MatchModel.fake.docs[0].readyPlayers).toEqual(['p2']);
+    });
+
+    it('completes the match when the vote timeout fires while the deciding vote is being answered', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      await t.vote([['p1', 'team2']]);
+      await advanceTime(VOTE_TIMEOUT - 1);
+      const { answered } = await slowClick(t, 'vote_team2', 'p2');
+
+      await advanceTime(1);
+
+      expect(t.handler.getState()).toBe(MatchState.COMPLETED);
+      expect(t.match.winningTeam).toBe(2);
+
+      answered.resolve(undefined);
+      await flushPromises();
+
+      expect(t.handler.getState()).toBe(MatchState.COMPLETED);
+      expect(MatchResultModel.fake.docs).toHaveLength(1);
+      expect(t.onMatchEnd).toHaveBeenCalledTimes(1);
+      expect(t.onMatchEnd).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: 'completed', reason: 'votes', winningTeam: 2, resultSaved: true }),
+      );
+      expect(t.order).toEqual(['result', 'end']);
+      await advanceTime(CLOSE_DELAY);
+      expect(t.order).toEqual(['result', 'end', 'close']);
+    });
+
+    it('cancels the match when the vote timeout fires while a vote that decides nothing is being answered', async () => {
+      const t = await setup(4);
+      await t.readyAll();
+      await advanceTime(VOTE_TIMEOUT - 1);
+      const { answered } = await slowClick(t, 'vote_team1', 'p1');
+
+      await advanceTime(1);
+      answered.resolve(undefined);
+      await flushPromises();
+
+      expect(t.handler.getState()).toBe(MatchState.CANCELLED);
+      expect(t.onMatchEnd).toHaveBeenCalledTimes(1);
+      expect(t.onMatchEnd).toHaveBeenCalledWith(expect.objectContaining({ reason: 'vote_timeout' }));
+      expect(MatchResultModel.fake.instances).toHaveLength(0);
+    });
+
+    it('keeps the voted result when forceCancel arrives while the deciding vote is being answered', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      await t.vote([['p1', 'team1']]);
+      const { answered } = await slowClick(t, 'vote_team1', 'p2');
+
+      await t.handler.forceCancel('shutdown');
+
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(t.order).toEqual(['result', 'end', 'close']);
+      expect(MatchResultModel.fake.docs).toHaveLength(1);
+      expect(MatchModel.fake.docs[0]).toMatchObject({ outcome: 'completed', winningTeam: 1 });
+      expect(t.onMatchEnd).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'completed', reason: 'votes' }));
+      answered.resolve(undefined);
+      await flushPromises();
+    });
+
+    it('refuses forceResult once the deciding vote is cast, even while that vote is being answered', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      await t.vote([['p1', 'team1']]);
+      const { answered } = await slowClick(t, 'vote_team1', 'p2');
+
+      expect(await t.handler.forceResult(2, 'council')).toBe(false);
+      answered.resolve(undefined);
+      await flushPromises();
+
+      expect(MatchResultModel.fake.docs).toHaveLength(1);
+      expect(MatchResultModel.fake.docs[0]).toMatchObject({ winningTeam: 1, resultSource: 'votes' });
+      expect(t.onMatchEnd).toHaveBeenCalledTimes(1);
+    });
+
+    it('cancels by vote when the vote timeout fires while the deciding cancel vote is being answered', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      await t.vote([['p1', 'cancel']]);
+      await advanceTime(VOTE_TIMEOUT - 1);
+      const { answered } = await slowClick(t, 'vote_cancel', 'p2');
+
+      await advanceTime(1);
+      answered.resolve(undefined);
+      await flushPromises();
+
+      expect(t.onMatchEnd).toHaveBeenCalledTimes(1);
+      expect(t.onMatchEnd).toHaveBeenCalledWith({ matchId: MATCH_ID, outcome: 'cancelled', reason: 'cancel_vote' });
+    });
+
+    it('decides the match even if the deciding vote cannot be answered', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      await t.vote([['p1', 'team1']]);
+      const interaction = createFakeButtonInteraction(`vote_team1_${MATCH_ID}`, 'p2');
+      failAlways(interaction.editReply, new Error('Unknown interaction'));
+      t.client.emit('interactionCreate', interaction);
+      await flushPromises();
+
+      expect(t.handler.getState()).toBe(MatchState.COMPLETED);
+      expect(MatchResultModel.fake.docs).toHaveLength(1);
+      expect(t.order).toEqual(['result', 'end']);
+    });
+  });
+
   // The tournament context itself (and the webhook payload) is covered in match_context.test.ts.
   describe('result source on the MatchResult', () => {
     it('is votes for a voted result of a queue match, which carries no tournament context', async () => {
