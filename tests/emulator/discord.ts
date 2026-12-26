@@ -1072,7 +1072,7 @@ export abstract class EmulatedInteraction extends Emulated {
     readonly channel: EmulatedTextChannel,
     guards: GuardName[],
   ) {
-    super(real, label, ['token', 'version', 'appPermissions', 'memberPermissions', 'guildLocale', 'entitlements']);
+    super(real, label, ['token', 'version', 'appPermissions', 'guildLocale', 'entitlements']);
     this.id = discord.newId();
     for (const guard of INTERACTION_GUARDS) {
       Object.defineProperty(this, guard, { value: () => guards.includes(guard), enumerable: false });
@@ -1099,6 +1099,11 @@ export abstract class EmulatedInteraction extends Emulated {
 
   get member(): EmulatedMember | null {
     return this.discord.guild.memberList.get(this.user.id) ?? null;
+  }
+
+  /** The permissions of the user in the channel of the interaction, overwrites included (as Discord sends them). */
+  get memberPermissions(): djs.PermissionsBitField {
+    return this.discord.permissionsFor(this.user.id, this.channel);
   }
 
   inGuild(): boolean {

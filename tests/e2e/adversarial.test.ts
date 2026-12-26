@@ -1117,10 +1117,10 @@ describe('permissions and information', () => {
     expect(eve.member!.permissions.has('Administrator')).toBe(false);
   });
 
-  // EXPLOIT (bot.ts handleSlashCommand): no permission check in the bot. Discord enforces default_member_permissions,
-  // but a server admin can override them per command in the integration settings (or grant them by accident), and
-  // then any member can disable queues and change map pools. Defence in depth; see also commands.test.ts.
-  it.failing('refuses the queue admin commands from a non-admin even when Discord delivers them', async () => {
+  // Discord enforces default_member_permissions, but a server admin can override them per command in the integration
+  // settings (or grant them by accident). The bot checks the permission itself (bot.ts handleSlashCommand), so that
+  // not just any member can then disable queues and change map pools. Defence in depth; see also commands.test.ts.
+  it('refuses the queue admin commands from a non-admin even when Discord delivers them', async () => {
     const eve = world.player('eve');
     await world.player('alice').clickIn(queue, 'Join Queue');
 
@@ -1137,9 +1137,8 @@ describe('permissions and information', () => {
     expect(replies.map((reply) => reply.ephemeral)).toEqual([true, true, true]);
   });
 
-  // EXPLOIT (bot.ts handleSlashCommand / commands/export.ts): as above; the export hands every player's Discord id,
-  // name and rating to whoever gets the command through.
-  it.failing('refuses the export commands from a non-admin even when Discord delivers them', async () => {
+  // As above; the export would hand every player's Discord id, name and rating to whoever gets the command through.
+  it('refuses the export commands from a non-admin even when Discord delivers them', async () => {
     const match = await startMatch(world, 'duel-2v2', FOUR);
     await decide(match, 'Red');
     await passCloseDelay();

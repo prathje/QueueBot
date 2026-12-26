@@ -33,9 +33,33 @@ describe('slash commands', () => {
     expect(() => world.discord.validateCommand(world.player('alice').id, 'queue_disable', {})).toThrow(/not available/);
   });
 
-  it('are not checked by the bot itself: it trusts Discord to only deliver them from administrators', async () => {
+  it('are checked by the bot itself: it does not trust Discord to only deliver them from administrators', async () => {
     // What happens if a server admin overrides the command permissions in the integration settings.
-    const reply = await world.player('alice').slash('queue_disable', { in: queue, force: true });
+    const alice = world.player('alice');
+    const replies = [
+      await alice.slash('queue_disable', { in: queue, force: true }),
+      await alice.slash('queue_enable', { in: queue, force: true }),
+      await alice.slash('queue_set_algorithm', { in: queue, force: true, options: { algorithm: 'random teams' } }),
+      await alice.slash('queue_map_add', { in: queue, force: true, options: { map: 'dm_new' } }),
+      await alice.slash('queue_map_remove', { in: queue, force: true, options: { map: 'ctf_one' } }),
+      await alice.slash('export_matches', { in: leaderboard, force: true }),
+      await alice.slash('export_players', { in: leaderboard, force: true }),
+    ];
+    await world.advance(MESSAGE_UPDATE_MS);
+
+    for (const reply of replies) {
+      expect(reply.content).toBe('You need to be an administrator to use this command.');
+      expect(reply.ephemeral).toBe(true);
+      expect(reply.files).toEqual([]);
+    }
+    expect(queue.history[0].findButton('Join Queue')?.disabled).toBe(false);
+    expect(fields(queue.history[0])).toMatchObject({ Algorithm: 'fair teams' });
+    expect(queue.history[0].text).not.toContain('dm_new');
+    expect(queue.history[0].text).toContain('ctf_one');
+  });
+
+  it('are accepted from an administrator', async () => {
+    const reply = await admin.slash('queue_disable', { in: queue });
 
     expect(reply.content).toBe('Queue **Duel 2v2** has been disabled. All players have been removed.');
   });

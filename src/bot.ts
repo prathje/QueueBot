@@ -1,4 +1,4 @@
-import { Client, GatewayIntentBits, Guild, ChatInputCommandInteraction } from 'discord.js';
+import { Client, GatewayIntentBits, Guild, ChatInputCommandInteraction, PermissionFlagsBits } from 'discord.js';
 import { config, validateEnvironment } from './config/environment';
 import { connectToDatabase } from './config/database';
 import { Gamemode } from './services/gamemode';
@@ -6,8 +6,19 @@ import { StartupResetService } from './services/startup_reset';
 import { Mutex } from './utils/mutex';
 import { GamemodeConfig } from './types';
 import { deployCommands } from './commands/deploy';
+import { commands } from './commands';
 import { handleExportCommand } from './commands/export';
 import { MatchmakingAlgorithm } from './services/matchmaking';
+
+/** The commands that are deployed for administrators only (default_member_permissions): all of them so far. */
+const ADMIN_COMMAND_NAMES: ReadonlySet<string> = new Set(
+  commands
+    .filter((command) => {
+      const permissions = command.default_member_permissions;
+      return permissions != null && (BigInt(permissions) & PermissionFlagsBits.Administrator) !== 0n;
+    })
+    .map((command) => command.name),
+);
 
 /** The gamemodes and queues the bot runs unless QueueBotOptions.gamemodeConfigs says otherwise. */
 export const DEFAULT_GAMEMODE_CONFIGS: GamemodeConfig[] = [
@@ -293,6 +304,20 @@ export class QueueBot {
   private async handleSlashCommand(interaction: ChatInputCommandInteraction): Promise<void> {
     try {
       const { commandName, channelId } = interaction;
+
+      // Discord only offers these commands to administrators, but a server can override that per command in its
+      // integration settings. The bot does not rely on it: an admin command is for administrators, full stop.
+      if (
+        ADMIN_COMMAND_NAMES.has(commandName) &&
+        !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)
+      ) {
+        console.log(`Refused /${commandName} from ${interaction.user.id}: not an administrator`);
+        await interaction.reply({
+          content: 'You need to be an administrator to use this command.',
+          ephemeral: true,
+        });
+        return;
+      }
 
       if (commandName === 'export_matches' || commandName === 'export_players') {
         let targetGamemode = null;
