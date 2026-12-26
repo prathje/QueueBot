@@ -1,4 +1,5 @@
 import {
+  acknowledgeWarning,
   activeEncounters,
   activeTeams,
   addSwissRound,
@@ -30,6 +31,7 @@ import {
   getPhase,
   getSchedule,
   getStandings,
+  getWarnings,
   inlineName,
   isComplete,
   nextActionFor,
@@ -839,7 +841,7 @@ describe('council mistakes stay recoverable', () => {
   });
 
   // Was an attack: the phase stayed 'completed', with a ranking, while a group encounter was open again.
-  it.failing('is not complete while an encounter of the main stage is open again (was an attack)', () => {
+  it('is not complete while an encounter of the main stage is open again (was an attack)', () => {
     let state = adv(started(4));
     const id = state.rounds[0].encounterIds[1];
     state = run(state, forfeitEncounter(state, { encounterId: id, by: 'A' }, council()));
@@ -859,7 +861,7 @@ describe('council mistakes stay recoverable', () => {
   });
 
   // Was an attack: the final stayed T1 v T3 although the corrected result made T2 second.
-  it.failing('pairs the final again when it has not started and the top two changed (was an attack)', () => {
+  it('pairs the final again when it has not started and the top two changed (was an attack)', () => {
     let state = adv(started(4));
     const id = state.rounds[0].encounterIds[1];
     expect(state.encounters[id]).toMatchObject({ teamA: 'T2', teamB: 'T3' });
@@ -878,7 +880,7 @@ describe('council mistakes stay recoverable', () => {
   });
 
   // Was an attack: a dropped round came back after the final was paired; it was never played.
-  it.failing('plays a Swiss round that comes back after the final was paired (was an attack)', () => {
+  it('plays a Swiss round that comes back after the final was paired (was an attack)', () => {
     let state = adv(started(8));
     expect(state.layout!.plan.format).toBe('swiss');
     const planned = totalRounds(state);
@@ -890,6 +892,129 @@ describe('council mistakes stay recoverable', () => {
     state = playToEnd(state);
     expect(state.rounds).toHaveLength(totalRounds(state));
     expect(state.rounds).toHaveLength(planned);
+  });
+
+  /** Four teams; T2 forfeits against T3 in round 1, so the final is T1 v T3. Returns the id of the forfeit. */
+  const wrongFinal = (): { state: TournamentState; forfeit: string; id: string } => {
+    let state = adv(started(4));
+    const id = state.rounds[0].encounterIds[1];
+    state = run(state, forfeitEncounter(state, { encounterId: id, by: 'A' }, council()));
+    const forfeit = last(state).id;
+    state = playMainStage(state);
+    expect(finalists(state)).toEqual(['T1', 'T3']);
+    return { state, forfeit, id };
+  };
+  const t2Wins: Picker = (encounter) =>
+    encounter.teamA === 'T2' && encounter.teamB === 'T3' ? 'A' : betterSeed(encounter);
+
+  it('lets a final that was played stand and warns the council until it acknowledges', () => {
+    const start = wrongFinal();
+    let state = playToEnd(start.state);
+    expect(getWarnings(state)).toEqual([]);
+    expect(errorCode(acknowledgeWarning(state, {}, council()))).toBe('noWarning');
+    state = run(state, revertEvent(state, { eventId: start.forfeit }, council()));
+    // The main stage is open again: no ranking, and no warning yet because the standings are not settled.
+    expect(getPhase(state)).toBe('rounds');
+    expect(getWarnings(state)).toEqual([]);
+    expect(advance(state, system())).toEqual({ ok: true, events: [] });
+    state = playOpen(state, t2Wins);
+    expect(advance(state, system())).toEqual({ ok: true, events: [] });
+    expect(getPhase(state)).toBe('completed');
+    // T2 is second now, but the final T1 v T3 was played: it stands, and so does the ranking that follows.
+    expect(finalists(state)).toEqual(['T1', 'T3']);
+    expect(getFinalRanking(state)!.map((entry) => entry.teamId)).toEqual(['T1', 'T3', 'T2', 'T4']);
+    const warning = { kind: 'finalNotTopTwo', finalists: ['T1', 'T3'], topTwo: ['T1', 'T2'] };
+    expect(getWarnings(state)).toEqual([{ ...warning, acknowledged: false }]);
+    expect(formatFinal(state).join('\n')).toContain('the council has to acknowledge');
+
+    expect(errorCode(acknowledgeWarning(state, {}, system()))).toBe('notAllowed');
+    expect(errorCode(acknowledgeWarning(state, {}, player('T2a')))).toBe('notAllowed');
+    state = run(state, acknowledgeWarning(state, { reason: 'the final was played in good faith' }, council()));
+    const acknowledgement = last(state).id;
+    expect(getWarnings(state)).toEqual([{ ...warning, acknowledged: true }]);
+    expect(formatFinal(state).join('\n')).toContain('acknowledged by the council');
+    expect(errorCode(acknowledgeWarning(state, {}, council()))).toBe('noWarning');
+    expect(json(replay(state.config, state.events))).toBe(json(state));
+    // The acknowledgement can be taken back, and it only covers the situation it was given for.
+    const taken = run(state, revertEvent(state, { eventId: acknowledgement }, council()));
+    expect(getWarnings(taken)).toEqual([{ ...warning, acknowledged: false }]);
+    const again = run(state, overrideGame(state, { encounterId: start.id, gameNumber: 1, winner: 'B' }, council()));
+    expect(getWarnings(again)).toEqual([]);
+  });
+
+  it('lets a final that has started stand as well, and plays the reopened encounter first', () => {
+    const start = wrongFinal();
+    const final = start.state.final!.encounterId;
+    let state = run(start.state, startGame(start.state, { encounterId: final }, system()));
+    state = run(state, revertEvent(state, { eventId: start.forfeit }, council()));
+    expect(getPhase(state)).toBe('rounds');
+    expect(advance(state, system())).toEqual({ ok: true, events: [] });
+    // T3 is in the reopened encounter and in the final: the game that is running is not interrupted.
+    expect(activeEncounters(state).map((entry) => entry.encounter.id)).toEqual([final]);
+    state = playOpen(state, t2Wins);
+    expect(getPhase(state)).toBe('completed');
+    expect(state.final!.encounterId).toBe(final);
+    expect(getWarnings(state)).toMatchObject([{ kind: 'finalNotTopTwo', acknowledged: false }]);
+  });
+
+  it('holds a final that has not started while the main stage is open, and pairs it under a new id', () => {
+    const start = wrongFinal();
+    let state = run(start.state, revertEvent(start.state, { eventId: start.forfeit }, council()));
+    const revert = last(state).id;
+    // Before advance has run, nobody is sent into the final.
+    expect(activeEncounters(state).map((entry) => entry.encounter.id)).toEqual([start.id]);
+    expect(nextActionFor(state, 'T1a').kind).not.toBe('play');
+    // While paused nothing is paired, not even again.
+    const paused = run(state, pause(state, {}, council()));
+    expect(errorCode(advance(paused, system()))).toBe('paused');
+    state = adv(state);
+    expect(last(state)).toMatchObject({ type: 'finalUnpaired', encounterId: 'weekly:final' });
+    expect(state.final).toBeNull();
+    expect(state.encounters['weekly:final']).toBeUndefined();
+    expect(errorCode(startGame(state, { encounterId: 'weekly:final' }, system()))).toBe('unknownEncounter');
+    state = playMainStage(playOpen(state, t2Wins));
+    expect(state.final!.encounterId).toBe('weekly:final-2');
+    expect(finalists(state)).toEqual(['T1', 'T2']);
+    // The council changes its mind: the forfeit is back, T3 is second again, and the final follows once more.
+    state = run(state, revertEvent(state, { eventId: revert }, council()));
+    expect(getPhase(state)).toBe('final');
+    expect(finalists(state)).toEqual(['T1', 'T2']);
+    state = adv(state);
+    expect(state.final!.encounterId).toBe('weekly:final-3');
+    expect(finalists(state)).toEqual(['T1', 'T3']);
+    expect(state.events.slice(-2).map((event) => event.type)).toEqual(['finalUnpaired', 'finalPaired']);
+    expect(advance(state, system())).toEqual({ ok: true, events: [] });
+    expect(json(replay(state.config, state.events))).toBe(json(state));
+    // A final that has started cannot be taken back, whatever is in the log.
+    const begun = run(state, startGame(state, { encounterId: 'weekly:final-3' }, system()));
+    const unpair = { id: 'x', at: T0, actor: 'system', role: 'system', type: 'finalUnpaired' } as const;
+    expect(applyEvent(begun, { ...unpair, encounterId: 'weekly:final-3' })).toMatchObject({
+      ok: false,
+      error: { code: 'encounterDecided' },
+    });
+    expect(applyEvent(state, { ...unpair, encounterId: 'weekly:final' })).toMatchObject({
+      ok: false,
+      error: { code: 'unknownEncounter' },
+    });
+  });
+
+  it('pairs the final again when an override, without reopening anything, changes the top two', () => {
+    const start = wrongFinal();
+    // T2 did not forfeit after all, and a game is on record: the council overrides the forfeit away.
+    let state = run(start.state, revertEvent(start.state, { eventId: start.forfeit }, council()));
+    state = playOpen(adv(state), t2Wins);
+    state = playMainStage(state);
+    expect(finalists(state)).toEqual(['T1', 'T2']);
+    state = run(state, overrideGame(state, { encounterId: start.id, gameNumber: 1, winner: 'B' }, council()));
+    expect(getPhase(state)).toBe('final');
+    state = adv(state);
+    expect(finalists(state)).toEqual(['T1', 'T3']);
+    // Once the final has started, an override no longer moves it.
+    state = run(state, startGame(state, { encounterId: state.final!.encounterId }, system()));
+    state = run(state, overrideGame(state, { encounterId: start.id, gameNumber: 1, winner: 'A' }, council()));
+    expect(advance(state, system())).toEqual({ ok: true, events: [] });
+    expect(finalists(state)).toEqual(['T1', 'T3']);
+    expect(getWarnings(state)).toMatchObject([{ topTwo: ['T1', 'T2'], acknowledged: false }]);
   });
 
   // Was an attack: the team came back as a ghost: active, in the standings, never paired, waiting forever.

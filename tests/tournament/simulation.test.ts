@@ -1,4 +1,5 @@
 import {
+  acknowledgeWarning,
   activeEncounters,
   activeTeams,
   addSwissRound,
@@ -12,11 +13,14 @@ import {
   dropSwissRound,
   encounterOutcome,
   EventOf,
+  expectedFinalists,
+  finalUntouched,
   forfeitEncounter,
   getFinalRanking,
   getPhase,
   getSchedule,
   getStandings,
+  getWarnings,
   isComplete,
   nextGameNumber,
   openEncounters,
@@ -82,9 +86,18 @@ interface Stats {
   rematchRounds: number;
   swissRounds: number;
   revertRoundTrips: number;
+  finalsUnpaired: number;
+  warnings: number;
 }
 
-const newStats = (): Stats => ({ rejections: new Map(), rematchRounds: 0, swissRounds: 0, revertRoundTrips: 0 });
+const newStats = (): Stats => ({
+  rejections: new Map(),
+  rematchRounds: 0,
+  swissRounds: 0,
+  revertRoundTrips: 0,
+  finalsUnpaired: 0,
+  warnings: 0,
+});
 
 /** Checks a freshly paired round against the state it was paired from. */
 function checkPairing(before: TournamentState, event: EventOf<'roundPaired'>, stats: Stats): void {
@@ -148,6 +161,7 @@ class Simulation {
   private substitutes = 0;
   private checks = 0;
   private inHostile = false;
+  private readonly unpaired = new Set<string>();
 
   constructor(
     teamCount: number,
@@ -175,7 +189,14 @@ class Simulation {
     const applied = applyEvents(before, result.events);
     if (!applied.ok) throw new Error(`events of an accepted command do not apply: ${applied.error.code}`);
     this.state = deepFreeze(applied.state);
-    for (const event of result.events) if (event.type === 'roundPaired') checkPairing(before, event, this.stats);
+    for (const event of result.events) {
+      if (event.type === 'roundPaired') checkPairing(before, event, this.stats);
+      if (event.type === 'finalUnpaired') {
+        check(before.encounters[event.encounterId].games.length === 0, 'a final that had started was taken back');
+        this.unpaired.add(event.encounterId);
+        this.stats.finalsUnpaired++;
+      }
+    }
     this.checkInvariants(this.inHostile);
     return true;
   }
@@ -201,10 +222,14 @@ class Simulation {
     if (state.final) {
       const final = state.encounters[state.final.encounterId];
       const snapshot = `${final.teamA}/${final.teamB}`;
-      if (!this.pairings.has('final')) this.pairings.set('final', snapshot);
-      check(snapshot === this.pairings.get('final'), 'the pairing of the final changed');
+      // A final that is paired again (possible until it starts) is a new encounter with a new id.
+      if (!this.pairings.has(final.id)) this.pairings.set(final.id, snapshot);
+      check(snapshot === this.pairings.get(final.id), 'the pairing of the final changed');
+      check(final.games.length === 0 || !this.unpaired.has(final.id), 'a final that had started was taken back');
     }
 
+    // Complete means complete: nothing is open, in the main stage or the final.
+    if (isComplete(state)) check(openEncounters(state).length === 0, 'complete with an open encounter');
     // A team that left never has an open encounter.
     const withdrawn = new Set(state.teams.filter((team) => team.withdrawn).map((team) => team.id));
     for (const encounter of openEncounters(state)) {
@@ -285,6 +310,12 @@ class Simulation {
       () => this.revertSomething(c),
       () => this.revertSomething(c),
       () => {
+        const warnings = getWarnings(state).filter((warning) => !warning.acknowledged);
+        const acknowledged = this.attempt(acknowledgeWarning(state, { reason: 'seen' }, c));
+        expect(acknowledged).toBe(warnings.length > 0);
+        if (acknowledged) expect(getWarnings(this.state).every((warning) => warning.acknowledged)).toBe(true);
+      },
+      () => {
         // A duplicate report: the same result is a no-op, a different one is refused.
         const reported = allEncounters(state).filter((encounter) => encounter.games.some((game) => game.result));
         if (reported.length === 0) return;
@@ -362,15 +393,33 @@ class Simulation {
     }
   }
 
-  /** Plays until the tournament is complete; hostile actions are mixed in while the budget lasts. */
-  play(hostileBudget: number): void {
+  /** Council actions at the worst moment: whenever, also after the end. */
+  disturb(actions: number): void {
+    this.inHostile = true;
+    for (let i = 0; i < actions; i++) {
+      this.now += MINUTE;
+      this.hostile();
+    }
+    this.inHostile = false;
+  }
+
+  /**
+   * Plays until the tournament is complete; hostile actions are mixed in while the budget lasts, and `lateBudget`
+   * more of them once the final is paired.
+   */
+  play(hostileBudget: number, lateBudget: number = 0): void {
     const { rng } = this;
     let budget = hostileBudget;
+    let late = lateBudget;
     for (let step = 0; !isComplete(this.state); step++) {
       if (step > 3000) throw new Error(`no end in sight in phase ${getPhase(this.state)}`);
       this.now += MINUTE;
-      if (budget > 0 && rng() < 0.35) {
-        budget--;
+      // Late actions come while the final waits to start (it can still be paired again then) and during it.
+      const duringFinal =
+        late > 0 && this.state.final !== null && (finalUntouched(this.state) ? late > 3 : rng() < 0.5);
+      if (duringFinal) late--;
+      if (duringFinal || (budget > 0 && rng() < 0.35)) {
+        if (!duringFinal) budget--;
         this.inHostile = true;
         this.hostile();
         this.inHostile = false;
@@ -383,6 +432,11 @@ class Simulation {
         continue;
       }
       if (this.attempt(next)) continue;
+      // advance has nothing to do: a final that has not started is between the top two as they are now.
+      if (getPhase(this.state) === 'final' && finalUntouched(this.state)) {
+        const final = this.state.encounters[this.state.final!.encounterId];
+        expect([final.teamA, final.teamB].sort()).toEqual([...expectedFinalists(this.state)!].sort());
+      }
 
       const active = activeEncounters(this.state);
       if (active.length === 0) {
@@ -431,6 +485,8 @@ class Simulation {
       }
     }
     expect(advance(state, system(this.now))).toEqual({ ok: true, events: [] });
+    expect(openEncounters(state)).toEqual([]);
+    this.stats.warnings += getWarnings(state).length;
     // Replaying the stored log is deterministic and deep-equal.
     const stored = JSON.parse(json({ config: state.config, events: state.events }));
     const replayed = replay(stored.config, stored.events);
@@ -444,9 +500,16 @@ class Simulation {
   }
 }
 
-function simulate(teamCount: number, seed: number, hostileBudget: number, settings: SettingsOverrides, stats: Stats) {
+function simulate(
+  teamCount: number,
+  seed: number,
+  hostileBudget: number,
+  settings: SettingsOverrides,
+  stats: Stats,
+  lateBudget: number = 0,
+) {
   const simulation = new Simulation(teamCount, createRng(seed * 1000 + teamCount), stats, settings, seed);
-  simulation.play(hostileBudget);
+  simulation.play(hostileBudget, lateBudget);
   simulation.checkEnd();
   return simulation.state;
 }
@@ -528,6 +591,26 @@ describe('whole tournaments, 4 to 16 teams', () => {
     ]) {
       expect(stats.rejections.get(code) ?? 0).toBeGreaterThan(0);
     }
+  });
+
+  it('survive council actions during and after the final: it is paired again or stands with a warning', () => {
+    const stats = newStats();
+    for (let teams = 4; teams <= 12; teams++) {
+      for (let seed = 1; seed <= 3; seed++) {
+        const settings = SETTINGS[seed % SETTINGS.length];
+        const simulation = new Simulation(teams, createRng(seed * 77 + teams), stats, settings, seed);
+        simulation.play(8, 8);
+        for (let round = 0; round < 3; round++) {
+          // The tournament is over; the council keeps correcting things, and it is played to its end again.
+          simulation.disturb(5);
+          simulation.play(0, 4);
+        }
+        simulation.checkEnd();
+      }
+    }
+    expect(stats.finalsUnpaired).toBeGreaterThan(1);
+    expect(stats.warnings).toBeGreaterThan(3);
+    expect(stats.rejections.get('noWarning') ?? 0).toBeGreaterThan(0);
   });
 
   it('are deterministic: the same seed gives the same log', () => {

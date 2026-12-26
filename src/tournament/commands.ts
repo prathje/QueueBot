@@ -5,9 +5,12 @@ import {
   activeTeams,
   allEncounters,
   currentSettings,
+  expectedFinalists,
+  finalUntouched,
   formatOf,
   getPhase,
   getStandings,
+  getWarnings,
   openEncounters,
   settingsLevels,
   totalRounds,
@@ -36,6 +39,7 @@ import {
   TournamentEvent,
   TournamentSettings,
   TournamentState,
+  WarningKind,
 } from './types';
 
 /*
@@ -176,16 +180,48 @@ function pairNextRound(state: TournamentState): Pairing[] {
  * final (first v second of the standings) after the last round. Returns no events when there is nothing to do
  * yet. Call it after every change; the pairings are stored in the event, so a round is never paired twice.
  *
+ * It also keeps the final in line with the main stage as long as the final has not started: if an encounter of
+ * the main stage is open again (or a dropped Swiss round is back), the final is taken back and paired again once
+ * the main stage is done; if a corrected result changed the top two, the final is paired again right away. A
+ * final that has started is never touched, see getWarnings().
+ *
  * A round after the first is scheduled one break after `ctx.now`.
  */
 export function advance(state: TournamentState, ctx: CommandContext): CommandResult {
   if (!isOrganiser(ctx)) return ORGANISER_ONLY;
-  if (getPhase(state) !== 'rounds') return NOTHING;
+  const phase = getPhase(state);
+  if (phase !== 'rounds' && phase !== 'final') return NOTHING;
+  const minute = 60_000;
+  const pairFinal = (teamA: TeamId, teamB: TeamId): EventBody => {
+    const settings = currentSettings(state, { stage: 'final' });
+    // A final that is paired again gets a new id, so nothing recorded for the old pairing can land on it.
+    const earlier = state.events.filter((event) => event.type === 'finalPaired').length;
+    const id = earlier === 0 ? `${state.config.id}:final` : `${state.config.id}:final-${earlier + 1}`;
+    return {
+      type: 'finalPaired',
+      encounter: { id, teamA, teamB, settings },
+      scheduledStart: ctx.now + settings.breakMinutes * minute,
+    };
+  };
+
+  if (state.final) {
+    if (!finalUntouched(state)) return NOTHING;
+    const unpair: EventBody = { type: 'finalUnpaired', encounterId: state.final.encounterId };
+    if (phase === 'rounds') {
+      if (state.paused) return reject('paused', 'the tournament is paused');
+      return emit(state, ctx, { ...unpair, reason: 'the main stage is open again' });
+    }
+    const expected = expectedFinalists(state);
+    const final = state.encounters[state.final.encounterId];
+    if (!expected || (expected.includes(final.teamA) && expected.includes(final.teamB as TeamId))) return NOTHING;
+    if (state.paused) return reject('paused', 'the tournament is paused');
+    return emit(state, ctx, { ...unpair, reason: 'the top two changed' }, pairFinal(expected[0], expected[1]));
+  }
+
   if (state.paused) return reject('paused', 'the tournament is paused');
   if (openEncounters(state).length > 0) return NOTHING;
   if (activeTeams(state).length < 2) return NOTHING;
 
-  const minute = 60_000;
   if (state.rounds.length < totalRounds(state)) {
     const round = state.rounds.length + 1;
     const settings = currentSettings(state, { stage: 'main' });
@@ -199,13 +235,9 @@ export function advance(state: TournamentState, ctx: CommandContext): CommandRes
     return emit(state, ctx, { type: 'roundPaired', round, encounters, scheduledStart });
   }
 
-  const [first, second] = getStandings(state).filter((row) => !row.withdrawn);
-  const settings = currentSettings(state, { stage: 'final' });
-  return emit(state, ctx, {
-    type: 'finalPaired',
-    encounter: { id: `${state.config.id}:final`, teamA: first.teamId, teamB: second.teamId, settings },
-    scheduledStart: ctx.now + settings.breakMinutes * minute,
-  });
+  const expected = expectedFinalists(state);
+  if (!expected) return NOTHING;
+  return emit(state, ctx, pairFinal(expected[0], expected[1]));
 }
 
 /**
@@ -532,10 +564,34 @@ export function resume(state: TournamentState, input: { reason?: string }, ctx: 
 }
 
 /**
+ * The council has seen a warning of getWarnings() and lets things stand. The acknowledgement covers exactly the
+ * situation as it is now: if the standings change again, the warning is back.
+ */
+export function acknowledgeWarning(
+  state: TournamentState,
+  input: { kind?: WarningKind; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  const warning = getWarnings(state).find(
+    (candidate) => !candidate.acknowledged && (input.kind === undefined || candidate.kind === input.kind),
+  );
+  if (!warning) return reject('noWarning', 'there is no warning to acknowledge');
+  return emit(state, ctx, {
+    type: 'warningAcknowledged',
+    warning: warning.kind,
+    finalists: warning.finalists,
+    topTwo: warning.topTwo,
+    ...withReason(input.reason),
+  });
+}
+
+/**
  * Takes back a council action (or a withdrawal), whoever did it: the state becomes what it would be had the
  * event never happened, except that nothing is unplayed. Reported games stay, pairings of rounds that were paired
  * stay; standings and the pairings still to come follow from the new state. An encounter that was only decided
- * by the reverted event (a forfeit, a withdrawal) is open again and has to be played.
+ * by the reverted event (a forfeit, a withdrawal) is open again and has to be played: the tournament is in the
+ * 'rounds' phase again until it is, even after the final (see getPhase and getWarnings).
  *
  * A revert is an event itself and can be reverted, which brings the original event back.
  */

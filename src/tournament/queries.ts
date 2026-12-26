@@ -36,12 +36,20 @@ export function formatOf(state: TournamentState): Format {
   return state.layout?.plan.format ?? 'swiss';
 }
 
+/** The final is paired and nothing has happened in it yet: no game was started, nobody forfeited. */
+export function finalUntouched(state: TournamentState): boolean {
+  const final = state.final ? state.encounters[state.final.encounterId] : undefined;
+  return final !== undefined && final.games.length === 0 && final.forfeit === null;
+}
+
 /**
  * Rounds of the main stage as it stands: the frozen plan plus added minus dropped Swiss rounds, never fewer than
- * the rounds that were already started and never more than a full round robin.
+ * the rounds that were already started and never more than a full round robin. Once the final has started no
+ * round can follow: the rounds that were played are all there is.
  */
 export function totalRounds(state: TournamentState): number {
   if (!state.layout) return 0;
+  if (state.final && !finalUntouched(state)) return state.rounds.length;
   const { plan } = state.layout;
   const wanted = plan.format === 'swiss' ? plan.rounds + state.roundAdjust : plan.rounds;
   const limited = Math.min(Math.max(wanted, 1), Math.max(plan.rounds, roundRobinRounds(plan.teamCount)));
@@ -60,10 +68,31 @@ export function openEncounters(state: TournamentState): EncounterState[] {
   return allEncounters(state).filter((encounter) => !encounterOutcome(encounter).decided);
 }
 
+/**
+ * The main stage is not finished: one of its encounters has no result (possibly an old one that a revert or an
+ * override opened again), or a round is still to be paired.
+ */
+export function mainStageOpen(state: TournamentState): boolean {
+  if (!state.layout) return false;
+  if (state.rounds.length < totalRounds(state)) return true;
+  return allEncounters(state).some((encounter) => encounter.stage === 'main' && !encounterOutcome(encounter).decided);
+}
+
+/**
+ * Where the tournament is.
+ *
+ * The main stage always comes first: when one of its encounters is open again after the final was paired, or
+ * even played, the phase is 'rounds' again until that encounter has a result. A final that has not started is
+ * then taken back by advance() and paired again afterwards; a final that has started stands (see getWarnings).
+ * 'completed' therefore always means: nothing is open, and there is a final ranking.
+ */
 export function getPhase(state: TournamentState): Phase {
   if (state.teams.length === 0) return 'registration';
   if (!state.layout) return 'seeded';
-  if (state.final) return encounterOutcome(state.encounters[state.final.encounterId]).decided ? 'completed' : 'final';
+  if (state.final) {
+    if (mainStageOpen(state)) return 'rounds';
+    return encounterOutcome(state.encounters[state.final.encounterId]).decided ? 'completed' : 'final';
+  }
   // Without two teams left there is nothing to pair and no final to play.
   if (activeTeams(state).length < 2 && openEncounters(state).length === 0) return 'completed';
   return 'rounds';
@@ -93,8 +122,7 @@ function toResult(encounter: EncounterState): EncounterResult | null {
   };
 }
 
-/** The table of the main stage (the final is not part of it), see computeStandings for the rules. */
-export function getStandings(state: TournamentState): StandingRow[] {
+function standingsOf(state: TournamentState, treatAsActive: readonly TeamId[] = []): StandingRow[] {
   const results: EncounterResult[] = [];
   for (const encounter of allEncounters(state)) {
     if (encounter.stage !== 'main') continue;
@@ -103,9 +131,63 @@ export function getStandings(state: TournamentState): StandingRow[] {
   }
   return computeStandings({
     format: formatOf(state),
-    teams: state.teams.map((team) => ({ id: team.id, seed: team.seed, withdrawn: team.withdrawn })),
+    teams: state.teams.map((team) => ({
+      id: team.id,
+      seed: team.seed,
+      withdrawn: team.withdrawn && !treatAsActive.includes(team.id),
+    })),
     results,
   });
+}
+
+/** The table of the main stage (the final is not part of it), see computeStandings for the rules. */
+export function getStandings(state: TournamentState): StandingRow[] {
+  return standingsOf(state);
+}
+
+/** The two teams the final is for as things stand: the best two of the standings that are still in. */
+export function expectedFinalists(state: TournamentState): [TeamId, TeamId] | null {
+  const [first, second] = getStandings(state).filter((row) => !row.withdrawn);
+  return first && second ? [first.teamId, second.teamId] : null;
+}
+
+const sameTeams = (a: readonly TeamId[], b: readonly TeamId[]): boolean =>
+  a.length === b.length && a.every((id) => b.includes(id));
+
+export interface TournamentWarning {
+  kind: 'finalNotTopTwo';
+  /** The teams of the final that was (or is being) played. */
+  finalists: [TeamId, TeamId];
+  /** The top two of the standings as they are now. */
+  topTwo: [TeamId, TeamId];
+  /** The council has acknowledged exactly this situation (acknowledgeWarning). */
+  acknowledged: boolean;
+}
+
+/**
+ * Things the council has to look at. Empty when all is well.
+ *
+ * 'finalNotTopTwo': the final has started or is over, and a result of the main stage that changed afterwards (a
+ * revert, an override, a forfeit) means its teams are no longer the top two of the standings. A final that was
+ * played is never unplayed, so it stands and so does the ranking that follows from it; the warning stays until
+ * the council acknowledges it or corrects the main stage again. It is not raised while the main stage is open
+ * (the standings are not settled then), and never for a final that has not started: advance() pairs that one
+ * again. A finalist that left during the final still counts as a finalist here.
+ */
+export function getWarnings(state: TournamentState): TournamentWarning[] {
+  if (!state.final || finalUntouched(state) || mainStageOpen(state)) return [];
+  const final = state.encounters[state.final.encounterId];
+  if (final.teamB === null) return [];
+  const finalists: [TeamId, TeamId] = [final.teamA, final.teamB];
+  const [first, second] = standingsOf(state, finalists).filter((row) => !row.withdrawn);
+  if (!first || !second) return [];
+  const topTwo: [TeamId, TeamId] = [first.teamId, second.teamId];
+  if (sameTeams(finalists, topTwo)) return [];
+  const acknowledged = state.acknowledgements.some(
+    (entry) =>
+      entry.warning === 'finalNotTopTwo' && sameTeams(entry.finalists, finalists) && sameTeams(entry.topTwo, topTwo),
+  );
+  return [{ kind: 'finalNotTopTwo', finalists, topTwo, acknowledged }];
 }
 
 export interface ActiveEncounter {
@@ -130,8 +212,11 @@ function scheduledStartOf(state: TournamentState, encounter: EncounterState): Ti
  */
 export function activeEncounters(state: TournamentState, now?: Timestamp): ActiveEncounter[] {
   if (state.paused) return [];
+  // A final that has not started waits while the main stage is open again: it may have to be paired anew.
+  const finalOnHold = finalUntouched(state) && mainStageOpen(state);
   const due = openEncounters(state).filter(
-    (encounter) => now === undefined || scheduledStartOf(state, encounter) <= now,
+    (encounter) =>
+      (now === undefined || scheduledStartOf(state, encounter) <= now) && !(finalOnHold && encounter.stage === 'final'),
   );
   const ordered = [
     ...due.filter((encounter) => encounter.games.length > 0),

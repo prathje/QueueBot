@@ -32,6 +32,7 @@ export const REVERTIBLE_EVENT_TYPES: ReadonlyArray<EventType> = [
   'paused',
   'resumed',
   'noShowRecorded',
+  'warningAcknowledged',
   'eventReverted',
 ];
 
@@ -52,6 +53,7 @@ function emptyDraft(config: TournamentConfig): Draft {
     encounters: {},
     paused: null,
     noShows: [],
+    acknowledgements: [],
     reverted: [],
     skipped: [],
   };
@@ -74,6 +76,7 @@ function copyForChange(state: Draft): Draft {
     rounds: [...state.rounds],
     encounters,
     noShows: [...state.noShows],
+    acknowledgements: [...state.acknowledgements],
     reverted: [...state.reverted],
     skipped: [...state.skipped],
   };
@@ -202,6 +205,18 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       addEncounter(draft, event.encounter, 'final', null);
       forfeitIfWithdrawn(draft, draft.encounters[event.encounter.id], event);
       draft.final = { encounterId: event.encounter.id, pairedAt: event.at, scheduledStart: event.scheduledStart };
+      return null;
+    }
+
+    case 'finalUnpaired': {
+      const encounter = draft.final ? draft.encounters[draft.final.encounterId] : undefined;
+      if (!encounter || encounter.id !== event.encounterId) return fail('unknownEncounter', 'this final is not paired');
+      // A final that has started stands.
+      if (encounter.games.length > 0 || encounter.forfeit) {
+        return fail('encounterDecided', 'the final has started and cannot be taken back');
+      }
+      delete draft.encounters[encounter.id];
+      draft.final = null;
       return null;
     }
 
@@ -352,6 +367,17 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
         ...(event.playerId !== undefined ? { playerId: event.playerId } : {}),
         ...(event.encounterId !== undefined ? { encounterId: event.encounterId } : {}),
         ...(event.note !== undefined ? { note: event.note } : {}),
+      });
+      return null;
+
+    case 'warningAcknowledged':
+      draft.acknowledgements.push({
+        eventId: event.id,
+        at: event.at,
+        warning: event.warning,
+        finalists: [...event.finalists],
+        topTwo: [...event.topTwo],
+        ...(event.reason !== undefined ? { reason: event.reason } : {}),
       });
       return null;
 

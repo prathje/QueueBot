@@ -257,12 +257,28 @@ export interface NoShowRecord {
   note?: string;
 }
 
+/** What a warning is about. So far only the final: it was played by teams that are not the top two any more. */
+export type WarningKind = 'finalNotTopTwo';
+
+/** The council has seen a warning and lets things stand. It covers exactly the situation it was given for. */
+export interface Acknowledgement {
+  eventId: EventId;
+  at: Timestamp;
+  warning: WarningKind;
+  finalists: TeamId[];
+  topTwo: TeamId[];
+  reason?: string;
+}
+
 export type Phase =
   /** Teams are not finalised yet (enrolment and check-in happen outside the core). */
   | 'registration'
   /** Teams are drafted and seeded, the layout is still a preview. */
   | 'seeded'
-  /** Layout frozen, rounds of the main stage are being played. */
+  /**
+   * Layout frozen, rounds of the main stage are being played. Also when an encounter of the main stage is open
+   * again after the final was paired or played (a revert or an override reopened it).
+   */
   | 'rounds'
   | 'final'
   | 'completed';
@@ -288,6 +304,8 @@ export interface TournamentState {
   encounters: Record<EncounterId, EncounterState>;
   paused: { at: Timestamp; reason?: string } | null;
   noShows: NoShowRecord[];
+  /** Warnings the council has acknowledged, see getWarnings(). */
+  acknowledgements: Acknowledgement[];
   /** Ids of events that are currently reverted. */
   reverted: EventId[];
   /** Events that no longer apply because an event they built on was reverted. They are kept in the log. */
@@ -322,6 +340,8 @@ export type EventBody =
   | { type: 'layoutFrozen'; plan: LayoutPlan; teamOrder: TeamId[] }
   | { type: 'roundPaired'; round: number; encounters: PairedEncounter[]; scheduledStart: Timestamp }
   | { type: 'finalPaired'; encounter: PairedEncounter; scheduledStart: Timestamp }
+  /** The final is taken back before it started, because the main stage changed. It is paired again later. */
+  | { type: 'finalUnpaired'; encounterId: EncounterId; reason?: string }
   | {
       type: 'gameStarted';
       encounterId: EncounterId;
@@ -363,6 +383,7 @@ export type EventBody =
       encounterId?: EncounterId;
       note?: string;
     }
+  | { type: 'warningAcknowledged'; warning: WarningKind; finalists: TeamId[]; topTwo: TeamId[]; reason?: string }
   | { type: 'eventReverted'; targetId: EventId; reason?: string };
 
 export type TournamentEvent = EventBase & EventBody;
@@ -407,6 +428,7 @@ export type ErrorCode =
   | 'roundLimit'
   | 'notRevertible'
   | 'alreadyReverted'
+  | 'noWarning'
   | 'outOfSequence';
 
 export interface TournamentError {

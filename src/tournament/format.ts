@@ -1,5 +1,5 @@
 import { EncounterOutcome, encounterOutcome } from './encounter';
-import { activeEncounters, formatOf, getPhase, getStandings, totalRounds } from './queries';
+import { activeEncounters, formatOf, getPhase, getStandings, getWarnings, totalRounds } from './queries';
 import { getSchedule } from './schedule';
 import { Criterion, explainRanking } from './standings';
 import { EncounterState, LayoutPlan, LayoutResult, TeamId, Timestamp, TournamentState } from './types';
@@ -292,7 +292,7 @@ export function formatCurrentEncounters(
   return chunkLines(lines, options);
 }
 
-/** The final: who plays, the games so far and the winner. */
+/** The final: who plays, the games so far and the winner, and a warning if it is not the top two any more. */
 export function formatFinal(state: TournamentState, options: FormatOptions = {}): string[] {
   const nameOf = teamNames(state, options.nameWidth ?? DEFAULT_NAME_WIDTH);
   if (!state.final) {
@@ -318,6 +318,15 @@ export function formatFinal(state: TournamentState, options: FormatOptions = {})
   if (outcome.decided) {
     lines.push(
       outcome.winner ? `Winner: ${nameOf(outcome.winner === 'A' ? encounter.teamA : encounter.teamB)}` : 'No winner.',
+    );
+  }
+  for (const warning of getWarnings(state)) {
+    const [first, second] = warning.topTwo;
+    lines.push(
+      `Warning: the standings now have ${nameOf(first)} and ${nameOf(second)} on top.`,
+      warning.acknowledged
+        ? '  The final stands (acknowledged by the council).'
+        : '  The final stands; the council has to acknowledge this.',
     );
   }
   return chunkLines(lines, options);
