@@ -1,8 +1,13 @@
 import { MatchResult, Rating } from '../models';
 import { IMatchResult, IRating, RatingValue } from '../types';
 import { ordinal, predictWin, rate, rating } from 'openskill';
+import { Mutex } from '../utils/mutex';
 
 const RATING_DEFAULT = rating();
+
+// Order in which match results are replayed: chronological, with the document
+// id (creation order) as a stable tie-break for equal completion timestamps.
+const REPLAY_ORDER = { completedAt: 1, _id: 1 } as const;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 // Display-only transform. Storage and matchmaking use raw OpenSkill values;
@@ -109,34 +114,130 @@ export function applyRatingDecay(
   };
 }
 
+/**
+ * Coordinates everything that writes Rating rows for one gamemode.
+ *
+ *  - `writes` serialises the writers (a live match result, a full replay), so
+ *    they never interleave. It is not re-entrant: code that already holds it
+ *    must call the `...Unlocked` methods.
+ *  - `swap()` is the short window in which a replay replaces all rows. New
+ *    reads wait until it is over and it waits for reads already in flight, so
+ *    a reader never sees the cleared or half-written table and falls back to
+ *    default ratings.
+ *
+ * The state is shared per gamemode id rather than per RatingService, because
+ * more than one instance exists for a gamemode (GamemodeService owns one, each
+ * MatchmakingService creates its own to read ratings).
+ */
+class RatingLock {
+  readonly writes = new Mutex();
+  private swapping: Promise<void> | null = null;
+  private activeReads = 0;
+  private readsDrained: (() => void) | null = null;
+
+  /** Run a single Rating query. Must not be nested inside another read(). */
+  async read<T>(query: () => Promise<T>): Promise<T> {
+    while (this.swapping) {
+      await this.swapping;
+    }
+    this.activeReads++;
+    try {
+      return await query();
+    } finally {
+      this.activeReads--;
+      if (this.activeReads === 0 && this.readsDrained) {
+        const drained = this.readsDrained;
+        this.readsDrained = null;
+        drained();
+      }
+    }
+  }
+
+  /** Replace rows with readers held off. The caller must hold `writes`. */
+  async swap<T>(replace: () => Promise<T>): Promise<T> {
+    let finished!: () => void;
+    this.swapping = new Promise<void>((resolve) => {
+      finished = resolve;
+    });
+    try {
+      if (this.activeReads > 0) {
+        await new Promise<void>((resolve) => {
+          this.readsDrained = resolve;
+        });
+      }
+      return await replace();
+    } finally {
+      this.swapping = null;
+      finished();
+    }
+  }
+}
+
+const ratingLocks = new Map<string, RatingLock>();
+
+function ratingLockFor(gamemodeId: string): RatingLock {
+  let lock = ratingLocks.get(gamemodeId);
+  if (!lock) {
+    lock = new RatingLock();
+    ratingLocks.set(gamemodeId, lock);
+  }
+  return lock;
+}
+
 export class RatingService {
   private gamemodeId: string;
   private ratingDefault = RATING_DEFAULT; // OpenSkill default values
+  private lock: RatingLock;
 
   constructor(gamemodeId: string) {
     this.gamemodeId = gamemodeId;
+    this.lock = ratingLockFor(gamemodeId);
   }
 
   /**
-   * Process match result and calculate rating changes for all players
-   * TODO: We might want to lock this at some point, however, if two matches finish at the same time, the players should be different
+   * Process a match result and store the rating change of every player in it.
+   *
+   * Serialised with every other rating write of this gamemode, and idempotent:
+   * a match that already has rating rows (a repeated callback, or a replay
+   * that picked the result up while this call was waiting) is skipped.
    */
   async processMatchResult(matchResult: IMatchResult): Promise<void> {
-    //console.log(`Processing rating changes for match ${matchResult.matchId} in gamemode ${this.gamemodeId}`);
+    await this.lock.writes.runExclusive(() => this.processMatchResultUnlocked(matchResult));
+  }
+
+  /** processMatchResult without the lock, for callers that already hold it. */
+  private async processMatchResultUnlocked(matchResult: IMatchResult): Promise<void> {
+    if (await Rating.exists({ matchId: matchResult.matchId })) {
+      console.warn(
+        `Ratings for match ${matchResult.matchId} in gamemode ${this.gamemodeId} already exist, skipping duplicate processing`,
+      );
+      return;
+    }
 
     // Get current ratings for all players, decayed to the match completion time
     // so the "before" we feed OpenSkill (and store in the rating doc) reflects
     // any inactivity since the player's previous match.
     const playerRatings = new Map<string, RatingValue>();
     for (const playerId of matchResult.players) {
-      const currentRating = await this.getPlayerRating(playerId, matchResult.completedAt);
+      const currentRating = await this.getPlayerRatingUnlocked(playerId, matchResult.completedAt);
       playerRatings.set(playerId, currentRating);
     }
 
-    // Calculate rating changes
+    const rows = this.buildRatingRows(matchResult, playerRatings);
+    if (rows.length > 0) {
+      await Rating.insertMany(rows);
+    }
+  }
+
+  /**
+   * The Rating rows a match result produces, given every player's rating going
+   * into it (already decayed to the match's completion time). Pure: the live
+   * path and the replay share it, which is what keeps them numerically equal.
+   */
+  private buildRatingRows(matchResult: IMatchResult, playerRatings: Map<string, RatingValue>): IRating[] {
     const newRatings = this.calculateRatingChanges(matchResult, playerRatings);
 
-    // Save rating changes to database
+    const rows: IRating[] = [];
     for (const [playerId, newRating] of newRatings.entries()) {
       const before = playerRatings.get(playerId)!;
 
@@ -145,7 +246,7 @@ export class RatingService {
       const ordinalAfter = ordinal(newRating);
       const ordinalDiff = ordinalAfter - ordinalBefore;
 
-      const rating = new Rating({
+      rows.push({
         player: playerId,
         gamemode: this.gamemodeId,
         matchId: matchResult.matchId,
@@ -156,10 +257,8 @@ export class RatingService {
         ordinalAfter: ordinalAfter,
         ordinalDiff: ordinalDiff,
       });
-      await rating.save();
     }
-
-    //console.log(`Saved rating changes for ${newRatings.size} players in match ${matchResult.matchId}`);
+    return rows;
   }
 
   /**
@@ -167,10 +266,16 @@ export class RatingService {
    * with sigma decay applied based on time elapsed since the last update.
    */
   async getPlayerRating(playerId: string, asOf: Date = new Date()): Promise<RatingValue> {
+    return this.lock.read(() => this.getPlayerRatingUnlocked(playerId, asOf));
+  }
+
+  private async getPlayerRatingUnlocked(playerId: string, asOf: Date): Promise<RatingValue> {
+    // `_id` breaks ties between rows with the same date in favour of the one
+    // written last, which is the one the replay treats as the latest too.
     const latestRating = await Rating.findOne({
       player: playerId,
       gamemode: this.gamemodeId,
-    }).sort({ date: -1 });
+    }).sort({ date: -1, _id: -1 });
 
     if (!latestRating) {
       return { mu: this.ratingDefault.mu, sigma: this.ratingDefault.sigma };
@@ -183,13 +288,15 @@ export class RatingService {
    * Get rating history for a player
    */
   async getPlayerRatingHistory(playerId: string, limit: number = 10): Promise<IRating[]> {
-    return await Rating.find({
-      player: playerId,
-      gamemode: this.gamemodeId,
-    })
-      .sort({ date: -1 })
-      .limit(limit)
-      .lean();
+    return this.lock.read(() =>
+      Rating.find({
+        player: playerId,
+        gamemode: this.gamemodeId,
+      })
+        .sort({ date: -1 })
+        .limit(limit)
+        .lean(),
+    );
   }
 
   /**
@@ -197,12 +304,14 @@ export class RatingService {
    * we want every event plus the decay segments between them.
    */
   async getPlayerRatingHistoryAscending(playerId: string): Promise<IRating[]> {
-    return await Rating.find({
-      player: playerId,
-      gamemode: this.gamemodeId,
-    })
-      .sort({ date: 1 })
-      .lean();
+    return this.lock.read(() =>
+      Rating.find({
+        player: playerId,
+        gamemode: this.gamemodeId,
+      })
+        .sort({ date: 1 })
+        .lean(),
+    );
   }
 
   /**
@@ -218,9 +327,7 @@ export class RatingService {
   async getTierlistEntries(): Promise<
     Array<{ player: string; ordinal: number; sigma: number; matches: number; wins: number }>
   > {
-    const matches = await MatchResult.find({ gamemodeId: this.gamemodeId })
-      .sort({ completedAt: 1 })
-      .lean();
+    const matches = await MatchResult.find({ gamemodeId: this.gamemodeId }).sort(REPLAY_ORDER).lean();
     if (matches.length === 0) return [];
 
     const ratings = new Map<string, RatingValue>();
@@ -298,9 +405,7 @@ export class RatingService {
   /**
    * Get leaderboard for the gamemode
    */
-  async getLeaderboard(
-    limit: number = 50,
-  ): Promise<
+  async getLeaderboard(limit: number = 50): Promise<
     Array<{
       player: string;
       rating: RatingValue;
@@ -323,7 +428,7 @@ export class RatingService {
     if (RATING_DECAY_PER_DAY === 0) {
       const pipeline: any[] = [
         { $match: { gamemode: this.gamemodeId } },
-        { $sort: { player: 1 as const, date: -1 as const } },
+        { $sort: { player: 1 as const, date: -1 as const, _id: -1 as const } },
         {
           $group: {
             _id: '$player',
@@ -359,14 +464,14 @@ export class RatingService {
         ordinal: number;
         ordinalDiff: number;
         matches: number;
-      }> = await Rating.aggregate(pipeline);
+      }> = await this.lock.read(() => Rating.aggregate(pipeline));
       const winsByPlayer = await this.getPlayerWinCounts(entries.map((e) => e.player));
       return entries.map((e) => ({ ...e, wins: winsByPlayer.get(e.player) ?? 0 }));
     }
 
     const pipeline: any[] = [
       { $match: { gamemode: this.gamemodeId } },
-      { $sort: { player: 1 as const, date: -1 as const } },
+      { $sort: { player: 1 as const, date: -1 as const, _id: -1 as const } },
       {
         $group: {
           _id: '$player',
@@ -387,7 +492,7 @@ export class RatingService {
       ordinalDiff: number;
       lastPlayed: Date;
       matches: number;
-    }> = await Rating.aggregate(pipeline as any);
+    }> = await this.lock.read(() => Rating.aggregate(pipeline as any));
 
     // Apply sigma decay against "now" so inactive players slide down the leaderboard,
     // then sort and slice in memory (decay can re-rank players).
@@ -454,8 +559,72 @@ export class RatingService {
    * Clear all ratings for this gamemode
    */
   async clearRatings(): Promise<void> {
-    await Rating.deleteMany({ gamemode: this.gamemodeId });
+    await this.lock.writes.runExclusive(() => this.lock.swap(() => Rating.deleteMany({ gamemode: this.gamemodeId })));
     console.log(`Cleared all ratings for gamemode ${this.gamemodeId}`);
+  }
+
+  /**
+   * Rebuild every rating of this gamemode from its stored match results, e.g.
+   * after a past result was edited or removed. Safe to call while matches are
+   * being played: it is serialised with processMatchResult, and readers never
+   * observe the moment in which the rows are replaced.
+   */
+  async recomputeRatings(): Promise<void> {
+    await this.lock.writes.runExclusive(() => this.recomputeRatingsUnlocked());
+  }
+
+  private async recomputeRatingsUnlocked(): Promise<void> {
+    // Chronological order; `_id` (creation order) settles equal timestamps so
+    // the replay is deterministic and matches the order live processing used.
+    const results: IMatchResult[] = await MatchResult.find({ gamemodeId: this.gamemodeId }).sort(REPLAY_ORDER).lean();
+
+    console.log(`Found ${results.length} historical match results to reprocess for gamemode ${this.gamemodeId}`);
+
+    // Replay in memory. Nothing is written until every result has been
+    // processed, so an error in here leaves the stored ratings untouched.
+    const rows: IRating[] = [];
+    const latestByPlayer = new Map<string, IRating>();
+    const seenMatchIds = new Set<string>();
+
+    for (const matchResult of results) {
+      if (seenMatchIds.has(matchResult.matchId)) {
+        console.warn(`Match ${matchResult.matchId} appears more than once in the results, skipping the duplicate`);
+        continue;
+      }
+      seenMatchIds.add(matchResult.matchId);
+
+      // Same "before" as getPlayerRating: the player's latest rating decayed
+      // to this result's own completion time, or the default without history.
+      const playerRatings = new Map<string, RatingValue>();
+      for (const playerId of matchResult.players) {
+        const latest = latestByPlayer.get(playerId);
+        playerRatings.set(
+          playerId,
+          latest
+            ? applyRatingDecay(latest.after, latest.date, matchResult.completedAt)
+            : { mu: this.ratingDefault.mu, sigma: this.ratingDefault.sigma },
+        );
+      }
+
+      for (const row of this.buildRatingRows(matchResult, playerRatings)) {
+        // "Latest" means the highest date, as in getPlayerRating; a later row
+        // with an equal date wins.
+        const latest = latestByPlayer.get(row.player);
+        if (!latest || row.date.getTime() >= latest.date.getTime()) {
+          latestByPlayer.set(row.player, row);
+        }
+        rows.push(row);
+      }
+    }
+
+    await this.lock.swap(async () => {
+      await Rating.deleteMany({ gamemode: this.gamemodeId });
+      if (rows.length > 0) {
+        await Rating.insertMany(rows);
+      }
+    });
+
+    console.log(`Recomputed ${rows.length} ratings from ${seenMatchIds.size} matches for gamemode ${this.gamemodeId}`);
   }
 
   /**
@@ -464,17 +633,16 @@ export class RatingService {
   async resetRatings(): Promise<void> {
     console.log(`Resetting ratings for gamemode ${this.gamemodeId}...`);
 
-    // Clear existing ratings
-    await this.clearRatings();
+    await this.recomputeRatings();
 
-    // Get all historical match results for this gamemode, ordered by completion time
-    const historicalResults = await MatchResult.find({ gamemodeId: this.gamemodeId }).sort({ completedAt: 1 }).lean();
-
-    console.log(`Found ${historicalResults.length} historical match results to reprocess`);
-
-    // Reprocess each match result in chronological order
-    for (const matchResult of historicalResults) {
-      await this.processMatchResult(matchResult as IMatchResult);
+    // The unique (matchId, player) index cannot be built while duplicate rows
+    // exist, and mongoose only attempts it once, when it connects. The replay
+    // above has just removed any duplicates of this gamemode, so try again;
+    // this is a no-op when the indexes are already there.
+    try {
+      await Rating.createIndexes();
+    } catch (error) {
+      console.error(`Could not ensure the Rating indexes after resetting gamemode ${this.gamemodeId}:`, error);
     }
 
     console.log(`Rating reset complete for gamemode ${this.gamemodeId}`);

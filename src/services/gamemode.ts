@@ -1,4 +1,12 @@
-import {Client, CategoryChannel, ChannelType, Guild, TextChannel, PermissionFlagsBits, MessageFlags} from 'discord.js';
+import {
+  Client,
+  CategoryChannel,
+  ChannelType,
+  Guild,
+  TextChannel,
+  PermissionFlagsBits,
+  MessageFlags,
+} from 'discord.js';
 import { IGamemode, GamemodeConfig, IMatchResult } from '../types';
 import { Queue } from './queue';
 import { RatingService } from './rating';
@@ -133,39 +141,31 @@ export class Gamemode {
     }
 
     if (!this.config.pingRole) {
-      console.log("No ping role configured for LFG channel.");
+      console.log('No ping role configured for LFG channel.');
       return;
     }
 
-
     try {
-
-      let role = this.guild.roles.cache.find(r => r.name === this.config.pingRole);
+      let role = this.guild.roles.cache.find((r) => r.name === this.config.pingRole);
 
       // ensure that lfg role exists!
       if (!role) {
-        role = await this.guild.roles.create(
-            {
-              name: this.config.pingRole,
-              mentionable: true // so we can ping!
-            }
-        );
+        role = await this.guild.roles.create({
+          name: this.config.pingRole,
+          mentionable: true, // so we can ping!
+        });
       }
-
-
 
       const channelName = `${this.config.id}-lfg`;
 
       let lfgChannel = this.guild.channels.cache.find(
-          (ch) => ch.name === channelName && ch.type === ChannelType.GuildText && ch.parentId === this.category?.id,
+        (ch) => ch.name === channelName && ch.type === ChannelType.GuildText && ch.parentId === this.category?.id,
       ) as TextChannel;
 
-      const permissionOverwrites =  [
+      const permissionOverwrites = [
         {
           id: this.guild.roles.everyone.id,
-          allow: [
-            PermissionFlagsBits.ViewChannel
-          ],
+          allow: [PermissionFlagsBits.ViewChannel],
           deny: [
             PermissionFlagsBits.SendMessages,
             PermissionFlagsBits.CreatePublicThreads,
@@ -174,10 +174,7 @@ export class Gamemode {
         },
         {
           id: role.id,
-          allow: [
-            PermissionFlagsBits.ViewChannel,
-            PermissionFlagsBits.SendMessages,
-          ],
+          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
         },
         {
           id: this.client.user!.id,
@@ -187,7 +184,7 @@ export class Gamemode {
             PermissionFlagsBits.ManageChannels,
             PermissionFlagsBits.ManageMessages,
           ],
-        }
+        },
       ];
 
       if (!lfgChannel) {
@@ -195,7 +192,7 @@ export class Gamemode {
           name: channelName,
           type: ChannelType.GuildText,
           parent: this.category.id,
-          permissionOverwrites: permissionOverwrites
+          permissionOverwrites: permissionOverwrites,
         });
         console.log(`Created lfg channel: ${channelName}`);
       } else {
@@ -229,7 +226,7 @@ export class Gamemode {
           this.matchmakingMutex,
           this.resultsChannel,
           this.onMatchResult.bind(this),
-          this.config.id + "-lfg"
+          this.config.id + '-lfg',
         );
         await queue.initialize();
         this.queues.set(queueConfig.id, queue);
@@ -284,6 +281,25 @@ export class Gamemode {
   async resetRating(): Promise<void> {
     console.log(`Resetting ratings for gamemode: ${this.config.displayName}`);
     await this.ratingService.resetRatings();
+  }
+
+  /**
+   * Rebuild all ratings of this gamemode from the stored match results and
+   * refresh the leaderboard, e.g. after a past result was changed. Unlike
+   * onMatchResult this rethrows, so the caller can tell the user it failed.
+   */
+  async recomputeRatings(): Promise<void> {
+    console.log(`Recomputing ratings for gamemode: ${this.config.displayName}`);
+
+    try {
+      await this.ratingService.recomputeRatings();
+
+      // Update leaderboard after rating changes
+      await this.leaderboardService.updateLeaderboard();
+    } catch (error) {
+      console.error(`Error recomputing ratings for gamemode ${this.config.id}:`, error);
+      throw error;
+    }
   }
 
   async onMatchResult(matchResult: IMatchResult): Promise<void> {

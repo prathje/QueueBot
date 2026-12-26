@@ -25,7 +25,9 @@ const RatingSchema = new Schema<IRatingDocument>({
 
 // Index for efficient queries
 RatingSchema.index({ player: 1, gamemode: 1 });
-RatingSchema.index({ matchId: 1 });
+// One row per player per match. Unique so that processing a match twice can
+// never leave duplicate rows behind; also serves lookups by matchId alone.
+RatingSchema.index({ matchId: 1, player: 1 }, { unique: true });
 RatingSchema.index({ date: -1 });
 
 export const Rating = model<IRatingDocument>('Rating', RatingSchema);
