@@ -35,6 +35,8 @@ import {
   getWarnings,
   inlineName,
   isComplete,
+  MAX_REASON_LENGTH,
+  MAX_TEAM_NAME_LENGTH,
   nextActionFor,
   nextGameNumber,
   openEncounters,
@@ -389,7 +391,7 @@ describe('reports for the wrong game or encounter', () => {
   });
 
   // Was an attack: caps of 1.7e308 add up to Infinity, Infinity - Infinity is NaN, and the table breaks.
-  it.failing('keeps the standings finite whatever scores are reported (was an attack)', () => {
+  it('keeps the standings finite whatever scores are reported (was an attack)', () => {
     let state = started(6);
     for (let round = 0; round < 5; round++) {
       state = adv(state);
@@ -1177,7 +1179,7 @@ describe('settings changed at a bad moment', () => {
   });
 
   // Was an attack: an unknown target was stored as a junk scope ("kind.undefined") in the settings.
-  it.failing('refuses a change for a scope that does not exist (was an attack)', () => {
+  it('refuses a change for a scope that does not exist (was an attack)', () => {
     const state = started(4);
     for (const target of [{ level: 'nope' }, { level: 'stage', stage: 'semi' }, { level: 'kind' }]) {
       const result = changeSettings(state, { target: target as SettingsTarget, patch: { bestOf: 3 } }, council());
@@ -1188,30 +1190,44 @@ describe('settings changed at a bad moment', () => {
 
 describe('hostile input', () => {
   // Was an attack: a 10,000 character reason, or a megabyte of team name, went straight into the stored log.
-  it.failing('refuses reasons, notes and names that are far too long (was an attack)', () => {
-    const state = adv(started(4));
+  it('refuses reasons, notes and names that are far too long (was an attack)', () => {
+    let state = adv(started(8));
+    expect(state.layout!.plan.format).toBe('swiss');
+    state = run(state, pause(state, { reason: 'x'.repeat(MAX_REASON_LENGTH) }, council()));
+    const paused = last(state).id;
     const reason = 'x'.repeat(10_000);
     const id = state.rounds[0].encounterIds[0];
     const c = council();
     const results: CommandResult[] = [
-      pause(state, { reason }, c),
+      resume(state, { reason }, c),
       withdrawTeam(state, { teamId: 'T1', reason }, player('T1a')),
       withdrawPlayer(state, { playerId: 'T1a', reason }, player('T1a')),
+      reinstatePlayer(run(state, withdrawPlayer(state, { playerId: 'T1a' }, c)), { playerId: 'T1a', reason }, c),
+      reinstateTeam(run(state, withdrawTeam(state, { teamId: 'T1' }, c)), { teamId: 'T1', reason }, c),
       forfeitEncounter(state, { encounterId: id, by: 'A', reason }, c),
+      overrideGame(
+        run(state, reportGame(state, { encounterId: id, gameNumber: 1, winner: 'A' }, system())),
+        { encounterId: id, gameNumber: 1, winner: 'B', reason },
+        c,
+      ),
       changeSettings(state, { patch: { bestOf: 3 }, reason }, c),
       addSwissRound(state, { reason }, c),
+      dropSwissRound(state, { reason }, c),
       substitutePlayer(state, { teamId: 'T1', out: 'T1a', in: 'sub1', reason }, c),
       recordNoShow(state, { kind: 'other', teamId: 'T1', note: reason }, system()),
-      revertEvent(state, { eventId: 'e1', reason }, c),
+      cancelTournament(state, { reason }, c),
+      revertEvent(state, { eventId: paused, reason }, c),
     ];
     expect(results.map(errorCode)).toEqual(results.map(() => 'invalidInput'));
     const fresh = createTournament(makeConfig());
-    const teams = makeTeams(4).map((team, index) => (index === 0 ? { ...team, name: 'n'.repeat(100_000) } : team));
-    expect(errorCode(finaliseTeams(fresh, { teams }, system()))).toBe('invalidInput');
+    const named = (name: string) => makeTeams(4).map((team, index) => (index === 0 ? { ...team, name } : team));
+    expect(errorCode(finaliseTeams(fresh, { teams: named('n'.repeat(100_000)) }, system()))).toBe('invalidInput');
+    expect(errorCode(finaliseTeams(fresh, { teams: named(42 as never) }, system()))).toBe('invalidInput');
+    expect(finaliseTeams(fresh, { teams: named('n'.repeat(MAX_TEAM_NAME_LENGTH)) }, system()).ok).toBe(true);
   });
 
   // Was an attack: a command with `now: NaN` was accepted and poisoned the schedule.
-  it.failing('refuses a time that is not a number (was an attack)', () => {
+  it('refuses a time that is not a number (was an attack)', () => {
     const state = started(4);
     for (const now of [NaN, Infinity, -Infinity]) {
       expect(errorCode(advance(state, { now, actor: 'system', role: 'system' }))).toBe('invalidInput');
@@ -1240,7 +1256,19 @@ describe('the formatter', () => {
   const hostileNames = (count: number): TournamentState => {
     let state = deepFreeze(createTournament(makeConfig({ base: { maxDurationMinutes: 100 } })));
     const teams = makeTeams(count).map((team, index) => ({ ...team, name: NAMES[index % NAMES.length] }));
-    state = run(state, finaliseTeams(state, { teams }, system()));
+    // finaliseTeams refuses names this long; the formatter has to cope with whatever is in a stored log.
+    const finalised: TournamentEvent = {
+      id: 'e1',
+      at: T0,
+      actor: 'system',
+      role: 'system',
+      type: 'teamsFinalised',
+      teams,
+      standby: [],
+    };
+    const applied = applyEvent(state, finalised);
+    if (!applied.ok) throw new Error(applied.error.code);
+    state = deepFreeze(applied.state);
     state = run(state, freezeLayout(state, system()));
     state = playOpen(adv(state));
     state = adv(state);

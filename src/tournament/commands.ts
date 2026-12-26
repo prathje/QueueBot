@@ -57,10 +57,23 @@ import {
 const reject = (code: ErrorCode, message: string): CommandResult => ({ ok: false, error: { code, message } });
 const NOTHING: CommandResult = { ok: true, events: [] };
 
+/** Scores above this are refused: no game has them, and sums of absurd numbers break the standings. */
+export const MAX_GAME_SCORE = 1_000_000;
+/** Longest reason or note a command accepts; they are stored in the log for good. */
+export const MAX_REASON_LENGTH = 1000;
+export const MAX_TEAM_NAME_LENGTH = 100;
+
 function emit(state: TournamentState, ctx: CommandContext, ...bodies: EventBody[]): CommandResult {
   // A cancelled tournament takes nothing but the revert that brings it back (or any other revert).
   if (state.cancelled && bodies.some((body) => body.type !== 'eventReverted')) {
     return reject('cancelled', 'the tournament was cancelled');
+  }
+  if (!Number.isFinite(ctx.now)) return reject('invalidInput', 'the time of a command must be a number');
+  for (const body of bodies) {
+    const text = 'reason' in body ? body.reason : 'note' in body ? body.note : undefined;
+    if (text !== undefined && (typeof text !== 'string' || text.length > MAX_REASON_LENGTH)) {
+      return reject('invalidInput', `a reason or note can have at most ${MAX_REASON_LENGTH} characters`);
+    }
   }
   const events = bodies.map(
     (body, index) =>
@@ -87,6 +100,9 @@ function checkScore(score: GameScore | undefined, winner: GameWinner, draw: bool
   if (score === undefined) return null;
   const valid = (value: unknown): boolean => typeof value === 'number' && Number.isInteger(value) && value >= 0;
   if (!valid(score.a) || !valid(score.b)) return reject('invalidInput', 'scores must be whole numbers from 0');
+  if (score.a > MAX_GAME_SCORE || score.b > MAX_GAME_SCORE) {
+    return reject('invalidInput', `scores above ${MAX_GAME_SCORE} are not accepted`);
+  }
   if (score.a === score.b) {
     return draw ? null : reject('scoreContradictsWinner', 'a level score needs the draw-at-time-limit flag');
   }
@@ -136,6 +152,9 @@ export function finaliseTeams(
   if (new Set(players).size !== players.length) return reject('invalidInput', 'a player is in two teams');
   if (teams.some((team) => team.players.length !== settings.teamSize)) {
     return reject('invalidInput', `every team needs exactly ${settings.teamSize} players`);
+  }
+  if (teams.some((team) => typeof team.name !== 'string' || team.name.length > MAX_TEAM_NAME_LENGTH)) {
+    return reject('invalidInput', `a team name can have at most ${MAX_TEAM_NAME_LENGTH} characters`);
   }
   const seeds = teams.map((team) => team.seed).sort((a, b) => a - b);
   if (seeds.some((seed, index) => seed !== index + 1)) return reject('invalidInput', 'seeds must be 1..n');
@@ -580,6 +599,11 @@ export function changeSettings(
 ): CommandResult {
   if (!isCouncil(ctx)) return COUNCIL_ONLY;
   const target = input.target ?? { level: 'base' };
+  const knownTarget =
+    target.level === 'base' ||
+    (target.level === 'stage' && (target.stage === 'main' || target.stage === 'final')) ||
+    (target.level === 'kind' && (target.kind === 'regular' || target.kind === 'final'));
+  if (!knownTarget) return reject('invalidInput', 'settings can be changed for the tournament, a stage or a kind');
   const issues = validateSettingsPatch(input.patch);
   if (issues.length > 0) return reject('invalidSettings', issues.join('; '));
   if (Object.values(input.patch).every((value) => value === undefined))
