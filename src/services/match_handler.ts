@@ -158,6 +158,31 @@ function resolveOptions(overrides: Partial<MatchHandlerOptions> = {}): MatchHand
   return options;
 }
 
+/** Discord rejects a message with an embed field value that is empty or longer than this. */
+const EMBED_FIELD_VALUE_LIMIT = 1024;
+/** Shown for a team without players (the one-player test queue has one), as a field value must not be empty. */
+const EMPTY_TEAM_PLACEHOLDER = '—';
+
+/**
+ * Makes a multi-line text fit into an embed field: a text that is too long is cut after its last line that fits and
+ * ends with an ellipsis, so that a mention is never cut in half.
+ */
+function fitFieldValue(value: string): string {
+  if (value.length <= EMBED_FIELD_VALUE_LIMIT) return value;
+  const ellipsis = '\n…';
+  const head = value.slice(0, EMBED_FIELD_VALUE_LIMIT - ellipsis.length + 1);
+  const lastLineBreak = head.lastIndexOf('\n');
+  // A single line that is too long has no line to cut at.
+  const kept = lastLineBreak > 0 ? head.slice(0, lastLineBreak) : head.slice(0, -1);
+  return kept + ellipsis;
+}
+
+/** The players of a team as an embed field value, one mention per line: never empty, never too long. */
+function formatPlayerList(playerIds: string[]): string {
+  if (playerIds.length === 0) return EMPTY_TEAM_PLACEHOLDER;
+  return fitFieldValue(playerIds.map((id) => `<@${id}>`).join('\n'));
+}
+
 export class MatchHandler {
   private client: Client;
   private guild: Guild;
@@ -393,11 +418,13 @@ export class MatchHandler {
       const readyStatusValue =
         notReadyPlayers.length === 0
           ? `✅ All players ready! (${this.match.players.length}/${this.match.players.length})`
-          : `${this.match.readyPlayers.length}/${this.match.players.length}\n\n**Waiting for:**\n${notReadyPlayers.map((id) => `<@${id}>`).join('\n')}`;
+          : fitFieldValue(
+              `${this.match.readyPlayers.length}/${this.match.players.length}\n\n**Waiting for:**\n${notReadyPlayers.map((id) => `<@${id}>`).join('\n')}`,
+            );
 
       embed.addFields(
-        { name: TeamName.TEAM1, value: this.match.teams.team1.map((id) => `<@${id}>`).join('\n'), inline: true },
-        { name: TeamName.TEAM2, value: this.match.teams.team2.map((id) => `<@${id}>`).join('\n'), inline: true },
+        { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
+        { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },
         {
           name: 'Ready Status',
           value: readyStatusValue,
@@ -410,8 +437,8 @@ export class MatchHandler {
       const cancelVotes = this.match.votes.cancel.length;
 
       embed.addFields(
-        { name: TeamName.TEAM1, value: this.match.teams.team1.map((id) => `<@${id}>`).join('\n'), inline: true },
-        { name: TeamName.TEAM2, value: this.match.teams.team2.map((id) => `<@${id}>`).join('\n'), inline: true },
+        { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
+        { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },
         {
           name: 'Votes',
           value:
@@ -431,8 +458,8 @@ export class MatchHandler {
           : `Final Votes:\n${TeamName.TEAM1}: ${team1Votes}\n${TeamName.TEAM2}: ${team2Votes}`;
 
       embed.setColor(0xffd700).addFields(
-        { name: TeamName.TEAM1, value: this.match.teams.team1.map((id) => `<@${id}>`).join('\n'), inline: true },
-        { name: TeamName.TEAM2, value: this.match.teams.team2.map((id) => `<@${id}>`).join('\n'), inline: true },
+        { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
+        { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },
         {
           name: '🏆 Result',
           value: `**${getTeamName(winningTeam)} Wins!**\n\n${resultDetails}`,
@@ -443,8 +470,8 @@ export class MatchHandler {
       embed
         .setColor(0xff0000)
         .addFields(
-          { name: TeamName.TEAM1, value: this.match.teams.team1.map((id) => `<@${id}>`).join('\n'), inline: true },
-          { name: TeamName.TEAM2, value: this.match.teams.team2.map((id) => `<@${id}>`).join('\n'), inline: true },
+          { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
+          { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },
           { name: '❌ Status', value: '**Match Cancelled**\n\nVoting is no longer available.', inline: true },
         );
     }
@@ -1478,8 +1505,8 @@ export class MatchHandler {
         { name: 'Match ID', value: this.match.id.slice(0, 8), inline: true },
         { name: 'Map', value: this.match.map, inline: true },
         { name: 'Result', value: result, inline: true },
-        { name: TeamName.TEAM1, value: this.match.teams.team1.map((id) => `<@${id}>`).join('\n'), inline: true },
-        { name: TeamName.TEAM2, value: this.match.teams.team2.map((id) => `<@${id}>`).join('\n'), inline: true },
+        { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
+        { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },
       )
       .setColor(statusColor)
       .setTimestamp();

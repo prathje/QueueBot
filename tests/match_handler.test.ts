@@ -272,6 +272,70 @@ describe('MatchHandler', () => {
     });
   });
 
+  describe('embed field values (Discord accepts 1 to 1024 characters)', () => {
+    const fieldValues = (payload: any): Record<string, string> =>
+      Object.fromEntries(payload.embeds[0].data.fields.map((field: any) => [field.name, field.value]));
+    const lastEdit = (message: any) => message.edits[message.edits.length - 1];
+
+    it('shows a dash for a team without players', async () => {
+      const t = await setup(1);
+
+      // p1 alone: the first "half" is empty.
+      expect(t.match.teams).toEqual({ team1: [], team2: ['p1'] });
+      expect(fieldValues(t.textChannel.sentMessages[0].payload)).toMatchObject({ Red: '—', Blue: '<@p1>' });
+
+      await t.readyAll();
+      await advanceTime(1000);
+      expect(fieldValues(lastEdit(t.textChannel.sentMessages[0]))).toMatchObject({ Red: '—', Blue: '<@p1>' });
+
+      await t.vote([['p1', 'team2']]);
+      await advanceTime(1000);
+      expect(fieldValues(lastEdit(t.textChannel.sentMessages[0]))).toMatchObject({ Red: '—', Blue: '<@p1>' });
+      expect(fieldValues(t.resultsChannel.sentMessages[0].payload)).toMatchObject({ Red: '—', Blue: '<@p1>' });
+
+      await advanceTime(CLOSE_DELAY);
+      expect(fieldValues(t.client.getUser('p1').sentMessages[0].edits[0])).toMatchObject({ Red: '—', Blue: '<@p1>' });
+    });
+
+    it('cuts the lists of very large teams at a whole mention and ends them with an ellipsis', async () => {
+      // 300 players: every team list, and the list of players who are not ready, is far beyond 1024 characters.
+      const t = await setup(300);
+      const check = (payload: any, names: string[]) => {
+        const values = fieldValues(payload);
+        for (const name of names) {
+          expect(values[name].length).toBeLessThanOrEqual(1024);
+          expect(values[name].length).toBeGreaterThan(900);
+          const lines = values[name].split('\n');
+          expect(lines[lines.length - 1]).toBe('…');
+          const mentions = lines.slice(0, -1).filter((line) => line.startsWith('<@'));
+          expect(mentions.length).toBeGreaterThan(100);
+          mentions.forEach((line) => expect(line).toMatch(/^<@p\d+>$/));
+        }
+        // Every field has a value.
+        Object.values(values).forEach((value) => expect(value.length).toBeGreaterThan(0));
+      };
+
+      check(t.textChannel.sentMessages[0].payload, ['Red', 'Blue', 'Ready Status']);
+      expect(fieldValues(t.textChannel.sentMessages[0].payload)['Ready Status']).toMatch(
+        /^0\/300\n\n\*\*Waiting for:\*\*\n<@p1>\n<@p2>\n/,
+      );
+
+      await t.handler.forceResult(1);
+      await advanceTime(1000);
+      check(lastEdit(t.textChannel.sentMessages[0]), ['Red', 'Blue']);
+      check(t.resultsChannel.sentMessages[0].payload, ['Red', 'Blue']);
+    });
+
+    it('leaves the lists of ordinary teams alone', async () => {
+      const t = await setup(10);
+
+      expect(fieldValues(t.textChannel.sentMessages[0].payload)).toMatchObject({
+        Red: '<@p1>\n<@p2>\n<@p3>\n<@p4>\n<@p5>',
+        Blue: '<@p6>\n<@p7>\n<@p8>\n<@p9>\n<@p10>',
+      });
+    });
+  });
+
   describe('happy path', () => {
     it('goes ready-up -> in progress -> completed -> closed and reports the result before closing', async () => {
       const t = await setup(4);

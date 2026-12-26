@@ -940,10 +940,10 @@ describe('the one-player test queue of the production config', () => {
     expect(alice.canSee(world.channel(/^match-/))).toBe(true);
   });
 
-  // BUG (match_handler.ts createMatchEmbed): the embed field of an empty team has an empty value. discord.js'
-  // builder lets that through, Discord rejects the message ("This field is required"), so the match channel stays
-  // empty: no ready button, and the player is stuck until the ready timeout.
-  it.failing('shows the match message with the ready button', async () => {
+  // An empty team used to have an empty embed field value. discord.js' builder lets that through, Discord rejects
+  // the message ("This field is required"), so the match channel stayed empty: no ready button, and the player was
+  // stuck until the ready timeout. An empty team is shown as a dash now.
+  it('shows the match message with the ready button', async () => {
     world = await World.start({ gamemodes: 'default' });
     const alice = world.player('alice');
 
@@ -951,5 +951,47 @@ describe('the one-player test queue of the production config', () => {
 
     expect(world.channel(/^match-/).history).toHaveLength(1);
     expect(world.channel(/^match-/).history[0].findButton('Ready Up!')).toBeDefined();
+    expect(fields(world.channel(/^match-/).history[0])).toMatchObject({ Red: alice.mention, Blue: '—' });
+  });
+
+  it('shows the empty team as a dash in every state of the match, in the results channel and in the DM', async () => {
+    world = await World.start({ gamemodes: 'default' });
+    const alice = world.player('alice');
+    const teams = { Red: alice.mention, Blue: '—' };
+    await alice.clickIn(world.channel('test-1-player'), 'Join Queue');
+    const channel = world.channel(/^match-/);
+
+    await alice.clickIn(channel, 'Ready Up!');
+    await world.advance(MESSAGE_UPDATE_MS);
+    expect(fields(channel.history[0])).toMatchObject({ ...teams, Votes: 'Red: 0\nBlue: 0\nCancel: 0' });
+
+    await alice.clickIn(channel, 'Red Wins');
+    await world.advance(MESSAGE_UPDATE_MS);
+    expect(world.matches()[0]).toMatchObject({ state: 'completed', winningTeam: 1 });
+    expect(fields(channel.history[0])).toMatchObject(teams);
+    expect(fields(channel.history[0])['🏆 Result']).toContain('Red Wins!');
+    const posts = world.channel('test-results').history;
+    expect(posts).toHaveLength(1);
+    expect(fields(posts[0])).toMatchObject({ ...teams, Result: 'Red won' });
+
+    await world.advance(CLOSE_DELAY_MS);
+    expect(world.matches()[0].state).toBe('closed');
+    const history = alice.dms().filter((message) => message.content === '**Match History**');
+    expect(history).toHaveLength(1);
+    expect(fields(history[0])).toMatchObject(teams);
+    expect(world.logs.error).toEqual([]);
+  });
+
+  it('shows the empty team as a dash when the match is cancelled', async () => {
+    world = await World.start({ gamemodes: 'default' });
+    const alice = world.player('alice');
+    await alice.clickIn(world.channel('test-1-player'), 'Join Queue');
+    const channel = world.channel(/^match-/);
+
+    await world.advance(READY_TIMEOUT_MS + MESSAGE_UPDATE_MS);
+
+    expect(fields(channel.history[0])).toMatchObject({ Red: alice.mention, Blue: '—' });
+    expect(fields(channel.history[0])['❌ Status']).toContain('Match Cancelled');
+    expect(fields(world.channel('test-results').history[0])).toMatchObject({ Blue: '—', Result: 'Match cancelled' });
   });
 });
