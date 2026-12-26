@@ -169,6 +169,11 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       if (draft.layout) return fail('wrongPhase', 'the layout is already frozen');
       if (event.teamOrder.some((id) => !findTeam(id))) return fail('unknownTeam', 'unknown team in the layout');
       draft.layout = { plan: structuredClone(event.plan), teamOrder: [...event.teamOrder] };
+      // A round robin schedule has no place for a team that was out when it was made: such a team stays out,
+      // whatever happens to its withdrawal later (the log may hold a revert of it).
+      if (event.plan.format === 'roundRobin') {
+        for (const team of draft.teams) if (!event.teamOrder.includes(team.id)) team.withdrawn = true;
+      }
       return null;
     }
 
@@ -310,6 +315,9 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       const team = findTeam(event.teamId);
       if (!team) return fail('unknownTeam', `unknown team ${event.teamId}`);
       if (!team.withdrawn) return fail('notWithdrawn', 'the team is not withdrawn');
+      if (draft.layout?.plan.format === 'roundRobin' && !draft.layout.teamOrder.includes(team.id)) {
+        return fail('notInSchedule', 'the round robin schedule was made without this team');
+      }
       team.withdrawn = false;
       return null;
     }

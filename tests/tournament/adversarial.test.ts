@@ -1023,7 +1023,7 @@ describe('council mistakes stay recoverable', () => {
   });
 
   // Was an attack: the team came back as a ghost: active, in the standings, never paired, waiting forever.
-  it.failing('keeps a team out of a round robin it was not scheduled in (was an attack)', () => {
+  it('keeps a team out of a round robin it was not scheduled in (was an attack)', () => {
     let state = deepFreeze(createTournament(makeConfig()));
     state = run(state, finaliseTeams(state, { teams: makeTeams(5) }, system()));
     state = run(state, withdrawTeam(state, { teamId: 'T5' }, player('T5a')));
@@ -1036,6 +1036,40 @@ describe('council mistakes stay recoverable', () => {
     const revert = { id: 'x', at: T0, actor: 'c', role: 'council', type: 'eventReverted', targetId: withdrawal };
     const forced = replay(state.config, [...state.events, revert as TournamentEvent]);
     expect(activeTeams(forced).map((team) => team.id)).toEqual(['T1', 'T2', 'T3', 'T4']);
+    expect(json(replay(forced.config, forced.events))).toBe(json(forced));
+    const reinstated = { id: 'y', at: T0, actor: 'c', role: 'council', type: 'teamReinstated', teamId: 'T5' };
+    expect(applyEvent(state, reinstated as TournamentEvent)).toMatchObject({
+      ok: false,
+      error: { code: 'notInSchedule' },
+    });
+    // The tournament runs as a round robin of four; T5 is listed last and told that it is out.
+    const end = playToEnd(forced);
+    expect(end.rounds).toHaveLength(3);
+    expect(getFinalRanking(end)![4]).toMatchObject({ teamId: 'T5' });
+    expect(nextActionFor(forced, 'T5a')).toEqual({ kind: 'withdrawn', teamId: 'T5' });
+  });
+
+  it('judges a chain of reverts by the withdrawal at its end', () => {
+    let state = deepFreeze(createTournament(makeConfig()));
+    state = run(state, finaliseTeams(state, { teams: makeTeams(6) }, system()));
+    // T5: withdrawn, taken back, taken back again: out. T6: withdrawn and taken back: in.
+    state = run(state, withdrawTeam(state, { teamId: 'T5' }, council()));
+    state = run(state, revertEvent(state, { eventId: last(state).id }, council()));
+    state = run(state, revertEvent(state, { eventId: last(state).id }, council()));
+    const out = last(state).id;
+    state = run(state, withdrawTeam(state, { teamId: 'T6' }, player('T6a')));
+    state = run(state, revertEvent(state, { eventId: last(state).id }, council()));
+    const back = last(state).id;
+    state = run(state, freezeLayout(state, system()));
+    expect(state.layout!.teamOrder).toEqual(['T1', 'T2', 'T3', 'T4', 'T6']);
+    expect(errorCode(revertEvent(state, { eventId: out }, council()))).toBe('notInSchedule');
+    // T6 is part of the schedule: taking the revert back withdraws it again, and that can be undone as well.
+    state = adv(state);
+    state = run(state, revertEvent(state, { eventId: back }, council()));
+    expect(state.teams.find((team) => team.id === 'T6')!.withdrawn).toBe(true);
+    expect(openEncounters(state).filter((encounter) => sideOf(encounter, 'T6'))).toEqual([]);
+    state = run(state, revertEvent(state, { eventId: last(state).id }, council()));
+    expect(activeTeams(state).map((team) => team.id)).toEqual(['T1', 'T2', 'T3', 'T4', 'T6']);
   });
 
   it('restores a team that is reinstated before the layout is frozen, and Swiss takes a team back at any time', () => {

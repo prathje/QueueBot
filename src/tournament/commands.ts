@@ -396,9 +396,21 @@ export function withdrawTeam(
   return emit(state, ctx, { type: 'teamWithdrawn', teamId: team.id, ...withReason(input.reason) });
 }
 
+/** A round robin schedule is made once, at the freeze, for the teams that are in at that moment. */
+function outsideSchedule(state: TournamentState, teamId: TeamId): boolean {
+  return state.layout?.plan.format === 'roundRobin' && !state.layout.teamOrder.includes(teamId);
+}
+const NOT_IN_SCHEDULE =
+  'the team was out when the round robin schedule was made and has no place in it; ' +
+  'a withdrawal before the start can only be taken back before the layout is frozen';
+
 /**
  * Brings a withdrawn team back from now on: it is paired again from the next round. What it forfeited stays
  * forfeited (to undo a withdrawal that was a mistake, revert the withdrawal instead).
+ *
+ * Before the layout is frozen this simply restores the team. Afterwards a Swiss tournament takes a team back at
+ * any time; a round robin only one that is part of its schedule, i.e. that was in when the layout was frozen
+ * ('notInSchedule' otherwise).
  */
 export function reinstateTeam(
   state: TournamentState,
@@ -409,9 +421,7 @@ export function reinstateTeam(
   const team = state.teams.find((candidate) => candidate.id === input.teamId);
   if (!team) return reject('unknownTeam', `unknown team ${input.teamId}`);
   if (!team.withdrawn) return reject('notWithdrawn', 'the team is not withdrawn');
-  if (state.layout?.plan.format === 'roundRobin' && !state.layout.teamOrder.includes(team.id)) {
-    return reject('notInSchedule', 'the team left before the round robin schedule was made and has no place in it');
-  }
+  if (outsideSchedule(state, team.id)) return reject('notInSchedule', NOT_IN_SCHEDULE);
   return emit(state, ctx, { type: 'teamReinstated', teamId: team.id, ...withReason(input.reason) });
 }
 
@@ -663,5 +673,17 @@ export function revertEvent(
     return reject('notRevertible', `a ${target.type} event cannot be reverted`);
   }
   if (state.reverted.includes(target.id)) return reject('alreadyReverted', 'the event is already reverted');
+  // Whatever chain of reverts this is, in the end it switches one event on or off. If that is the withdrawal of
+  // a team the round robin schedule was made without, it could not change anything any more.
+  let base = target;
+  while (base.type === 'eventReverted') {
+    const targetId = base.targetId;
+    const next = state.events.find((event) => event.id === targetId);
+    if (!next) break;
+    base = next;
+  }
+  if ((base.type === 'teamWithdrawn' || base.type === 'teamReinstated') && outsideSchedule(state, base.teamId)) {
+    return reject('notInSchedule', NOT_IN_SCHEDULE);
+  }
   return emit(state, ctx, { type: 'eventReverted', targetId: target.id, ...withReason(input.reason) });
 }
