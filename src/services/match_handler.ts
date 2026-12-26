@@ -369,19 +369,34 @@ export class MatchHandler {
 
       const { customId } = interaction;
 
+      // Map customId → handler. Match BEFORE acking so we don't defer on
+      // buttons that aren't ours.
+      let handler: (() => Promise<void>) | null = null;
       if (customId === `ready_${this.match.id}`) {
-        await m.runExclusive(() => this.handleReady(interaction));
+        handler = () => this.handleReady(interaction);
       } else if (customId === `vote_team1_${this.match.id}`) {
-        await m.runExclusive(() => this.handleVote(interaction, 'team1'));
+        handler = () => this.handleVote(interaction, 'team1');
       } else if (customId === `vote_team2_${this.match.id}`) {
-        await m.runExclusive(() => this.handleVote(interaction, 'team2'));
+        handler = () => this.handleVote(interaction, 'team2');
       } else if (customId === `vote_cancel_${this.match.id}`) {
-        await m.runExclusive(() => this.handleVote(interaction, 'cancel'));
+        handler = () => this.handleVote(interaction, 'cancel');
       } else if (customId === `autojoin_queue_${this.match.id}`) {
-        await m.runExclusive(() => this.handleAutojoinRegistration(interaction));
+        handler = () => this.handleAutojoinRegistration(interaction);
       } else if (customId === `refresh_match_${this.match.id}`) {
-        await m.runExclusive(() => this.handleRefreshMatch(interaction));
+        handler = () => this.handleRefreshMatch(interaction);
       }
+      if (!handler) return;
+
+      // Ack within Discord's 3s window BEFORE the mutex, so mutex contention
+      // can never expire the interaction token. Handlers use editReply.
+      try {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      } catch (error) {
+        console.error('Failed to ack interaction:', error);
+        return;
+      }
+
+      await m.runExclusive(handler);
     };
 
     this.client.on('interactionCreate', this.interactionListener);
@@ -396,57 +411,43 @@ export class MatchHandler {
   }
 
   private async handleAutojoinRegistration(interaction: ButtonInteraction): Promise<void> {
+    // Interaction is already deferred by the listener; use editReply.
     try {
       const { user } = interaction;
 
-      // Check if user was in this match
       if (!this.match.players.includes(user.id)) {
-        await interaction.reply({
-          content: 'You were not in this match!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'You were not in this match!' });
         return;
       }
 
-      // Check if they're already registered for autojoin
       if (this.queueAutojoin.has(user.id)) {
-        // Remove from autojoin
         this.queueAutojoin.delete(user.id);
-        await interaction.reply({
+        await interaction.editReply({
           content: '❌ Removed from auto-join list. You will not automatically rejoin the queue.',
-          flags: MessageFlags.Ephemeral,
         });
       } else {
-        // Add to autojoin
         this.queueAutojoin.add(user.id);
-        await interaction.reply({
+        await interaction.editReply({
           content: '✅ Added to auto-join list! You will automatically rejoin the queue when this match closes.',
-          flags: MessageFlags.Ephemeral,
         });
       }
     } catch (error) {
       console.error('Error handling autojoin registration:', error);
-      await interaction.reply({
-        content: 'An error occurred while registering for auto-join.',
-        flags: MessageFlags.Ephemeral,
-      });
+      try {
+        await interaction.editReply({ content: 'An error occurred while registering for auto-join.' });
+      } catch {}
     }
   }
 
   private async handleRefreshMatch(interaction: ButtonInteraction): Promise<void> {
     try {
       await this.updateMatchMessage();
-
-      await interaction.reply({
-        content: '🔄 Refreshed!',
-        flags: MessageFlags.Ephemeral,
-      });
+      await interaction.editReply({ content: '🔄 Refreshed!' });
     } catch (error) {
       console.error('Error handling match refresh:', error);
-      await interaction.reply({
-        content: 'An error occurred while refreshing the match.',
-        flags: MessageFlags.Ephemeral,
-      });
+      try {
+        await interaction.editReply({ content: 'An error occurred while refreshing the match.' });
+      } catch {}
     }
   }
 
@@ -465,27 +466,18 @@ export class MatchHandler {
       const { user } = interaction;
 
       if (!this.match.players.includes(user.id)) {
-        await interaction.reply({
-          content: 'You are not in this match!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'You are not in this match!' });
         return;
       }
 
       if (this.match.readyPlayers.includes(user.id)) {
-        await interaction.reply({
-          content: 'You are already ready!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'You are already ready!' });
         await this.updateMatchMessage();
         return;
       }
 
       this.match.readyPlayers.push(user.id);
-      await interaction.reply({
-        content: 'You are ready!',
-        flags: MessageFlags.Ephemeral,
-      });
+      await interaction.editReply({ content: 'You are ready!' });
 
       if (this.match.readyPlayers.length === this.match.players.length) {
         await this.startMatch(); // this will update the match and the message
@@ -495,10 +487,9 @@ export class MatchHandler {
       }
     } catch (error) {
       console.error('Error handling ready:', error);
-      await interaction.reply({
-        content: 'An error occurred while readying up.',
-        flags: MessageFlags.Ephemeral,
-      });
+      try {
+        await interaction.editReply({ content: 'An error occurred while readying up.' });
+      } catch {}
       await this.updateMatchMessage();
     }
   }
@@ -535,45 +526,31 @@ export class MatchHandler {
       const { user } = interaction;
 
       if (!this.match.players.includes(user.id)) {
-        await interaction.reply({
-          content: 'You are not in this match!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'You are not in this match!' });
         return;
       }
 
-      // Check if match is still accepting votes
       if (this.match.state !== MatchState.IN_PROGRESS) {
-        await interaction.reply({
-          content: 'Voting is no longer available for this match!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'Voting is no longer available for this match!' });
         await this.updateMatchMessage();
         return;
       }
 
-      // Remove user's previous vote if they had one
       this.match.votes.team1 = this.match.votes.team1.filter((id) => id !== user.id);
       this.match.votes.team2 = this.match.votes.team2.filter((id) => id !== user.id);
       this.match.votes.cancel = this.match.votes.cancel.filter((id) => id !== user.id);
 
-      // Add new vote
       this.match.votes[voteType].push(user.id);
 
       const voteLabels = { team1: TeamName.TEAM1, team2: TeamName.TEAM2, cancel: 'Cancel' };
-
-      await interaction.reply({
-        content: `You voted for ${voteLabels[voteType]}!`,
-        flags: MessageFlags.Ephemeral,
-      });
+      await interaction.editReply({ content: `You voted for ${voteLabels[voteType]}!` });
 
       await this.checkVoteResults();
     } catch (error) {
       console.error('Error handling vote:', error);
-      await interaction.reply({
-        content: 'An error occurred while voting.',
-        flags: MessageFlags.Ephemeral,
-      });
+      try {
+        await interaction.editReply({ content: 'An error occurred while voting.' });
+      } catch {}
     }
   }
 
