@@ -3,11 +3,17 @@
  * The Match model is an in-memory fake (`MatchModel.fake.docs` is "the database"); channels live in a fake guild.
  */
 import { StartupResetService } from '../src/services/startup_reset';
-import { MatchHandler } from '../src/services/match_handler';
 import { Match } from '../src/models/Match';
 import { PlayerService } from '../src/services/players';
 import { MatchState } from '../src/types';
-import { createFakeGuild, failOnce, FakeGuild, silenceConsole } from './helpers/discord_fakes';
+import {
+  createFakeGuild,
+  discordApiError,
+  failOnce,
+  FakeGuild,
+  silenceConsole,
+  unknownChannelError,
+} from './helpers/discord_fakes';
 import { asFakeModel } from './helpers/model_fakes';
 import { createFakePlayerService, FakePlayerService } from './helpers/player_service_fake';
 
@@ -226,15 +232,139 @@ describe('StartupResetService', () => {
       expect(docOf('m3')).toMatchObject(NO_CHANNEL_IDS);
     });
 
-    it('carries on with the other matches when cleaning up the channels of one throws', async () => {
+    it('carries on with the other matches when the channels of one cannot be reached', async () => {
       seedMatchWithChannels('m1', MatchState.IN_PROGRESS);
       seedMatchWithChannels('m2', MatchState.CANCELLED);
-      jest.spyOn(MatchHandler, 'cleanupMatchChannels').mockRejectedValueOnce(new Error('boom'));
+      for (let i = 0; i < 3; i++) failOnce(guild.channels.fetch, discordApiError(0, 503, 'Service Unavailable'));
 
       await expect(StartupResetService.resetAllMatches(guild as any)).resolves.toBeUndefined();
 
       expect(existingChannels('m2')).toEqual([]);
       expect(docOf('m2')).toMatchObject({ state: MatchState.CANCELLED, ...NO_CHANNEL_IDS });
+    });
+
+    describe('when Discord fails for a reason other than "the channel does not exist"', () => {
+      const STORED_IDS = {
+        discordChannelId: 'm1-text',
+        discordVoiceChannel1Id: 'm1-voice1',
+        discordVoiceChannel2Id: 'm1-voice2',
+      };
+
+      it.each([
+        ['a server error', discordApiError(0, 503, 'Service Unavailable')],
+        ['a rate limit', discordApiError(0, 429, 'You are being rate limited')],
+        ['a timeout', Object.assign(new Error('The operation was aborted'), { name: 'AbortError' })],
+        ['missing access', discordApiError(50001, 403, 'Missing Access')],
+      ])('keeps the channel ids when fetching fails with %s, and still cancels the match', async (_name, error) => {
+        const channels = seedMatchWithChannels('m1', MatchState.IN_PROGRESS);
+        for (let i = 0; i < 3; i++) failOnce(guild.channels.fetch, error);
+
+        await StartupResetService.resetAllMatches(guild as any);
+
+        expect(docOf('m1')).toMatchObject({ state: MatchState.CANCELLED, outcome: 'cancelled', ...STORED_IDS });
+        for (const channel of channels) {
+          expect(channel.delete).not.toHaveBeenCalled();
+        }
+
+        // The next startup finds the match through its channel ids and finishes the job.
+        await StartupResetService.resetAllMatches(guild as any);
+
+        expect(existingChannels('m1')).toEqual([]);
+        expect(docOf('m1')).toMatchObject({ state: MatchState.CANCELLED, ...NO_CHANNEL_IDS });
+      });
+
+      it('keeps only the id of the channel whose fetch failed', async () => {
+        seedMatchWithChannels('m1', MatchState.CLOSED);
+        failOnce(guild.channels.fetch, discordApiError(0, 500, 'Internal Server Error'));
+
+        await StartupResetService.resetAllMatches(guild as any);
+
+        expect(docOf('m1')).toMatchObject({
+          state: MatchState.CLOSED,
+          discordChannelId: 'm1-text',
+          discordVoiceChannel1Id: null,
+          discordVoiceChannel2Id: null,
+        });
+        expect(existingChannels('m1')).toEqual(['m1-text']);
+      });
+
+      it('clears the id when fetching says the channel is unknown (code 10003)', async () => {
+        MatchModel.fake.seed({ matchId: 'm1', state: MatchState.IN_PROGRESS, ...STORED_IDS });
+        guild.channels.fetch.mockImplementation(async (id: string) => {
+          throw unknownChannelError(id);
+        });
+
+        await StartupResetService.resetAllMatches(guild as any);
+
+        expect(docOf('m1')).toMatchObject({ state: MatchState.CANCELLED, ...NO_CHANNEL_IDS });
+      });
+
+      it('clears the id when fetching resolves to nothing', async () => {
+        MatchModel.fake.seed({ matchId: 'm1', state: MatchState.COMPLETED, discordChannelId: 'm1-text' });
+        guild.channels.fetch.mockResolvedValueOnce(null);
+
+        await StartupResetService.resetAllMatches(guild as any);
+
+        expect(docOf('m1')).toMatchObject({ state: MatchState.COMPLETED, discordChannelId: null });
+      });
+
+      it('keeps the id when deleting fails, and still cancels the match', async () => {
+        const [text, voice1, voice2] = seedMatchWithChannels('m1', MatchState.READY_UP);
+        failOnce(voice2.delete, discordApiError(0, 502, 'Bad Gateway'));
+
+        await StartupResetService.resetAllMatches(guild as any);
+
+        expect(text.delete).toHaveBeenCalledTimes(1);
+        expect(voice1.delete).toHaveBeenCalledTimes(1);
+        expect(docOf('m1')).toMatchObject({
+          state: MatchState.CANCELLED,
+          discordChannelId: null,
+          discordVoiceChannel1Id: null,
+          discordVoiceChannel2Id: 'm1-voice2',
+        });
+      });
+
+      it('clears the id when the channel disappears between fetching and deleting', async () => {
+        const [text] = seedMatchWithChannels('m1', MatchState.CLOSED);
+        failOnce(text.delete, unknownChannelError('m1-text'));
+
+        await StartupResetService.resetAllMatches(guild as any);
+
+        expect(docOf('m1')).toMatchObject({ state: MatchState.CLOSED, ...NO_CHANNEL_IDS });
+      });
+    });
+
+    describe('outcome', () => {
+      it.each(ACTIVE_STATES)('records the outcome "cancelled" for a match it cancels from %s', async (state) => {
+        seedMatchWithChannels('m1', state);
+        MatchModel.fake.seed({ matchId: 'm2', state, outcome: null, discordChannelId: null });
+
+        await StartupResetService.resetAllMatches(guild as any);
+
+        expect(docOf('m1')).toMatchObject({ state: MatchState.CANCELLED, outcome: 'cancelled' });
+        expect(docOf('m2')).toMatchObject({ state: MatchState.CANCELLED, outcome: 'cancelled' });
+      });
+
+      it('does not overwrite an outcome that is already set', async () => {
+        // Decided, but the bot stopped before the state was written.
+        MatchModel.fake.seed({ matchId: 'm1', state: MatchState.IN_PROGRESS, outcome: 'completed', winningTeam: 1 });
+        const [text] = seedMatchWithChannels('m2', MatchState.CLOSED);
+        MatchModel.fake.docs.find((doc) => doc.matchId === 'm2')!.outcome = 'completed';
+
+        await StartupResetService.resetAllMatches(guild as any);
+
+        expect(docOf('m1')).toMatchObject({ state: MatchState.CANCELLED, outcome: 'completed', winningTeam: 1 });
+        expect(text.delete).toHaveBeenCalledTimes(1);
+        expect(docOf('m2')).toMatchObject({ state: MatchState.CLOSED, outcome: 'completed' });
+      });
+
+      it('leaves the outcome of a finished match without one alone', async () => {
+        seedMatchWithChannels('m1', MatchState.COMPLETED);
+
+        await StartupResetService.resetAllMatches(guild as any);
+
+        expect(docOf('m1')?.outcome ?? null).toBeNull();
+      });
     });
   });
 

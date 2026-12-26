@@ -141,7 +141,7 @@ export function createFakeCategory(id: string = newId('category')): { id: string
 
 /**
  * Guild whose channels.fetch behaves like Discord: it resolves channels that exist and rejects for unknown or
- * already deleted ones.
+ * already deleted ones (with error code 10003, Unknown Channel).
  */
 export function createFakeGuild(id: string = 'guild-1'): FakeGuild {
   const channels = new Map<string, FakeChannel>();
@@ -174,11 +174,24 @@ export function createFakeGuild(id: string = 'guild-1'): FakeGuild {
   });
   guild.channels.fetch.mockImplementation(async (channelId: string) => {
     const channel = guild.getChannel(channelId);
-    if (!channel) throw new Error(`Unknown Channel ${channelId}`);
+    if (!channel) throw unknownChannelError(channelId);
     return channel;
   });
 
   return guild;
+}
+
+/**
+ * An error shaped like the DiscordAPIError discord.js rejects with: `code` is Discord's JSON error code, `status`
+ * the HTTP status. E.g. `discordApiError(10003, 404)` (Unknown Channel) or `discordApiError(0, 503)`.
+ */
+export function discordApiError(code: number, status: number, message: string = `Discord error ${code}`): Error {
+  return Object.assign(new Error(message), { name: `DiscordAPIError[${code}]`, code, status });
+}
+
+/** What Discord answers for a channel that does not exist (error code 10003). */
+export function unknownChannelError(channelId: string = 'unknown'): Error {
+  return discordApiError(10003, 404, `Unknown Channel ${channelId}`);
 }
 
 /** An EventEmitter standing in for the discord.js Client: `client.emit('interactionCreate', interaction)`. */
