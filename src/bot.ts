@@ -21,6 +21,7 @@ import { MatchHandler } from './services/match_handler';
 import { Queue } from './services/queue';
 import { MatchState, getTeamName } from './types';
 import { normaliseMatchIdInput } from './utils';
+import { adminAlerts } from './services/admin_alerts';
 
 /** The part of a match id that the name of its channel shows (`match-<these characters>`). */
 const SHORT_MATCH_ID_LENGTH = 8;
@@ -249,14 +250,14 @@ export class QueueBot {
     });
 
     this.client.on('error', (error) => {
-      console.error('Discord client error:', error);
+      this.reportUnexpectedError('Discord client error', error);
     });
 
     if (!this.ownsProcess) return;
 
     // Last resort: log a promise rejection that nobody handled instead of letting it take the process down.
     process.on('unhandledRejection', (reason) => {
-      console.error('Unhandled promise rejection:', reason);
+      this.reportUnexpectedError('Unhandled promise rejection', reason);
     });
 
     process.on('SIGINT', async () => {
@@ -285,6 +286,13 @@ export class QueueBot {
       }
       if (this.shouldDeployCommands) {
         await deployCommands(this.client.application.id);
+      }
+
+      // The private channel for alerts about unexpected errors. The bot runs without it if it cannot be set up.
+      try {
+        await adminAlerts.attach(this.client, this.guild);
+      } catch (error) {
+        console.error('Error setting up the admin alert channel, alerts are only logged:', error);
       }
 
       // Reset all matches and players on startup
@@ -591,6 +599,19 @@ export class QueueBot {
     }
   }
 
+  /**
+   * Logs an error nobody handled and tells the administrators in the alert channel (see AdminAlerts: at most one
+   * message per minute). Never throws - this is what the process-level unhandledRejection handler calls.
+   */
+  reportUnexpectedError(what: string, error: unknown): void {
+    try {
+      console.error(`${what}:`, error);
+    } catch {
+      // Logging must not take the handler down either.
+    }
+    adminAlerts.alert(what, error);
+  }
+
   /** The gamemodes that came up, in the order of the configuration. Empty until start() has resolved. */
   getGamemodes(): Gamemode[] {
     return Array.from(this.gamemodes.values());
@@ -642,6 +663,7 @@ export class QueueBot {
       // Give a moment for the queue messages to be updated
       await new Promise((resolve) => setTimeout(resolve, 1000));
 
+      adminAlerts.detach();
       this.client.destroy();
       console.log('Bot shutdown complete');
       if (this.ownsProcess) {

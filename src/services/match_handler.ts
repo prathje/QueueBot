@@ -33,6 +33,7 @@ import { shuffled } from '../utils';
 import { Mutex } from '../utils/mutex';
 import { MessageUpdater } from '../utils/message_updater';
 import { config } from '../config/environment';
+import { alertAdmins } from './admin_alerts';
 
 /** How a match behaves. The defaults are what the queues use. */
 export interface MatchHandlerOptions {
@@ -1055,6 +1056,10 @@ export class MatchHandler {
         console.error(
           `onMatchResult callback of match ${this.match.id} did not settle within ${timeoutMs} ms. ` +
             'The match is reported and closed without waiting for it any longer; its ratings may be missing or late.',
+        );
+        alertAdmins(
+          `The rating update of match ${this.match.id.slice(0, 8)} did not finish within ${timeoutMs / 1000} seconds. ` +
+            'The match was closed without waiting any longer; its ratings may be missing or late.',
         );
       } else {
         console.log('onMatchResult callback received for completed match');

@@ -16,6 +16,11 @@ For now, the main logic:
 - rating.ts: (one per gamemode, instantiated by gamemode.ts; matchmaking.ts creates its own to read ratings) computes and stores the ratings from match results.
 - startup_reset.ts: (called once by index.ts on startup) cleans up what the previous run left behind.
 
+## Admin alerts
+`admin_alerts.ts` posts errors nobody expected to `#queuebot-alerts`, a text channel at the top level of the guild that only administrators and the bot see (created on startup if missing; the bot runs without it if that fails). `alertAdmins(summary, error?)` can be called from anywhere: it never throws, does nothing before the bot has attached the channel, posts at most one message per minute and puts the number of alerts it left out into the next one. A failed post is only logged.
+
+Alerted so far: unhandled promise rejections and Discord client errors (`QueueBot.reportUnexpectedError`), `MATCH CREATION FAILED` (queue.ts), `RATINGS INCONSISTENT` / `RATINGS EMPTY` / `RATINGS INCOMPLETE` (rating.ts) and an `onMatchResult` that timed out (match_handler.ts).
+
 ## Restart
 Matches do not survive a restart: no `MatchHandler` is re-created from the database. On startup `StartupResetService.performStartupReset` clears every player's queues and current match (but not their queue penalties, see below), then goes through all matches that are still active or still have a channel id stored: their channels are deleted and active matches are set to `cancelled` (only the state is written, no `outcome`, and no callback is called since there is no handler).
 

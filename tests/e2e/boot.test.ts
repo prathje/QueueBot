@@ -29,7 +29,13 @@ describe('boot', () => {
     });
 
     it('creates the category with results, lfg, leaderboard and queue channels', () => {
-      expect(world.channels().filter((channel) => channel.parentId === null)).toEqual([world.category('Duel Arena')]);
+      // At the top level: the private alert channel of the administrators, and the category of the gamemode.
+      expect(
+        world
+          .channels()
+          .filter((channel) => channel.parentId === null)
+          .map((channel) => channel.name),
+      ).toEqual(['queuebot-alerts', 'Duel Arena']);
       expect(layout(world, 'Duel Arena')).toEqual([
         'GuildText duel-results',
         'GuildText duel-lfg',
@@ -38,6 +44,19 @@ describe('boot', () => {
         'GuildText duel-2v2',
       ]);
       expect(world.logs.error).toEqual([]);
+    });
+
+    it('creates a private alert channel that only administrators and the bot see, with nothing in it', () => {
+      const alerts = world.channel('queuebot-alerts');
+      const alice = world.player('alice');
+      const admin = world.admin();
+
+      expect(alerts.parentId).toBeNull();
+      expect(alice.canSee(alerts)).toBe(false);
+      expect(admin.canSee(alerts)).toBe(true);
+      expect(world.discord.canView(world.discord.botUser.id, alerts)).toBe(true);
+      expect(world.discord.canSend(world.discord.botUser.id, alerts)).toBe(true);
+      expect(alerts.history).toEqual([]);
     });
 
     it('creates the mentionable ping role', () => {
@@ -168,7 +187,7 @@ describe('boot', () => {
           .channels()
           .filter((channel) => channel.parentId === null)
           .map((channel) => channel.name),
-      ).toEqual(Object.keys(expected));
+      ).toEqual(['queuebot-alerts', ...Object.keys(expected)]);
 
       for (const [category, { prefix, queues }] of Object.entries(expected)) {
         expect(world.channelsUnder(category).map((channel) => channel.name)).toEqual([

@@ -1,6 +1,7 @@
 jest.mock('../src/models', () => require('./helpers/rating_fakes').fakeModels);
 
 import { RatingService } from '../src/services/rating';
+import { adminAlerts } from '../src/services/admin_alerts';
 import { IMatchResult, IRating } from '../src/types';
 import { deferred, fakeDb, generateHistory, makeMatchResult, ratingRows, settle } from './helpers/rating_fakes';
 import { rating } from 'openskill';
@@ -503,6 +504,17 @@ describe('rating replay', () => {
     }
 
     const errorLog = () => (console.error as jest.Mock).mock.calls.map((call) => String(call[0]));
+    /** The summaries of the alerts for the administrators (see admin_alerts.ts). */
+    let alerted: jest.SpyInstance;
+    const alertSummaries = () => alerted.mock.calls.map((call) => String(call[0]));
+
+    beforeEach(() => {
+      alerted = jest.spyOn(adminAlerts, 'alert').mockImplementation(() => undefined);
+    });
+
+    afterEach(() => {
+      alerted.mockRestore();
+    });
 
     describe('live result', () => {
       test.each([
@@ -580,6 +592,7 @@ describe('rating replay', () => {
 
         expect(rowsOf(ratingRows(), 'flaky')).toHaveLength(2);
         expect(errorLog().some((line) => line.includes('RATINGS INCONSISTENT') && line.includes('flaky'))).toBe(true);
+        expect(alertSummaries()).toEqual([expect.stringContaining('RATINGS INCONSISTENT')]);
 
         fakeDb.beforeOp = null;
         await service.recomputeRatings();
@@ -629,6 +642,10 @@ describe('rating replay', () => {
             (line) => line.includes('RATINGS EMPTY') && line.includes(GAMEMODE) && line.includes('recomputeRatings'),
           ),
         ).toBe(true);
+        expect(alertSummaries()).toEqual([
+          expect.stringContaining(`RATINGS EMPTY: the recomputed ratings of gamemode ${GAMEMODE}`),
+        ]);
+        expect(alerted.mock.calls[0][1]).toBe(second);
         await expect(service.getPlayerRating('player-1')).resolves.toEqual(DEFAULT);
       });
 
@@ -698,6 +715,7 @@ describe('rating replay', () => {
 
         expect(ratingRows()).toHaveLength(3);
         expect(errorLog().some((line) => line.includes('RATINGS INCOMPLETE'))).toBe(true);
+        expect(alertSummaries()).toEqual([expect.stringContaining('RATINGS INCOMPLETE')]);
       });
 
       test('does not retry the insert on top of leftovers it could not remove', async () => {

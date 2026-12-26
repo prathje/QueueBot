@@ -2,6 +2,7 @@ import { MatchResult, Rating } from '../models';
 import { IMatchResult, IRating, RatingValue } from '../types';
 import { ordinal, predictWin, rate, rating } from 'openskill';
 import { Mutex } from '../utils/mutex';
+import { alertAdmins } from './admin_alerts';
 
 const RATING_DEFAULT = rating();
 
@@ -262,6 +263,11 @@ export class RatingService {
           `RATINGS INCONSISTENT: could not remove the partially written ratings for match ${matchId} in gamemode ` +
             `${this.gamemodeId}. The match may be rated for only some of its players, and will be skipped as ` +
             `"already rated", until recomputeRatings or a restart rebuilds the ratings:`,
+          cleanupError,
+        );
+        alertAdmins(
+          `RATINGS INCONSISTENT: the ratings of match ${matchId} in gamemode ${this.gamemodeId} may be stored for ` +
+            'only some of its players. A ratings recompute or a restart rebuilds them.',
           cleanupError,
         );
       }
@@ -722,6 +728,11 @@ export class RatingService {
           `NO ratings (every player reads as unrated) until recomputeRatings or a restart succeeds:`,
         failure,
       );
+      alertAdmins(
+        `RATINGS EMPTY: the recomputed ratings of gamemode ${this.gamemodeId} could not be stored. The gamemode has ` +
+          'no ratings until a recompute or a restart succeeds.',
+        failure,
+      );
     } catch (cleanupError) {
       console.error(
         `RATINGS INCOMPLETE: could not store the recomputed ratings for gamemode ${this.gamemodeId} and could ` +
@@ -729,6 +740,11 @@ export class RatingService {
           `recomputeRatings or a restart succeeds:`,
         failure,
         cleanupError,
+      );
+      alertAdmins(
+        `RATINGS INCOMPLETE: the recomputed ratings of gamemode ${this.gamemodeId} could not be stored, nor the ` +
+          'partial rows removed. Ratings are missing or partial until a recompute or a restart succeeds.',
+        failure,
       );
     }
     throw failure;

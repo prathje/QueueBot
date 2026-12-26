@@ -15,6 +15,7 @@ import {
 import { Match } from '../src/models/Match';
 import { MatchResult } from '../src/models/MatchResult';
 import { PlayerService } from '../src/services/players';
+import { adminAlerts } from '../src/services/admin_alerts';
 import { IMatch, MatchState } from '../src/types';
 import {
   advanceTime,
@@ -2261,6 +2262,19 @@ describe('MatchHandler', () => {
       expect(t.onMatchEnd).not.toHaveBeenCalled();
       await advanceTime(1);
       expect(t.onMatchEnd).toHaveBeenCalledTimes(1);
+    });
+
+    it('alerts the administrators once when it gives up waiting, and not when the callback is in time', async () => {
+      const alerted = jest.spyOn(adminAlerts, 'alert').mockImplementation(() => undefined);
+      const t = await decideWithHangingCallback({ onMatchResultTimeoutMs: 500 });
+
+      await advanceTime(499);
+      expect(alerted).not.toHaveBeenCalled();
+      await advanceTime(1 + CLOSE_DELAY);
+
+      expect(alerted).toHaveBeenCalledTimes(1);
+      expect(alerted.mock.calls[0][0]).toContain('did not finish within 0.5 seconds');
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
     });
 
     it('holds a forceCancel back only until the timeout', async () => {

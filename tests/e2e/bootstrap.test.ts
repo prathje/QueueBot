@@ -183,7 +183,8 @@ describe('bootstrap', () => {
         `deployCommands ${discord.applicationId}`,
       ]);
       expect(bot.getGamemodes().map((gamemode) => gamemode.getId())).toEqual(['gctf', 'ctf', 'dm', 'ictf', 'test']);
-      expect(discord.guild.channels.cache.filter((channel) => channel.parentId === null).size).toBe(5);
+      // The five gamemode categories and the alert channel.
+      expect(discord.guild.channels.cache.filter((channel) => channel.parentId === null).size).toBe(6);
       expect(exit).not.toHaveBeenCalled();
     });
 
@@ -236,6 +237,22 @@ describe('bootstrap', () => {
 
       expect(console.error).toHaveBeenCalledWith('Unhandled promise rejection:', reason);
     });
+
+    it('also tells the administrators about it in the alert channel once the bot is up', async () => {
+      const { QueueBot } = load();
+      const bot = new QueueBot();
+      await bot.start();
+      const [handler] = addedListeners('unhandledRejection') as Array<(reason: unknown) => void>;
+
+      handler(new Error('nobody caught this'));
+      handler(new Error('nor this'));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      const alerts = discord.guild.channels.cache.find((channel) => channel.name === 'queuebot-alerts') as any;
+      expect(alerts.history.map((message: any) => message.content)).toEqual([
+        '⚠️ **Unhandled promise rejection**\n```\nError: nobody caught this\n```',
+      ]);
+    });
   });
 
   describe('an embedded bot (client passed in)', () => {
@@ -275,6 +292,7 @@ describe('bootstrap', () => {
       for (const signal of SIGNALS) expect(addedListeners(signal)).toEqual([]);
       expect(bot.getGamemodes().map((gamemode) => gamemode.getId())).toEqual(['solo']);
       expect(discord.guild.channels.cache.map((channel) => channel.name)).toEqual([
+        'queuebot-alerts',
         'Solo',
         'solo-results',
         'solo-lfg',

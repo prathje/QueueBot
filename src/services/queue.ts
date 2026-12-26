@@ -20,6 +20,7 @@ import { QueueBlock, queueBlockAutojoinRefusal, queueBlockJoinRefusal } from './
 import { Mutex } from '../utils/mutex';
 import { MessageUpdater } from '../utils/message_updater';
 import { shuffled } from '../utils';
+import { alertAdmins } from './admin_alerts';
 
 interface QueueConfig extends Omit<IQueue, 'players' | 'discordChannelId'> {}
 
@@ -875,6 +876,11 @@ export class Queue {
       `MATCH CREATION FAILED: could not set up match ${match.id} in queue ${this.config.id}, rolling it back. ` +
         `Its ${match.players.length} players (${match.players.join(', ')}) are removed from their queues and ` +
         `have to rejoin:`,
+      error,
+    );
+    alertAdmins(
+      `MATCH CREATION FAILED: a match in the ${this.config.displayName} queue could not be set up. Its ` +
+        `${match.players.length} players were removed from the queue and have to rejoin.`,
       error,
     );
 
