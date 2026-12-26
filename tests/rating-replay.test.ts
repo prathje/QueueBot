@@ -484,6 +484,236 @@ describe('rating replay', () => {
     });
   });
 
+  describe('failed inserts', () => {
+    const history = generateHistory(20, { seed: 31 });
+    const result = makeMatchResult({
+      matchId: 'flaky',
+      completedAt: new Date(history[history.length - 1].completedAt.getTime() + 60 * 60 * 1000),
+      winningTeam: 2,
+      team1: ['player-1', 'player-2'],
+      team2: ['player-3', 'player-4'],
+    });
+
+    /** Make the nth (1-based) call of a model operation reject. */
+    function failOp(name: string, nth: number, error: Error): void {
+      let calls = 0;
+      fakeDb.beforeOp = (op) => {
+        if (op === name && ++calls === nth) throw error;
+      };
+    }
+
+    const errorLog = () => (console.error as jest.Mock).mock.calls.map((call) => String(call[0]));
+
+    describe('live result', () => {
+      test.each([
+        ['before any row was written', 0],
+        ['part-way', 2],
+        ['although every row was written', 'all'],
+      ] as const)('an insert that fails %s rejects and leaves no row of the match behind', async (_name, written) => {
+        await playLive(service, history);
+        const before = ratingRows();
+        fakeDb.addMatchResult(result);
+        const error = fakeDb.failNextRatingInsert(written);
+
+        await expect(service.processMatchResult(result)).rejects.toBe(error);
+
+        expect(ratingRows()).toEqual(before);
+        expect(errorLog().some((line) => line.includes('flaky'))).toBe(true);
+      });
+
+      test('processing the match again after a partial insert rates every player exactly once', async () => {
+        const expected = await liveRows([...history, result]);
+        await playLive(service, history);
+        fakeDb.addMatchResult(result);
+        fakeDb.failNextRatingInsert(2);
+        await expect(service.processMatchResult(result)).rejects.toThrow();
+
+        await service.processMatchResult(result);
+
+        expect(ratingRows()).toEqual(expected);
+        expect(rowsOf(ratingRows(), 'flaky').map((row) => row.player)).toEqual(result.players);
+        expectNoDuplicateRows();
+        expect(console.warn).not.toHaveBeenCalled();
+      });
+
+      test('removes only the rows of the failed match', async () => {
+        await playLive(service, history);
+        const other = new RatingService('dm');
+        await playLive(other, generateHistory(5, { seed: 5, gamemodeId: 'dm' }));
+        const before = ratingRows();
+        fakeDb.addMatchResult(result);
+        fakeDb.failNextRatingInsert(3);
+        fakeDb.ops = [];
+
+        await expect(service.processMatchResult(result)).rejects.toThrow();
+
+        expect(ratingRows()).toEqual(before);
+        expect(fakeDb.ops.slice(-2)).toEqual(['Rating.insertMany', 'Rating.deleteMany']);
+      });
+
+      test('later results are rated normally after a failed one', async () => {
+        const next = makeMatchResult({
+          matchId: 'next',
+          completedAt: new Date(result.completedAt.getTime() + 60 * 60 * 1000),
+          winningTeam: 1,
+          team1: ['player-1', 'player-3'],
+          team2: ['player-2', 'player-4'],
+        });
+        const expected = await liveRows([...history, next]);
+        await playLive(service, history);
+        fakeDb.failNextRatingInsert(1);
+        await expect(service.processMatchResult(result)).rejects.toThrow();
+
+        await playLive(service, [next]);
+
+        expect(ratingRows()).toEqual(expected);
+      });
+
+      test('still rejects with the insert error when the leftovers cannot be removed, and a replay repairs it', async () => {
+        const expected = await liveRows([...history, result]);
+        await playLive(service, history);
+        fakeDb.addMatchResult(result);
+        const error = fakeDb.failNextRatingInsert(2);
+        failOp('Rating.deleteMany', 1, new Error('database unavailable'));
+
+        await expect(service.processMatchResult(result)).rejects.toBe(error);
+
+        expect(rowsOf(ratingRows(), 'flaky')).toHaveLength(2);
+        expect(errorLog().some((line) => line.includes('RATINGS INCONSISTENT') && line.includes('flaky'))).toBe(true);
+
+        fakeDb.beforeOp = null;
+        await service.recomputeRatings();
+
+        expect(ratingRows()).toEqual(expected);
+      });
+    });
+
+    describe('replay', () => {
+      test.each([
+        ['before any row was written', 0],
+        ['part-way', 7],
+        ['although every row was written', 'all'],
+      ] as const)('an insert that fails %s is tried again and the replay succeeds', async (_name, written) => {
+        await playLive(service, history);
+        const live = ratingRows();
+        fakeDb.failNextRatingInsert(written);
+        fakeDb.ops = [];
+
+        await expect(service.recomputeRatings()).resolves.toBeUndefined();
+
+        expect(ratingRows()).toEqual(live);
+        expectNoDuplicateRows();
+        expect(fakeDb.ops).toEqual([
+          'MatchResult.find',
+          'Rating.deleteMany',
+          'Rating.insertMany',
+          'Rating.deleteMany',
+          'Rating.insertMany',
+        ]);
+      });
+
+      test('when the second attempt fails too, the gamemode is left without ratings and the error is rethrown', async () => {
+        await playLive(service, history);
+        const other = new RatingService('dm');
+        await playLive(other, generateHistory(5, { seed: 5, gamemodeId: 'dm' }));
+        const otherRows = ratingRows('dm');
+        fakeDb.failNextRatingInsert(7, new Error('first failure'));
+        const second = fakeDb.failNextRatingInsert(3, new Error('second failure'));
+
+        await expect(service.recomputeRatings()).rejects.toBe(second);
+
+        expect(ratingRows(GAMEMODE)).toEqual([]);
+        expect(ratingRows('dm')).toEqual(otherRows);
+        expect(
+          errorLog().some(
+            (line) => line.includes('RATINGS EMPTY') && line.includes(GAMEMODE) && line.includes('recomputeRatings'),
+          ),
+        ).toBe(true);
+        await expect(service.getPlayerRating('player-1')).resolves.toEqual(DEFAULT);
+      });
+
+      test('the next successful replay restores the ratings', async () => {
+        await playLive(service, history);
+        const live = ratingRows();
+        fakeDb.failNextRatingInsert(7);
+        fakeDb.failNextRatingInsert(0);
+        await expect(service.recomputeRatings()).rejects.toThrow();
+
+        await service.recomputeRatings();
+
+        expect(ratingRows()).toEqual(live);
+      });
+
+      test('a failed replay does not block later writers or readers', async () => {
+        await playLive(service, history);
+        fakeDb.failNextRatingInsert(7);
+        fakeDb.failNextRatingInsert(7);
+        await expect(service.recomputeRatings()).rejects.toThrow();
+
+        fakeDb.addMatchResult(result);
+        await service.processMatchResult(result);
+
+        expect(rowsOf(ratingRows(), 'flaky').map((row) => row.player)).toEqual(result.players);
+        await expect(service.getLeaderboard(10)).resolves.toHaveLength(4);
+      });
+
+      test('a reader arriving during the retry sees the complete ratings, not the partial ones', async () => {
+        await playLive(service, history);
+        const expected = await service.getPlayerRating('player-1', new Date('2027-01-01T00:00:00.000Z'));
+        fakeDb.failNextRatingInsert(1);
+
+        let read: Promise<unknown> | null = null;
+        let inserts = 0;
+        fakeDb.beforeOp = async (op) => {
+          if (op === 'Rating.insertMany' && ++inserts === 2 && !read) {
+            // The first insert left one row and failed; the retry is about to write.
+            read = service.getPlayerRating('player-1', new Date('2027-01-01T00:00:00.000Z'));
+            await settle();
+          }
+        };
+        await service.recomputeRatings();
+
+        await expect(read).resolves.toEqual(expected);
+      });
+
+      test('a failing delete leaves the stored ratings untouched', async () => {
+        await playLive(service, history);
+        const live = ratingRows();
+        const error = new Error('database unavailable');
+        failOp('Rating.deleteMany', 1, error);
+
+        await expect(service.recomputeRatings()).rejects.toBe(error);
+
+        expect(ratingRows()).toEqual(live);
+      });
+
+      test('says so when the leftovers of the failed inserts cannot be removed either', async () => {
+        await playLive(service, history);
+        fakeDb.failNextRatingInsert(7);
+        const second = fakeDb.failNextRatingInsert(3);
+        // 1: clear old rows, 2: clear before the retry, 3: clear after the retry failed.
+        failOp('Rating.deleteMany', 3, new Error('database unavailable'));
+
+        await expect(service.recomputeRatings()).rejects.toBe(second);
+
+        expect(ratingRows()).toHaveLength(3);
+        expect(errorLog().some((line) => line.includes('RATINGS INCOMPLETE'))).toBe(true);
+      });
+
+      test('does not retry the insert on top of leftovers it could not remove', async () => {
+        await playLive(service, history);
+        fakeDb.failNextRatingInsert(7);
+        failOp('Rating.deleteMany', 2, new Error('database unavailable'));
+        fakeDb.ops = [];
+
+        await expect(service.recomputeRatings()).rejects.toThrow('database unavailable');
+
+        expect(fakeDb.ops.filter((op) => op === 'Rating.insertMany')).toHaveLength(1);
+        expectNoDuplicateRows();
+      });
+    });
+  });
+
   describe('decay', () => {
     const first = makeMatchResult({
       matchId: 'd1',

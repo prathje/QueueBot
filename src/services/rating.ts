@@ -225,7 +225,47 @@ export class RatingService {
 
     const rows = this.buildRatingRows(matchResult, playerRatings);
     if (rows.length > 0) {
+      await this.insertMatchRows(matchResult.matchId, rows);
+    }
+  }
+
+  /**
+   * Insert the rows of one match, all or nothing as far as that is possible
+   * without transactions.
+   *
+   * `insertMany` is ordered (the mongoose default): documents are validated
+   * first and nothing is sent if one is invalid, but once the batch is at the
+   * server it stops at the first failing row and keeps the ones before it. A
+   * network error can even leave every row written although the call rejects.
+   * Rows left behind would make the idempotency check in
+   * processMatchResultUnlocked skip this match for good, with only some of its
+   * players rated. So on any failure the rows of this match are removed again
+   * (looked up by match id, not taken from the error) and the error is
+   * rethrown: the caller sees the failure and processing the match again
+   * starts from a clean slate.
+   *
+   * The removal is best effort. If it fails too (e.g. the database is gone),
+   * rows may remain until the next recomputeRatings/restart rebuilds them.
+   */
+  private async insertMatchRows(matchId: string, rows: IRating[]): Promise<void> {
+    try {
       await Rating.insertMany(rows);
+    } catch (error) {
+      console.error(
+        `Could not store the ratings for match ${matchId} in gamemode ${this.gamemodeId}, removing any rows that were written:`,
+        error,
+      );
+      try {
+        await Rating.deleteMany({ matchId, gamemode: this.gamemodeId });
+      } catch (cleanupError) {
+        console.error(
+          `RATINGS INCONSISTENT: could not remove the partially written ratings for match ${matchId} in gamemode ` +
+            `${this.gamemodeId}. The match may be rated for only some of its players, and will be skipped as ` +
+            `"already rated", until recomputeRatings or a restart rebuilds the ratings:`,
+          cleanupError,
+        );
+      }
+      throw error;
     }
   }
 
@@ -581,7 +621,9 @@ export class RatingService {
     console.log(`Found ${results.length} historical match results to reprocess for gamemode ${this.gamemodeId}`);
 
     // Replay in memory. Nothing is written until every result has been
-    // processed, so an error in here leaves the stored ratings untouched.
+    // processed, so an error up to and including this loop leaves the stored
+    // ratings untouched. That guarantee ends at the swap below, which is not
+    // atomic: see replaceRatingRows for what holds from there on.
     const rows: IRating[] = [];
     const latestByPlayer = new Map<string, IRating>();
     const seenMatchIds = new Set<string>();
@@ -617,14 +659,79 @@ export class RatingService {
       }
     }
 
-    await this.lock.swap(async () => {
-      await Rating.deleteMany({ gamemode: this.gamemodeId });
-      if (rows.length > 0) {
-        await Rating.insertMany(rows);
-      }
-    });
+    await this.lock.swap(() => this.replaceRatingRows(rows));
 
     console.log(`Recomputed ${rows.length} ratings from ${seenMatchIds.size} matches for gamemode ${this.gamemodeId}`);
+  }
+
+  /**
+   * Replace every Rating row of this gamemode with `rows`. Must run inside
+   * lock.swap(), so readers see neither the empty nor a half-written table
+   * while it runs.
+   *
+   * There is no transaction (that needs a replica set), so this is delete,
+   * then insert, and it is NOT atomic. What is guaranteed:
+   *  - If the first delete fails, nothing else is attempted and the error is
+   *    rethrown; the old rows remain (unless the database applied part of the
+   *    delete before failing).
+   *  - If the insert fails, whatever it wrote is removed and it is tried once
+   *    more. (An ordered insertMany keeps the rows before the failing one, and
+   *    after a network error possibly all of them, so the leftovers are
+   *    removed by gamemode rather than read from the error.)
+   *  - If it fails again, the leftovers are removed again, so the gamemode is
+   *    left with NO ratings rather than with some players rated and others
+   *    silently back on the default; this is logged loudly and the error is
+   *    rethrown. The old ratings are gone at that point. Nothing is lost for
+   *    good, because ratings are derived from the match results: the next
+   *    successful recomputeRatings (or restart) restores them. Until then
+   *    everyone reads as unrated and live results are rated from there.
+   *  - Only if that last removal fails as well can a partial table remain;
+   *    that is logged too.
+   */
+  private async replaceRatingRows(rows: IRating[]): Promise<void> {
+    const ownRows = { gamemode: this.gamemodeId };
+
+    await Rating.deleteMany(ownRows);
+    if (rows.length === 0) return;
+
+    let failure: unknown;
+    try {
+      await Rating.insertMany(rows);
+      return;
+    } catch (error) {
+      failure = error;
+      console.error(
+        `Could not store the ${rows.length} recomputed ratings for gamemode ${this.gamemodeId}, trying once more:`,
+        error,
+      );
+    }
+
+    try {
+      await Rating.deleteMany(ownRows);
+      await Rating.insertMany(rows);
+      console.warn(`Stored the recomputed ratings for gamemode ${this.gamemodeId} on the second attempt`);
+      return;
+    } catch (error) {
+      failure = error;
+    }
+
+    try {
+      await Rating.deleteMany(ownRows);
+      console.error(
+        `RATINGS EMPTY: could not store the recomputed ratings for gamemode ${this.gamemodeId}. The gamemode has ` +
+          `NO ratings (every player reads as unrated) until recomputeRatings or a restart succeeds:`,
+        failure,
+      );
+    } catch (cleanupError) {
+      console.error(
+        `RATINGS INCOMPLETE: could not store the recomputed ratings for gamemode ${this.gamemodeId} and could ` +
+          `not remove the rows that were written either. The gamemode has missing or partial ratings until ` +
+          `recomputeRatings or a restart succeeds:`,
+        failure,
+        cleanupError,
+      );
+    }
+    throw failure;
   }
 
   /**

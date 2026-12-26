@@ -21,6 +21,7 @@ type SortSpec = Record<string, 1 | -1>;
 
 export type StoredRating = IRating & { _id: number };
 export type StoredMatchResult = IMatchResult & { _id: number };
+export type RatingInsertFailure = { rowsWritten: number | 'all'; error: Error };
 
 function clone<T>(value: T): T {
   return structuredClone(value);
@@ -151,6 +152,8 @@ export class FakeDb {
   enforceUniqueRatingIndex = true;
   /** Make `Rating.createIndexes()` reject, as a failed index build would. */
   failCreateIndexes = false;
+  /** Failures for the next `Rating.insertMany` calls, oldest first; see failNextRatingInsert. */
+  ratingInsertFailures: RatingInsertFailure[] = [];
   private nextId = 1;
 
   reset(): void {
@@ -160,7 +163,18 @@ export class FakeDb {
     this.beforeOp = null;
     this.enforceUniqueRatingIndex = true;
     this.failCreateIndexes = false;
+    this.ratingInsertFailures = [];
     this.nextId = 1;
+  }
+
+  /**
+   * Make the next `Rating.insertMany` call reject (call it again to fail the one after that, and so on).
+   * `rowsWritten` rows of the batch are stored before it fails, like an ordered insert that breaks part-way;
+   * 'all' stores the whole batch and still rejects, like a write whose acknowledgement was lost.
+   */
+  failNextRatingInsert(rowsWritten: number | 'all' = 0, error: Error = new Error('fake insertMany failure')): Error {
+    this.ratingInsertFailures.push({ rowsWritten, error });
+    return error;
   }
 
   /** Store a match result the way MatchHandler does before ratings are processed. */
@@ -257,7 +271,15 @@ const Rating = {
       const found = fakeDb.ratings.find((doc) => matchesFilter(doc, filter));
       return found ? { _id: found._id } : null;
     }),
-  insertMany: (docs: IRating[]) => fakeDb.op('Rating.insertMany', () => clone(fakeDb.insertRatings(docs))),
+  insertMany: (docs: IRating[]) =>
+    fakeDb.op('Rating.insertMany', () => {
+      const failure = fakeDb.ratingInsertFailures.shift();
+      if (failure) {
+        fakeDb.insertRatings(failure.rowsWritten === 'all' ? docs : docs.slice(0, failure.rowsWritten));
+        throw failure.error;
+      }
+      return clone(fakeDb.insertRatings(docs));
+    }),
   deleteMany: (filter: Doc) =>
     fakeDb.op('Rating.deleteMany', () => {
       const before = fakeDb.ratings.length;
