@@ -8,9 +8,58 @@ For now, the main logic:
 - index.ts: simply handles all the initialization and bootstrapping of the service, i.e., connecting to mongodb and discord using DiscordJs. Holds the gamemodes with their respective queue configurations.
 - gamemode.ts: (instantiated by index.ts) handles discord interactions for the gamemode, e.g., creates the category
 - queue.ts: (instantiated by gamemode.ts) handles the discord interaction for the queue, e.g., creates the channel and the join/leave message with buttons. Creates new match handlers for each new match. Calls the matchmaking service when players join/leave the queue.
-- players.ts: (global service) defines the player model and handles the player state (e.g., which queue they are in, which match they are in), uses the discord id as identifier, does not handle any discord or db interactions
+- players.ts: (global service) handles the player state (e.g., which queue they are in, which match they are in), uses the discord id as identifier. Keeps the players in memory and stores them in the `Player` collection; no discord interactions.
 - matchmaking.ts: (instantiated by queue.ts) Handles the matchmaking, i.e., creating matches from players in the queue, does not handle any discord or db interactions. Is simply called by queue.ts when players join/leave the queue.
-- match_handler.ts: (instantiated by queue.ts for EVERY ongoing match) Handles the match flow, i.e., ready up, voting, cancelling, directly handles discord and db interactions. Creates a text channel with the respective players and voice channels for the teams. Also handles timeouts and state recovery on restart.
+- match_handler.ts: (instantiated by queue.ts for EVERY ongoing match) Handles the match flow, i.e., ready up, voting, cancelling, directly handles discord and db interactions. Creates a text channel with the respective players and voice channels for the teams. Also handles the ready-up and vote timeouts. It does NOT recover matches after a restart, see below.
+- match_votes.ts: pure function that evaluates the votes of a match (team 1 wins, team 2 wins, cancel, or undecided).
+- rating.ts: (one per gamemode, instantiated by gamemode.ts; matchmaking.ts creates its own to read ratings) computes and stores the ratings from match results.
+- startup_reset.ts: (called once by index.ts on startup) cleans up what the previous run left behind.
 
+## Restart
+Matches do not survive a restart: no `MatchHandler` is re-created from the database. On startup `StartupResetService.performStartupReset` clears every player's queues and current match, then goes through all matches that are still active or still have a channel id stored: their channels are deleted and active matches are set to `cancelled` (only the state is written, no `outcome`, and no callback is called since there is no handler).
 
+## Match flow
+States: `initial` -> `created` -> `ready_up` -> `in_progress` -> `completed` | `cancelled` -> `closed`.
 
+A `MatchHandler` is created with one config object (`MatchHandlerConfig`): `client`, `guild`, `category` and `match` are required; `resultsChannel`, the callbacks and `options` are optional.
+
+`options` (`MatchHandlerOptions`, defaults in `DEFAULT_MATCH_HANDLER_OPTIONS` are what the queues use):
+- `readyTimeoutMs` (3 min): time to ready up; the match is cancelled otherwise (`onReadyTimeout: 'cancel'` is the only behaviour so far).
+- `voteTimeoutMs` (2 h): how long a started match may run without a result before it is cancelled.
+- `closeDelayMs` (10 s): time between the end of a match and its channels being deleted.
+- `allowCancelVote` (true): whether the players can vote to cancel.
+- `createVoiceChannels` (true): whether a voice channel is created per team.
+
+Callbacks, in the order they are called for one match:
+1. `onMatchResult(matchResult)`: completed matches only, and only if the `MatchResult` was stored. The gamemode uses it to update ratings and leaderboard.
+2. `onMatchEnd(event)`: exactly once per match when it reaches `completed` or `cancelled`, whatever the reason. `event.reason` is one of `votes`, `forced_result`, `ready_timeout`, `vote_timeout`, `cancel_vote`, `force_cancel`; a completed match also carries `winningTeam`, `resultSource` and `resultSaved`. It is not awaited.
+3. `onMatchClose(matchId)`: exactly once, when the match is closed (players released, channels deleted).
+4. `onPlayersJoinQueue(playerIds, queueId)`: after the close, for the players who asked to auto-join. Without this callback the auto-join button is not shown.
+
+Besides the players' votes there are two ways to end a match from the outside:
+- `forceResult(winningTeam, reason?)`: sets the winner while the match is in `ready_up` or `in_progress` (returns false otherwise). From there on it is an ordinary completed match (result stored, ratings updated, closed after `closeDelayMs`).
+- `forceCancel(reason?)`: cancels the match and closes it right away. A match that is already decided keeps its outcome and is only closed early.
+
+What is stored on the `Match` document when it ends, and kept when the state moves on to `closed`:
+- `outcome`: `completed` | `cancelled` (null while undecided)
+- `winningTeam`: 1 | 2 (completed matches only)
+- `resultSource`: `votes` | `forced` (completed matches only)
+
+A completed match additionally gets a `MatchResult` document (the input of the ratings), which also carries the `resultSource`. If saving it fails, the match still counts as completed, but there is no rating update and no webhook call (`resultSaved: false` in `onMatchEnd`).
+
+When a match closes, its players are released with `PlayerService.clearPlayerMatch(playerId, matchId)`: it only clears a player whose current match still is that match, and it ignores players the service does not know.
+
+## Tournament context
+A match can belong to a tournament encounter (team A vs team B, best of N, one match per game). `Match` and `MatchResult` then carry `tournamentId`, `encounterId` and `gameNumber` (1-based game within the encounter); the handler copies them from the match onto the result. Queue matches do not have these fields at all (no defaults), and both collections have partial indexes on them that only contain tournament documents.
+
+`queueId` stays required. A tournament match has no queue and uses a synthetic id (`tournamentQueueId(tournamentId)`, i.e. `tournament:<id>`).
+
+`MatchResult.edits` (`at`, `by`, `previousWinningTeam`, `reason?`) is the audit trail for results that are corrected later. It is schema only so far: nothing writes it.
+
+The results webhook (`RESULTS_WEBHOOK_URL`) gets the `MatchResult` plus `server: 'queue'`. For a queue match the payload has exactly the fields it always had; `resultSource` and the context fields are only added for a tournament match, `edits` never.
+
+## Ratings
+All rating writes of a gamemode go through one lock (`RatingLock` in rating.ts, shared per gamemode id):
+- `processMatchResult` (a live result) and `recomputeRatings` (full replay) are serialised, so they never interleave. `processMatchResult` skips a match that already has rating rows.
+- `recomputeRatings` rebuilds every rating of the gamemode from the stored `MatchResult`s, e.g. after a past result was changed or removed. The replay happens in memory; the rows are only replaced at the end, and reads wait during that swap, so a reader never sees an empty or half-written table.
+- `GamemodeService.recomputeRatings` does the same and then refreshes the leaderboard.
