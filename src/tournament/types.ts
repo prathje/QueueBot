@@ -423,6 +423,7 @@ export type ErrorCode =
   | 'invalidGameNumber'
   | 'gameNotReported'
   | 'conflictingResult'
+  | 'wrongMatch'
   | 'winnerRequired'
   | 'drawNotAllowed'
   | 'scoreContradictsWinner'

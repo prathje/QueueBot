@@ -307,19 +307,42 @@ export interface ReportGameInput {
   score?: GameScore;
   /** The game was level at the time limit (and `winner` is who won the overtime, if one was played). */
   drawAtTimeLimit?: boolean;
+  /**
+   * Id of the match that was played, if the caller has one (the same id startGame got). With it a report cannot
+   * be counted twice or for the wrong game: the report goes to the game that match played, whatever `gameNumber`
+   * says, and it is refused ('wrongMatch') for another encounter or for a game that another match plays.
+   */
+  matchId?: string;
 }
 
 /**
  * The result of one game. Reporting the same result again changes nothing; a different result for a game that
  * already has one is rejected (the council uses overrideGame). Games must be reported in order, and not for an
  * encounter that is decided.
+ *
+ * Pass the `matchId` whenever there is one: a retry that works out the game number anew (and so would report the
+ * same match as the next game) is then recognised as the report it repeats.
  */
 export function reportGame(state: TournamentState, input: ReportGameInput, ctx: CommandContext): CommandResult {
   if (!isOrganiser(ctx)) return ORGANISER_ONLY;
   const encounter = state.encounters[input.encounterId];
   if (!encounter) return reject('unknownEncounter', `unknown encounter ${input.encounterId}`);
   if (encounter.teamB === null) return reject('encounterIsBye', 'a bye has no games');
-  const { gameNumber } = input;
+  let { gameNumber } = input;
+  if (input.matchId !== undefined) {
+    for (const other of Object.values(state.encounters)) {
+      const played = other.games.find((game) => game.matchId === input.matchId);
+      if (!played) continue;
+      if (other.id !== encounter.id) {
+        return reject('wrongMatch', `match ${input.matchId} plays game ${played.number} of ${other.id}`);
+      }
+      gameNumber = played.number;
+    }
+    const claimed = encounter.games[gameNumber - 1]?.matchId;
+    if (claimed !== undefined && claimed !== input.matchId) {
+      return reject('wrongMatch', `game ${gameNumber} is played by match ${claimed}`);
+    }
+  }
   if (!Number.isInteger(gameNumber) || gameNumber < 1 || gameNumber > encounter.settings.bestOf) {
     return reject('invalidGameNumber', `a best-of-${encounter.settings.bestOf} has no game ${gameNumber}`);
   }
@@ -359,7 +382,14 @@ export function reportGame(state: TournamentState, input: ReportGameInput, ctx: 
     ...(input.drawAtTimeLimit ? { drawAtTimeLimit: true } : {}),
   };
   if (started) return emit(state, ctx, reported);
-  return emit(state, ctx, { type: 'gameStarted', encounterId: encounter.id, gameNumber, settings }, reported);
+  const startedNow: EventBody = {
+    type: 'gameStarted',
+    encounterId: encounter.id,
+    gameNumber,
+    settings,
+    ...(input.matchId !== undefined ? { matchId: input.matchId } : {}),
+  };
+  return emit(state, ctx, startedNow, reported);
 }
 
 /** Records a no-show of a team or a player. For the record only: it has no effect on the tournament. */

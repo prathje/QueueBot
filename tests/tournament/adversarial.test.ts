@@ -332,19 +332,37 @@ describe('duplicated, stale and concurrent submissions', () => {
   });
 
   // Was an attack: the retry of a finished match under the next game number decided a best-of-3 after one game.
-  it.failing('does not count the result of one match as two games (was an attack)', () => {
+  it('does not count the result of one match as two games (was an attack)', () => {
     let state = bo3();
-    const id = state.rounds[0].encounterIds[0];
+    const [id, other] = state.rounds[0].encounterIds;
     state = run(state, startGame(state, { encounterId: id, matchId: 'match-1' }, system()));
-    const report = { encounterId: id, gameNumber: 1, winner: 'A', matchId: 'match-1' } as ReportGameInput;
+    const report: ReportGameInput = { encounterId: id, gameNumber: 1, winner: 'A', matchId: 'match-1' };
     state = run(state, reportGame(state, report, system()));
     // The layer retries and works out the game number from the state it sees now.
     const retry = reportGame(state, { ...report, gameNumber: nextGameNumber(state.encounters[id]) }, system());
-    expect(retry.ok && retry.events.length > 0).toBe(false);
+    expect(retry).toEqual({ ok: true, events: [] });
+    expect(errorCode(reportGame(state, { ...report, gameNumber: 2, winner: 'B' }, system()))).toBe('conflictingResult');
     // The result of that match for another encounter is refused as well.
-    const other = state.rounds[0].encounterIds[1];
-    const wrong = reportGame(state, { ...report, encounterId: other }, system());
-    expect(wrong.ok).toBe(false);
+    expect(errorCode(reportGame(state, { ...report, encounterId: other }, system()))).toBe('wrongMatch');
+    // A report that starts the game itself records the match, and the same protection applies.
+    state = run(
+      state,
+      reportGame(state, { encounterId: id, gameNumber: 2, winner: 'B', matchId: 'match-2' }, system()),
+    );
+    expect(state.encounters[id].games[1]).toMatchObject({ matchId: 'match-2', result: { winner: 'B' } });
+    expect(reportGame(state, { encounterId: id, gameNumber: 3, winner: 'B', matchId: 'match-2' }, system())).toEqual({
+      ok: true,
+      events: [],
+    });
+    expect(encounterOutcome(state.encounters[id])).toMatchObject({ decided: false, gamesA: 1, gamesB: 1 });
+    // Game 3 is started for match-3: the result of some other match cannot be booked on it.
+    state = run(state, startGame(state, { encounterId: id, matchId: 'match-3' }, system()));
+    const stray = { encounterId: id, gameNumber: 3, winner: 'A', matchId: 'match-9' } as const;
+    expect(errorCode(reportGame(state, stray, system()))).toBe('wrongMatch');
+    // The right match is booked on its game even if the caller got the number wrong; without an id it is as before.
+    const mislabelled = run(state, reportGame(state, { ...stray, gameNumber: 1, matchId: 'match-3' }, system()));
+    expect(encounterOutcome(mislabelled.encounters[id])).toMatchObject({ decided: true, winner: 'A', gamesA: 2 });
+    expect(reportGame(state, { encounterId: id, gameNumber: 3, winner: 'A' }, system()).ok).toBe(true);
   });
 });
 
