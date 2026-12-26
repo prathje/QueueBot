@@ -1,0 +1,414 @@
+/**
+ * Types of the tournament core. Everything here is plain JSON data: no Dates, Maps, Sets or class instances, so a
+ * state (or just its event log) can be stored in MongoDB and loaded again.
+ */
+
+export type TeamId = string;
+export type PlayerId = string;
+export type EncounterId = string;
+export type EventId = string;
+
+/** Milliseconds since the epoch. Always injected by the caller, the core never reads a clock. */
+export type Timestamp = number;
+
+/** Returns a number in [0, 1). The core never calls Math.random. */
+export type Rng = () => number;
+
+export type DraftMethod = 'fair' | 'random';
+export type Format = 'roundRobin' | 'swiss';
+/** 'main' is the round robin / Swiss stage, 'final' the final between its top two. */
+export type Stage = 'main' | 'final';
+export type EncounterKind = 'regular' | 'final';
+export type Side = 'A' | 'B';
+/**
+ * What happens when a game ends level at the time limit.
+ * - 'overtime': sudden death / overtime is played outside the core, a report must name a winner.
+ * - 'higherSeed': a report without a winner that is flagged as a draw goes to the better seeded team.
+ */
+export type DrawRule = 'overtime' | 'higherSeed';
+
+/** Opaque for the core, only carried along to whoever runs the matches. */
+export interface MapSelection {
+  mode: 'random' | 'ban' | 'vote';
+  [key: string]: unknown;
+}
+
+export interface TournamentSettings {
+  teamSize: number;
+  minTeams: number;
+  /** No limit when absent. */
+  maxTeams?: number;
+  /** Limited game servers: at most this many encounters at the same time. No limit when absent. */
+  maxParallelEncounters?: number;
+  mapTimeLimitMinutes: number;
+  breakMinutes: number;
+  /** Allowance per encounter for ready-up, joining the server and map selection. */
+  overheadMinutes: number;
+  bestOf: number;
+  maxDurationMinutes: number;
+  draftMethod: DraftMethod;
+  mapSelection: MapSelection;
+  autoMoveVoice: boolean;
+  autoEnrollVoters: boolean;
+  /** false for test tournaments: results do not touch the ratings. */
+  rated: boolean;
+  readyTimeoutSeconds: number;
+  drawRule: DrawRule;
+  /** Open bag for settings the core does not interpret. Merged key by key through the levels. */
+  extra: Record<string, unknown>;
+}
+
+/** A partial change. `null` removes an optional setting (maxTeams, maxParallelEncounters); elsewhere it is ignored. */
+export type SettingsPatch = { [K in keyof TournamentSettings]?: TournamentSettings[K] | null };
+
+/** The settings one level (gamemode or tournament) overrides, per scope. */
+export interface SettingsOverrides {
+  base?: SettingsPatch;
+  stage?: Partial<Record<Stage, SettingsPatch>>;
+  kind?: Partial<Record<EncounterKind, SettingsPatch>>;
+}
+
+export interface SettingsLevels {
+  gamemode?: SettingsOverrides;
+  tournament?: SettingsOverrides;
+}
+
+export interface SettingsScope {
+  stage?: Stage;
+  kind?: EncounterKind;
+}
+
+export type SettingsTarget =
+  | { level: 'base' }
+  | { level: 'stage'; stage: Stage }
+  | { level: 'kind'; kind: EncounterKind };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------------------------------------------
+
+export interface LayoutPlan {
+  format: Format;
+  /** Rounds of the main stage (the final comes on top). */
+  rounds: number;
+  teamCount: number;
+  estimatedMinutes: number;
+  capMinutes: number;
+  /** true when not even the smallest sensible layout fits the time cap. */
+  overCap: boolean;
+  breakdown: {
+    encountersPerRound: number;
+    /** A round is played in this many waves when maxParallelEncounters is smaller than the encounters of a round. */
+    wavesPerRound: number;
+    roundMinutes: number;
+    breakMinutes: number;
+    finalMinutes: number;
+  };
+}
+
+export interface LayoutCandidate {
+  format: Format;
+  rounds: number;
+  estimatedMinutes: number;
+  fitsCap: boolean;
+  chosen: boolean;
+  /** Why it was chosen or rejected, in plain words. */
+  reason: string;
+}
+
+export interface LayoutResult {
+  /** null when there are fewer teams than minTeams. */
+  chosen: LayoutPlan | null;
+  candidates: LayoutCandidate[];
+  /** Set when `chosen` is null. */
+  reason?: string;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------------------------
+
+export interface TournamentConfig {
+  id: string;
+  name: string;
+  /** Seed of everything random the core does itself (sides of a Swiss pairing). */
+  seed: number;
+  /** Defaults of the gamemode. */
+  gamemodeSettings?: SettingsOverrides;
+  /** What the tournament starts with on top of the gamemode; changed later through settingsChanged events. */
+  settings?: SettingsOverrides;
+}
+
+export interface TeamInit {
+  id: TeamId;
+  name: string;
+  players: PlayerId[];
+  /** Combined rating the seeding was done with. Informational. */
+  rating: number;
+  /** 1 is the strongest team. Seeds must be 1..n. */
+  seed: number;
+  premade?: boolean;
+}
+
+export interface TeamState {
+  id: TeamId;
+  name: string;
+  players: PlayerId[];
+  /** Players that were substituted out or withdrew. */
+  formerPlayers: PlayerId[];
+  rating: number;
+  seed: number;
+  premade: boolean;
+  withdrawn: boolean;
+}
+
+export interface FrozenLayout {
+  plan: LayoutPlan;
+  /** The active teams at the freeze, by seed. The round robin schedule is derived from this order. */
+  teamOrder: TeamId[];
+}
+
+export interface GameScore {
+  a: number;
+  b: number;
+}
+
+export interface GameResult {
+  winner: Side;
+  score?: GameScore;
+  drawAtTimeLimit?: boolean;
+  reportedAt: Timestamp;
+  /** Id of the gameOverridden event the current result comes from, if it was corrected. */
+  overriddenBy?: EventId;
+}
+
+export interface GameState {
+  number: number;
+  startedAt?: Timestamp;
+  /** The settings this game actually ran with (map time limit, map selection, ...). */
+  settings?: TournamentSettings;
+  /** Id of the match that plays this game, if the caller passed one. */
+  matchId?: string;
+  result?: GameResult;
+}
+
+export interface ForfeitState {
+  /** Who forfeits. 'both': nobody wins. */
+  by: Side | 'both';
+  cause: 'council' | 'withdrawal';
+  eventId: EventId;
+  at: Timestamp;
+  reason?: string;
+}
+
+export interface EncounterState {
+  id: EncounterId;
+  stage: Stage;
+  kind: EncounterKind;
+  /** 1-based round of the main stage, null for the final. */
+  round: number | null;
+  teamA: TeamId;
+  /** null: teamA has a bye. */
+  teamB: TeamId | null;
+  /** The settings the encounter was started with. bestOf never changes afterwards. */
+  settings: TournamentSettings;
+  games: GameState[];
+  forfeit: ForfeitState | null;
+}
+
+export interface RoundState {
+  number: number;
+  encounterIds: EncounterId[];
+  pairedAt: Timestamp;
+  /** Not before this time (the break after the previous round). */
+  scheduledStart: Timestamp;
+}
+
+export interface FinalState {
+  encounterId: EncounterId;
+  pairedAt: Timestamp;
+  scheduledStart: Timestamp;
+}
+
+export type NoShowKind = 'missedCheckIn' | 'missedReadyUp' | 'midEventDrop' | 'other';
+
+export interface NoShowRecord {
+  eventId: EventId;
+  at: Timestamp;
+  kind: NoShowKind;
+  teamId?: TeamId;
+  playerId?: PlayerId;
+  encounterId?: EncounterId;
+  note?: string;
+}
+
+export type Phase =
+  /** Teams are not finalised yet (enrolment and check-in happen outside the core). */
+  | 'registration'
+  /** Teams are drafted and seeded, the layout is still a preview. */
+  | 'seeded'
+  /** Layout frozen, rounds of the main stage are being played. */
+  | 'rounds'
+  | 'final'
+  | 'completed';
+
+export interface SkippedEvent {
+  eventId: EventId;
+  code: string;
+}
+
+export interface TournamentState {
+  config: TournamentConfig;
+  /** Tournament level overrides as they are now. */
+  settings: SettingsOverrides;
+  /** By seed. */
+  teams: TeamState[];
+  /** Players without a team: substitutes. */
+  standby: PlayerId[];
+  layout: FrozenLayout | null;
+  /** Swiss rounds added minus dropped after the freeze. */
+  roundAdjust: number;
+  rounds: RoundState[];
+  final: FinalState | null;
+  encounters: Record<EncounterId, EncounterState>;
+  paused: { at: Timestamp; reason?: string } | null;
+  noShows: NoShowRecord[];
+  /** Ids of events that are currently reverted. */
+  reverted: EventId[];
+  /** Events that no longer apply because an event they built on was reverted. They are kept in the log. */
+  skipped: SkippedEvent[];
+  /** The full log, including reverted events. The state is a pure function of config and this log. */
+  events: TournamentEvent[];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Events
+// ---------------------------------------------------------------------------------------------------------------
+
+export type ActorRole = 'system' | 'council' | 'player';
+
+export interface EventBase {
+  id: EventId;
+  at: Timestamp;
+  /** Player id, council member id or 'system'. */
+  actor: string;
+  role: ActorRole;
+}
+
+export interface PairedEncounter {
+  id: EncounterId;
+  teamA: TeamId;
+  teamB: TeamId | null;
+  settings: TournamentSettings;
+}
+
+export type EventBody =
+  | { type: 'teamsFinalised'; teams: TeamInit[]; standby: PlayerId[] }
+  | { type: 'layoutFrozen'; plan: LayoutPlan; teamOrder: TeamId[] }
+  | { type: 'roundPaired'; round: number; encounters: PairedEncounter[]; scheduledStart: Timestamp }
+  | { type: 'finalPaired'; encounter: PairedEncounter; scheduledStart: Timestamp }
+  | {
+      type: 'gameStarted';
+      encounterId: EncounterId;
+      gameNumber: number;
+      settings: TournamentSettings;
+      matchId?: string;
+    }
+  | {
+      type: 'gameReported';
+      encounterId: EncounterId;
+      gameNumber: number;
+      winner: Side;
+      score?: GameScore;
+      drawAtTimeLimit?: boolean;
+    }
+  | {
+      type: 'gameOverridden';
+      encounterId: EncounterId;
+      gameNumber: number;
+      winner: Side;
+      score?: GameScore;
+      reason?: string;
+    }
+  | { type: 'encounterForfeited'; encounterId: EncounterId; by: Side | 'both'; reason?: string }
+  | { type: 'teamWithdrawn'; teamId: TeamId; reason?: string }
+  | { type: 'teamReinstated'; teamId: TeamId; reason?: string }
+  | { type: 'playerWithdrawn'; playerId: PlayerId; reason?: string }
+  | { type: 'playerSubstituted'; teamId: TeamId; out: PlayerId; in: PlayerId; reason?: string }
+  | { type: 'settingsChanged'; target: SettingsTarget; patch: SettingsPatch; reason?: string }
+  | { type: 'swissRoundAdded'; reason?: string }
+  | { type: 'swissRoundDropped'; reason?: string }
+  | { type: 'paused'; reason?: string }
+  | { type: 'resumed'; reason?: string }
+  | {
+      type: 'noShowRecorded';
+      kind: NoShowKind;
+      teamId?: TeamId;
+      playerId?: PlayerId;
+      encounterId?: EncounterId;
+      note?: string;
+    }
+  | { type: 'eventReverted'; targetId: EventId; reason?: string };
+
+export type TournamentEvent = EventBase & EventBody;
+export type EventType = EventBody['type'];
+export type EventOf<T extends EventType> = EventBase & Extract<EventBody, { type: T }>;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Errors and results
+// ---------------------------------------------------------------------------------------------------------------
+
+export type ErrorCode =
+  | 'notAllowed'
+  | 'invalidInput'
+  | 'invalidSettings'
+  | 'settingLocked'
+  | 'wrongPhase'
+  | 'paused'
+  | 'notPaused'
+  | 'notEnoughTeams'
+  | 'tooManyTeams'
+  | 'unknownTeam'
+  | 'unknownPlayer'
+  | 'unknownEncounter'
+  | 'unknownEvent'
+  | 'duplicateEventId'
+  | 'encounterIsBye'
+  | 'encounterDecided'
+  | 'alreadyForfeited'
+  | 'gameOutOfOrder'
+  | 'invalidGameNumber'
+  | 'gameNotReported'
+  | 'conflictingResult'
+  | 'winnerRequired'
+  | 'scoreContradictsWinner'
+  | 'alreadyWithdrawn'
+  | 'notWithdrawn'
+  | 'notInSchedule'
+  | 'playerNotInTeam'
+  | 'playerAlreadyInTeam'
+  | 'notSwiss'
+  | 'roundLimit'
+  | 'notRevertible'
+  | 'alreadyReverted'
+  | 'outOfSequence';
+
+export interface TournamentError {
+  code: ErrorCode;
+  message: string;
+}
+
+/**
+ * What a command returns: the events to append (possibly none, when the command changes nothing, e.g. a repeated
+ * report), or a typed rejection. Commands never throw and never touch the state.
+ */
+export type CommandResult = { ok: true; events: TournamentEvent[] } | { ok: false; error: TournamentError };
+
+export type ApplyResult = { ok: true; state: TournamentState } | { ok: false; error: TournamentError };
+
+/** Who issues a command and when. */
+export interface CommandContext {
+  now: Timestamp;
+  actor: string;
+  role: ActorRole;
+}
