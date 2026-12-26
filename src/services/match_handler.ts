@@ -14,7 +14,7 @@ import {
   PermissionFlagsBits,
   MessageFlags,
 } from 'discord.js';
-import { IMatch, MatchState, TeamName, getTeamName, IMatchResult } from '../types';
+import { IMatch, MatchState, TeamName, getTeamName, IMatchResult, MatchOutcome, MatchResultSource } from '../types';
 import { Match } from '../models/Match';
 import { MatchResult } from '../models/MatchResult';
 import { PlayerService } from './players';
@@ -49,6 +49,41 @@ export const DEFAULT_MATCH_HANDLER_OPTIONS: Readonly<MatchHandlerOptions> = Obje
   onReadyTimeout: 'cancel',
 });
 
+/**
+ * Why a match ended.
+ * - completed: 'votes' (the players voted a winner), 'forced_result' (forceResult was called)
+ * - cancelled: 'ready_timeout', 'vote_timeout', 'cancel_vote', 'force_cancel' (forceCancel: admin, shutdown, or the
+ *   rollback of a match that could not be set up)
+ */
+export type MatchEndReason =
+  | 'votes'
+  | 'forced_result'
+  | 'ready_timeout'
+  | 'vote_timeout'
+  | 'cancel_vote'
+  | 'force_cancel';
+
+/** What onMatchEnd is called with. */
+export interface MatchEndEvent {
+  matchId: string;
+  outcome: MatchOutcome;
+  reason: MatchEndReason;
+  /** Free text given to forceResult / forceCancel, if any. */
+  detail?: string;
+  /** Completed matches only. */
+  winningTeam?: 1 | 2;
+  /** Completed matches only: where the result came from. */
+  resultSource?: MatchResultSource;
+  /**
+   * Completed matches only: false if the MatchResult could not be stored. The match still counts as completed and
+   * `winningTeam` is what was decided, but onMatchResult was NOT called (no rating update) and nothing was sent to
+   * the results webhook.
+   */
+  resultSaved?: boolean;
+  /** Only for reason 'ready_timeout': the players who had not readied up, in match order. */
+  notReadyPlayers?: string[];
+}
+
 /** Everything a MatchHandler needs. Only client, guild, category and match are required. */
 export interface MatchHandlerConfig {
   client: Client;
@@ -63,8 +98,24 @@ export interface MatchHandlerConfig {
   onPlayersJoinQueue?: ((playerIds: string[], queueId: string) => Promise<boolean>) | null;
   /** Called exactly once, when the match is closed (players released, channels deleted). */
   onMatchClose?: ((matchId: string) => void) | null;
-  /** Called with the stored result of a completed match, before the match is closed. */
+  /**
+   * Called with the stored result of a completed match, before the match is closed. Not called for cancelled
+   * matches, and not called if the result could not be stored.
+   */
   onMatchResult?: ((matchResult: IMatchResult) => Promise<void>) | null;
+  /**
+   * Called exactly once per match, when it reaches COMPLETED or CANCELLED - whatever the reason (votes, forced
+   * result, ready timeout, vote timeout, cancel vote, forceCancel).
+   *
+   * Order of the callbacks of one match: onMatchResult (completed and stored only) -> onMatchEnd -> onMatchClose
+   * -> onPlayersJoinQueue. onMatchEnd comes after the outcome is persisted and announced and, for a completed
+   * match, after onMatchResult has settled; the close (and onMatchClose) follows `closeDelayMs` later, or right
+   * away for forceCancel. The players are still marked as being in this match until onMatchClose.
+   *
+   * It is not awaited: a returned promise is only watched for a rejection (which is logged), so a slow or hanging
+   * callback cannot delay the close.
+   */
+  onMatchEnd?: ((event: MatchEndEvent) => void | Promise<void>) | null;
   /** Overrides for DEFAULT_MATCH_HANDLER_OPTIONS. */
   options?: Partial<MatchHandlerOptions>;
 }
@@ -111,6 +162,8 @@ export class MatchHandler {
   private onPlayersJoinQueue: ((playerIds: string[], queueId: string) => Promise<boolean>) | null = null;
   private onMatchClose: ((matchId: string) => void) | null = null;
   private onMatchResult: ((matchResult: IMatchResult) => Promise<void>) | null = null;
+  private onMatchEnd: ((event: MatchEndEvent) => void | Promise<void>) | null = null;
+  private endReported = false;
   private interactionListener: ((interaction: any) => Promise<void>) | null = null;
   private playerNotificationMessages: Map<string, Message> = new Map();
 
@@ -128,6 +181,7 @@ export class MatchHandler {
     this.onPlayersJoinQueue = config.onPlayersJoinQueue || null;
     this.onMatchClose = config.onMatchClose || null;
     this.onMatchResult = config.onMatchResult || null;
+    this.onMatchEnd = config.onMatchEnd || null;
   }
 
   async initialize(): Promise<void> {
@@ -158,6 +212,9 @@ export class MatchHandler {
         readyPlayers: this.match.readyPlayers,
         votes: this.match.votes,
         startedAt: this.match.startedAt,
+        outcome: this.match.outcome ?? null,
+        winningTeam: this.match.winningTeam ?? null,
+        resultSource: this.match.resultSource ?? null,
       });
       await matchDoc.save();
     } catch (error) {
@@ -183,6 +240,9 @@ export class MatchHandler {
           readyPlayers: this.match.readyPlayers,
           votes: this.match.votes,
           startedAt: this.match.startedAt,
+          outcome: this.match.outcome ?? null,
+          winningTeam: this.match.winningTeam ?? null,
+          resultSource: this.match.resultSource ?? null,
         },
       );
     } catch (error) {
@@ -325,14 +385,19 @@ export class MatchHandler {
     } else if (this.match.state === MatchState.COMPLETED) {
       const team1Votes = this.match.votes.team1.length;
       const team2Votes = this.match.votes.team2.length;
-      const winningTeam = team1Votes > team2Votes ? 1 : 2;
+      // The stored winner counts; the vote counts are only a fallback and say nothing about a forced result.
+      const winningTeam = this.match.winningTeam ?? (team1Votes > team2Votes ? 1 : 2);
+      const resultDetails =
+        this.match.resultSource === 'forced'
+          ? 'Result set by an administrator.'
+          : `Final Votes:\n${TeamName.TEAM1}: ${team1Votes}\n${TeamName.TEAM2}: ${team2Votes}`;
 
       embed.setColor(0xffd700).addFields(
         { name: TeamName.TEAM1, value: this.match.teams.team1.map((id) => `<@${id}>`).join('\n'), inline: true },
         { name: TeamName.TEAM2, value: this.match.teams.team2.map((id) => `<@${id}>`).join('\n'), inline: true },
         {
           name: '🏆 Result',
-          value: `**${getTeamName(winningTeam)} Wins!**\n\nFinal Votes:\n${TeamName.TEAM1}: ${team1Votes}\n${TeamName.TEAM2}: ${team2Votes}`,
+          value: `**${getTeamName(winningTeam)} Wins!**\n\n${resultDetails}`,
           inline: true,
         },
       );
@@ -511,7 +576,7 @@ export class MatchHandler {
     this.readyTimeout = setTimeout(() => {
       this.readyTimeout = null;
       // options.onReadyTimeout: 'cancel' is the only behaviour so far.
-      this.runGuarded('ready timeout', () => this.cancelMatch('Ready timeout exceeded'));
+      this.runGuarded('ready timeout', () => this.cancelMatch('Ready timeout exceeded', 'ready_timeout'));
     }, this.options.readyTimeoutMs);
   }
 
@@ -620,7 +685,7 @@ export class MatchHandler {
     // Armed before anything is awaited, so that a match can never be left in progress without its timeout.
     this.voteTimeout = setTimeout(() => {
       this.voteTimeout = null;
-      this.runGuarded('vote timeout', () => this.cancelMatch('Vote timeout exceeded'));
+      this.runGuarded('vote timeout', () => this.cancelMatch('Vote timeout exceeded', 'vote_timeout'));
     }, this.options.voteTimeoutMs);
 
     await this.updateMatch();
@@ -678,33 +743,52 @@ export class MatchHandler {
     const decision = evaluateVotes(votes, this.match.players.length);
 
     if (decision === 'cancel') {
-      await this.cancelMatch('Match cancelled by player vote');
+      await this.cancelMatch('Match cancelled by player vote', 'cancel_vote');
     } else if (decision === 'team1') {
-      await this.completeMatch(1);
+      await this.finalizeResult(1, 'votes');
     } else if (decision === 'team2') {
-      await this.completeMatch(2);
+      await this.finalizeResult(2, 'votes');
     } else {
       await this.updateMatch();
       await this.updateMatchMessage();
     }
   }
 
-  private async completeMatch(winningTeam: 1 | 2): Promise<void> {
+  /**
+   * The one way a match gets a winner: the players' votes ('votes') or forceResult ('forced'). Stores winner and
+   * source on the match, saves the MatchResult, reports it and schedules the close.
+   */
+  private async finalizeResult(winningTeam: 1 | 2, source: MatchResultSource, detail?: string): Promise<void> {
     if (this.isTerminal()) return;
     this.clearTimers();
 
     // The state changes before anything is awaited: from here on no other transition can get in between.
     this.match.state = MatchState.COMPLETED;
+    this.match.outcome = 'completed';
+    this.match.winningTeam = winningTeam;
+    this.match.resultSource = source;
+
+    let resultSaved = false;
     try {
-      await this.reportCompletedMatch(winningTeam);
+      resultSaved = await this.reportCompletedMatch(winningTeam, source, detail);
     } catch (error) {
       console.error(`Error completing match ${this.match.id}:`, error);
     } finally {
+      this.reportMatchEnd({
+        matchId: this.match.id,
+        outcome: 'completed',
+        reason: source === 'forced' ? 'forced_result' : 'votes',
+        ...(detail !== undefined ? { detail } : {}),
+        winningTeam,
+        resultSource: source,
+        resultSaved,
+      });
       this.scheduleClose();
     }
   }
 
-  private async reportCompletedMatch(winningTeam: 1 | 2): Promise<void> {
+  /** Returns whether the MatchResult was stored. */
+  private async reportCompletedMatch(winningTeam: 1 | 2, source: MatchResultSource, detail?: string): Promise<boolean> {
     await this.updateMatch();
     await this.updateMatchMessage();
 
@@ -736,43 +820,79 @@ export class MatchHandler {
       },
       players: this.match.players,
       displayNames,
-      startedAt: this.match.startedAt || new Date(), // Fallback to current time if somehow null
+      startedAt: this.match.startedAt || new Date(), // Fallback to current time (a result forced during ready-up)
       completedAt: new Date(),
     });
 
+    let resultSaved = false;
     try {
       await matchResult.save();
-      console.log(`Match ${this.match.id} completed, team ${winningTeam} wins`);
+      resultSaved = true;
+      console.log(`Match ${this.match.id} completed (${source}), team ${winningTeam} wins`);
       console.log('Saved matchResult displayNames:', matchResult.displayNames);
       console.log('Saved matchResult toObject displayNames:', matchResult.toObject().displayNames);
     } catch (error) {
       console.error('Error saving match result:', error);
     }
 
+    const announcement =
+      source === 'forced'
+        ? `🏆 **Match result set by an administrator:** ${getTeamName(winningTeam)} wins!` +
+          (detail ? `\nReason: ${detail}` : '')
+        : `🏆 **Match completed!** ${getTeamName(winningTeam)} wins!`;
+    const closingNote = `GG! The match will be closed in ${this.closeDelayText()}.`;
     await this.sendToChannel({
-      content: `🏆 **Match completed!** ${getTeamName(winningTeam)} wins!`,
+      content: announcement,
       embeds: [
         new EmbedBuilder()
-          .setDescription(`GG! The match will be closed in ${this.closeDelayText()}.`)
+          .setDescription(
+            resultSaved
+              ? closingNote
+              : `⚠️ The result could not be saved, so it does not count for the ratings. ${closingNote}`,
+          )
           .setColor(0xffd700),
       ],
     });
 
-    // Post match data to webhook
-    await this.postMatchResultToWebhook(matchResult);
+    // A result that is not stored is not reported anywhere: no webhook, no onMatchResult (i.e. no rating update).
+    if (resultSaved) {
+      // Post match data to webhook
+      await this.postMatchResultToWebhook(matchResult);
 
-    // Call the onMatchResult callback with the result (only for completed matches)
-    if (this.onMatchResult) {
-      try {
-        await this.onMatchResult(matchResult); // TODO: not sure if we want to await this or not
-        console.log('onMatchResult callback received for completed match');
-      } catch (error) {
-        console.error('Error calling onMatchResult callback:', error);
+      // Call the onMatchResult callback with the result (only for completed matches)
+      if (this.onMatchResult) {
+        try {
+          await this.onMatchResult(matchResult); // TODO: not sure if we want to await this or not
+          console.log('onMatchResult callback received for completed match');
+        } catch (error) {
+          console.error('Error calling onMatchResult callback:', error);
+        }
       }
     }
 
     // Post to results channel
     await this.postToResultsChannel();
+
+    return resultSaved;
+  }
+
+  /** Calls onMatchEnd, at most once per match. Never throws and never waits for the callback. */
+  private reportMatchEnd(event: MatchEndEvent): void {
+    if (this.endReported) return;
+    this.endReported = true;
+    if (!this.onMatchEnd) return;
+
+    const logError = (error: unknown) => {
+      console.error(`Error in onMatchEnd callback of match ${this.match.id}:`, error);
+    };
+    try {
+      const pending = this.onMatchEnd(event);
+      if (pending && typeof pending.then === 'function') {
+        pending.then(undefined, logError);
+      }
+    } catch (error) {
+      logError(error);
+    }
   }
 
   private async postMatchResultToWebhook(matchResult: any): Promise<void> {
@@ -831,12 +951,18 @@ export class MatchHandler {
     }
   }
 
-  private async cancelMatch(reason: string): Promise<void> {
+  private async cancelMatch(reason: string, endReason: MatchEndReason): Promise<void> {
     if (this.isTerminal()) return;
     this.clearTimers();
 
+    const event: MatchEndEvent = { matchId: this.match.id, outcome: 'cancelled', reason: endReason };
+    if (endReason === 'ready_timeout') {
+      event.notReadyPlayers = this.match.players.filter((id) => !this.match.readyPlayers.includes(id));
+    }
+
     // The state changes before anything is awaited: from here on no other transition can get in between.
     this.match.state = MatchState.CANCELLED;
+    this.match.outcome = 'cancelled';
     try {
       await this.updateMatch();
       await this.updateMatchMessage();
@@ -859,6 +985,7 @@ export class MatchHandler {
     } catch (error) {
       console.error(`Error cancelling match ${this.match.id}:`, error);
     } finally {
+      this.reportMatchEnd(event);
       this.scheduleClose();
     }
   }
@@ -1023,6 +1150,7 @@ export class MatchHandler {
     if (!this.isTerminal()) {
       this.clearTimers();
       this.match.state = MatchState.CANCELLED;
+      this.match.outcome = 'cancelled';
       await this.updateMatch();
 
       await this.sendToChannel({
@@ -1034,9 +1162,33 @@ export class MatchHandler {
           },
         ],
       });
+
+      this.reportMatchEnd({ matchId: this.match.id, outcome: 'cancelled', reason: 'force_cancel', detail: reason });
     }
 
     await this.closeMatch();
+  }
+
+  /**
+   * Sets the result directly instead of waiting for the players' votes (admin, tournament council). Possible while
+   * the match is waiting for ready-ups or in progress; returns false, and changes nothing, in any other state.
+   *
+   * From there on it is an ordinary completed match: the MatchResult is stored, onMatchResult (ratings) and
+   * onMatchEnd are called, and the match closes after the usual delay. The match records `resultSource: 'forced'`.
+   * `reason` is shown to the players and passed on as `detail` in onMatchEnd.
+   */
+  async forceResult(winningTeam: 1 | 2, reason?: string): Promise<boolean> {
+    if (winningTeam !== 1 && winningTeam !== 2) {
+      throw new Error(`forceResult: winningTeam must be 1 or 2, got ${winningTeam}`);
+    }
+    if (this.match.state !== MatchState.READY_UP && this.match.state !== MatchState.IN_PROGRESS) {
+      console.log(`Cannot force a result for match ${this.match.id} in state ${this.match.state}`);
+      return false;
+    }
+
+    console.log(`Forcing result of match ${this.match.id}: team ${winningTeam} wins (${reason ?? 'no reason given'})`);
+    await this.finalizeResult(winningTeam, 'forced', reason);
+    return true;
   }
 
   private async notifyPlayersOfMatchChannel(): Promise<void> {
@@ -1111,50 +1263,37 @@ export class MatchHandler {
     let result = '';
 
     if (this.match.state === MatchState.COMPLETED) {
-      // Try to get the match result to determine the winner
-      try {
-        const matchResult = await MatchResult.findOne({ matchId: this.match.id });
-        if (matchResult) {
-          if (playerId) {
-            // Player-specific message
-            const winnerTeam = matchResult.winningTeam === 1 ? this.match.teams.team1 : this.match.teams.team2;
-            const isWinner = winnerTeam.includes(playerId);
-
-            if (isWinner) {
-              statusTitle = 'Match Won! 🎉';
-              statusDescription = `Congratulations! You won the match!`;
-              statusColor = 0x00ff00; // Green
-            } else {
-              statusTitle = 'Match Lost 😞';
-              statusDescription = `You lost the match. Better luck next time!`;
-              statusColor = 0xff0000; // Red
-            }
-          } else {
-            // Results channel message
-            statusTitle = 'Match Completed 🏆';
-            statusDescription = `Match ${this.match.id.slice(0, 8)} has finished!`;
-            statusColor = 0xffd700; // Gold
-          }
-          result = `${getTeamName(matchResult.winningTeam)} won`;
-        } else {
-          // Fallback if no match result found
-          if (playerId) {
-            statusTitle = 'Match Completed ✅';
-            statusDescription = `Your match has been completed.`;
-          } else {
-            statusTitle = 'Match Completed ✅';
-            statusDescription = `Match ${this.match.id.slice(0, 8)} has finished!`;
-          }
-          statusColor = 0x0099ff; // Blue
-          result = 'Match completed';
-        }
-      } catch (error) {
-        console.log(`Could not fetch match result for ${this.match.id}:`, error);
+      // The winner is stored on the match (set by the votes or by forceResult).
+      const winningTeam = this.match.winningTeam;
+      if (winningTeam === 1 || winningTeam === 2) {
         if (playerId) {
-          statusTitle = '✅ Match Completed';
+          // Player-specific message
+          const winnerTeam = winningTeam === 1 ? this.match.teams.team1 : this.match.teams.team2;
+          const isWinner = winnerTeam.includes(playerId);
+
+          if (isWinner) {
+            statusTitle = 'Match Won! 🎉';
+            statusDescription = `Congratulations! You won the match!`;
+            statusColor = 0x00ff00; // Green
+          } else {
+            statusTitle = 'Match Lost 😞';
+            statusDescription = `You lost the match. Better luck next time!`;
+            statusColor = 0xff0000; // Red
+          }
+        } else {
+          // Results channel message
+          statusTitle = 'Match Completed 🏆';
+          statusDescription = `Match ${this.match.id.slice(0, 8)} has finished!`;
+          statusColor = 0xffd700; // Gold
+        }
+        result = `${getTeamName(winningTeam)} won`;
+      } else {
+        // Fallback if the winner is unknown (should not happen)
+        if (playerId) {
+          statusTitle = 'Match Completed ✅';
           statusDescription = `Your match has been completed.`;
         } else {
-          statusTitle = '✅ Match Completed';
+          statusTitle = 'Match Completed ✅';
           statusDescription = `Match ${this.match.id.slice(0, 8)} has finished!`;
         }
         statusColor = 0x0099ff; // Blue

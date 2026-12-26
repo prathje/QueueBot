@@ -31,6 +31,9 @@ const MatchSchema = new Schema<IMatchDocument>(
       cancel: [{ type: String, default: [] }],
     },
     startedAt: { type: Date, default: null },
+    outcome: { type: String, enum: ['completed', 'cancelled'], default: null },
+    winningTeam: { type: Number, enum: [1, 2], default: null },
+    resultSource: { type: String, enum: ['votes', 'forced'], default: null },
   },
   {
     timestamps: true,

@@ -47,7 +47,21 @@ export interface IMatch {
   createdAt: Date;
   startedAt: Date | null;
   updatedAt: Date;
+  /**
+   * How the match ended. Set when the match reaches COMPLETED or CANCELLED and kept when the state moves on to
+   * CLOSED, so that the outcome of a closed match is not lost. Null/absent while the match is undecided.
+   */
+  outcome?: MatchOutcome | null;
+  /** The winner of a completed match; null/absent otherwise. */
+  winningTeam?: 1 | 2 | null;
+  /** Where the result of a completed match came from; null/absent otherwise. */
+  resultSource?: MatchResultSource | null;
 }
+
+export type MatchOutcome = 'completed' | 'cancelled';
+
+/** 'votes': the players voted. 'forced': set directly through MatchHandler.forceResult (admin, tournament council). */
+export type MatchResultSource = 'votes' | 'forced';
 
 export interface IMatchResult {
   matchId: string;
@@ -111,7 +125,7 @@ export interface QueueConfig {
 
 export interface GamemodeConfig {
   id: string;
-  pingRole: string|null;
+  pingRole: string | null;
   displayName: string;
   queues: QueueConfig[];
 }

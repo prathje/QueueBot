@@ -166,7 +166,11 @@ describe('Queue', () => {
       }
       const states = MatchModel.updateOne.mock.calls.map(([, update]) => update.state);
       expect(states).toContain(MatchState.CANCELLED);
-      expect(MatchModel.fake.docs[0]).toMatchObject({ matchId: match.id, state: MatchState.CLOSED });
+      expect(MatchModel.fake.docs[0]).toMatchObject({
+        matchId: match.id,
+        state: MatchState.CLOSED,
+        outcome: 'cancelled',
+      });
       // The match handler's listener is gone again; only the queue's own is left.
       expect(t.client.listenerCount('interactionCreate')).toBe(1);
     });
