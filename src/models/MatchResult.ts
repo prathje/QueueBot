@@ -17,6 +17,38 @@ const MatchResultSchema = new Schema<IMatchResultDocument>({
   displayNames: { type: Object, default: {} },
   startedAt: { type: Date, required: true },
   completedAt: { type: Date, default: Date.now },
+  // Everything below is optional and deliberately without a default, so that a queue match result is stored (and
+  // sent to the results webhook) without the tournament fields. `edits` needs `default: undefined`, mongoose would
+  // otherwise add an empty array to every document.
+  resultSource: { type: String, enum: ['votes', 'forced'], required: false },
+  tournamentId: { type: String, required: false },
+  encounterId: { type: String, required: false },
+  gameNumber: { type: Number, required: false, min: 1 },
+  // Audit trail of corrections to this result. Schema only so far, nothing writes it yet.
+  edits: {
+    type: [
+      {
+        _id: false,
+        at: { type: Date, required: true },
+        by: { type: String, required: true },
+        previousWinningTeam: { type: Number, enum: [1, 2], required: true },
+        reason: { type: String, required: false },
+      },
+    ],
+    default: undefined,
+  },
 });
+
+// Partial and not unique: queue results are not in these indexes, and building them cannot fail on existing data.
+// "All results of an encounter, in game order".
+MatchResultSchema.index(
+  { encounterId: 1, gameNumber: 1 },
+  { partialFilterExpression: { encounterId: { $type: 'string' } } },
+);
+// "All results of a tournament, in the order they were played".
+MatchResultSchema.index(
+  { tournamentId: 1, completedAt: 1 },
+  { partialFilterExpression: { tournamentId: { $type: 'string' } } },
+);
 
 export const MatchResult = model<IMatchResultDocument>('MatchResult', MatchResultSchema);

@@ -34,10 +34,18 @@ const MatchSchema = new Schema<IMatchDocument>(
     outcome: { type: String, enum: ['completed', 'cancelled'], default: null },
     winningTeam: { type: Number, enum: [1, 2], default: null },
     resultSource: { type: String, enum: ['votes', 'forced'], default: null },
+    // Tournament context. Deliberately without a default: a queue match does not get these fields at all.
+    tournamentId: { type: String, required: false },
+    encounterId: { type: String, required: false },
+    gameNumber: { type: Number, required: false, min: 1 },
   },
   {
     timestamps: true,
   },
 );
+
+// "All matches of an encounter, in game order". Partial: queue matches (no encounterId) are not in the index.
+// Not unique, so building it cannot fail on existing data.
+MatchSchema.index({ encounterId: 1, gameNumber: 1 }, { partialFilterExpression: { encounterId: { $type: 'string' } } });
 
 export const Match = model<IMatchDocument>('Match', MatchSchema);

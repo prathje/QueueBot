@@ -56,7 +56,33 @@ export interface IMatch {
   winningTeam?: 1 | 2 | null;
   /** Where the result of a completed match came from; null/absent otherwise. */
   resultSource?: MatchResultSource | null;
+  /**
+   * Tournament context, see MatchContext. All null/absent for a queue match. A tournament match has no queue: its
+   * `queueId` is a synthetic id (see tournamentQueueId), never the id of a real queue.
+   */
+  tournamentId?: string | null;
+  encounterId?: string | null;
+  gameNumber?: number | null;
 }
+
+/**
+ * Links a match (and its result) to the tournament encounter it is a game of. An encounter is "team A vs team B,
+ * best of N" and spawns one match per game.
+ */
+export interface MatchContext {
+  tournamentId?: string | null;
+  encounterId?: string | null;
+  /** 1-based number of the game within the encounter. */
+  gameNumber?: number | null;
+}
+
+/**
+ * The `queueId` of a match that belongs to a tournament instead of a queue. `queueId` stays a required string
+ * everywhere (schemas, exports, results webhook); the prefix cannot collide with a configured queue id as long as
+ * those contain no colon.
+ */
+export const TOURNAMENT_QUEUE_ID_PREFIX = 'tournament:';
+export const tournamentQueueId = (tournamentId: string): string => `${TOURNAMENT_QUEUE_ID_PREFIX}${tournamentId}`;
 
 export type MatchOutcome = 'completed' | 'cancelled';
 
@@ -77,6 +103,24 @@ export interface IMatchResult {
   displayNames: { [discordId: string]: string };
   startedAt: Date;
   completedAt: Date;
+  /** Where the result came from. Absent on results stored before this field existed (those were all 'votes'). */
+  resultSource?: MatchResultSource | null;
+  /** Tournament context, copied from the match. Absent for a queue match. */
+  tournamentId?: string | null;
+  encounterId?: string | null;
+  gameNumber?: number | null;
+  /** Corrections made to this result after the fact, oldest first. Absent/empty if it was never corrected. */
+  edits?: IMatchResultEdit[];
+}
+
+/** One correction of a stored result (audit trail). */
+export interface IMatchResultEdit {
+  at: Date;
+  /** Discord id of who made the correction. */
+  by: string;
+  /** The winner before this correction. */
+  previousWinningTeam: 1 | 2;
+  reason?: string;
 }
 
 export interface RatingValue {

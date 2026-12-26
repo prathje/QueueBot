@@ -14,7 +14,16 @@ import {
   PermissionFlagsBits,
   MessageFlags,
 } from 'discord.js';
-import { IMatch, MatchState, TeamName, getTeamName, IMatchResult, MatchOutcome, MatchResultSource } from '../types';
+import {
+  IMatch,
+  MatchState,
+  TeamName,
+  getTeamName,
+  IMatchResult,
+  MatchContext,
+  MatchOutcome,
+  MatchResultSource,
+} from '../types';
 import { Match } from '../models/Match';
 import { MatchResult } from '../models/MatchResult';
 import { PlayerService } from './players';
@@ -215,6 +224,7 @@ export class MatchHandler {
         outcome: this.match.outcome ?? null,
         winningTeam: this.match.winningTeam ?? null,
         resultSource: this.match.resultSource ?? null,
+        ...this.matchContext(),
       });
       await matchDoc.save();
     } catch (error) {
@@ -243,11 +253,25 @@ export class MatchHandler {
           outcome: this.match.outcome ?? null,
           winningTeam: this.match.winningTeam ?? null,
           resultSource: this.match.resultSource ?? null,
+          ...this.matchContext(),
         },
       );
     } catch (error) {
       console.error('Error updating match:', error);
     }
+  }
+
+  /**
+   * The tournament context of the match, with only the fields that are set: a queue match has none, and must be
+   * stored, and its result stored and sent to the webhook, without them.
+   */
+  private matchContext(): MatchContext {
+    const { tournamentId, encounterId, gameNumber } = this.match;
+    return {
+      ...(tournamentId != null ? { tournamentId } : {}),
+      ...(encounterId != null ? { encounterId } : {}),
+      ...(gameNumber != null ? { gameNumber } : {}),
+    };
   }
 
   private async createMatchChannel(): Promise<void> {
@@ -822,6 +846,8 @@ export class MatchHandler {
       displayNames,
       startedAt: this.match.startedAt || new Date(), // Fallback to current time (a result forced during ready-up)
       completedAt: new Date(),
+      resultSource: source,
+      ...this.matchContext(),
     });
 
     let resultSaved = false;
@@ -923,11 +949,17 @@ export class MatchHandler {
       // Send the MatchResult data directly to the webhook
       const matchResultObj = matchResult.toObject();
 
-      // Remove MongoDB-specific fields
-      const { _id, __v, ...cleanedData } = matchResultObj;
+      // Remove MongoDB-specific fields, and the fields the payload never had: an external consumer reads this, so
+      // a queue match is sent exactly as it always was. Only a tournament match adds its context and result source.
+      const { _id, __v, resultSource, tournamentId, encounterId, gameNumber, edits, ...cleanedData } = matchResultObj;
+      const isTournamentMatch = tournamentId != null || encounterId != null;
+      const tournamentData = Object.fromEntries(
+        Object.entries({ resultSource, tournamentId, encounterId, gameNumber }).filter(([, value]) => value != null),
+      );
 
       const webhookData = {
         ...cleanedData,
+        ...(isTournamentMatch ? tournamentData : {}),
         server: 'queue',
       };
 

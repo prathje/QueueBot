@@ -1837,4 +1837,30 @@ describe('MatchHandler', () => {
       );
     });
   });
+
+  // The tournament context itself (and the webhook payload) is covered in match_context.test.ts.
+  describe('result source on the MatchResult', () => {
+    it('is votes for a voted result of a queue match, which carries no tournament context', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      await t.vote([
+        ['p1', 'team2'],
+        ['p2', 'team2'],
+      ]);
+
+      const stored = MatchResultModel.fake.docs[0];
+      expect(stored).toMatchObject({ matchId: MATCH_ID, winningTeam: 2, resultSource: 'votes' });
+      for (const field of ['tournamentId', 'encounterId', 'gameNumber', 'edits']) {
+        expect(stored).not.toHaveProperty(field);
+        expect(MatchModel.fake.docs[0]).not.toHaveProperty(field);
+      }
+    });
+
+    it('is forced for a forced result', async () => {
+      const t = await setup(2);
+      await t.handler.forceResult(1);
+
+      expect(MatchResultModel.fake.docs[0]).toMatchObject({ winningTeam: 1, resultSource: 'forced' });
+    });
+  });
 });
