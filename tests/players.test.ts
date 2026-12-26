@@ -810,6 +810,78 @@ describe('PlayerService', () => {
       });
     });
 
+    describe('clearQueuePenalties', () => {
+      it('lifts a ban and forgets the missed ready-ups, in memory and in the database', async () => {
+        seedDatabase('p1');
+        await service.penalizeReadyMiss('p1', NOW);
+        await service.penalizeReadyMiss('p1', NOW + 1);
+
+        await expect(service.clearQueuePenalties('p1')).resolves.toBe(true);
+
+        expect(service.getQueueBlock('p1', NOW + 2)).toBeNull();
+        expect(penaltyInDatabase('p1')).toEqual(NO_PENALTY);
+        // The next miss is a first miss again.
+        expect((await service.penalizeReadyMiss('p1', NOW + 3))?.until).toEqual(new Date(NOW + 3 + MINUTE));
+      });
+
+      it('lifts a cooldown', async () => {
+        seedDatabase('p1');
+        await service.applyCancelCooldown('p1', NOW);
+
+        await expect(service.clearQueuePenalties('p1')).resolves.toBe(true);
+
+        expect(service.getQueueBlock('p1', NOW)).toBeNull();
+      });
+
+      it('forgets the misses of a player whose ban has already run out', async () => {
+        seedDatabase('p1');
+        await service.penalizeReadyMiss('p1', NOW);
+
+        await expect(service.clearQueuePenalties('p1')).resolves.toBe(true);
+
+        expect(penaltyInDatabase('p1')).toEqual(NO_PENALTY);
+      });
+
+      it('works for a stored player the service has not loaded yet', async () => {
+        seedDatabase('p1', { queueBlockedUntil: new Date(NOW + HOUR), queueBlockReason: 'ready_miss', readyMisses: 3 });
+
+        await expect(service.clearQueuePenalties('p1')).resolves.toBe(true);
+
+        expect(penaltyInDatabase('p1')).toEqual(NO_PENALTY);
+      });
+
+      it('leaves queues and match of the player alone', async () => {
+        seedDatabase('p1', { currentMatch: 'm1' });
+        await service.applyCancelCooldown('p1', NOW);
+
+        await service.clearQueuePenalties('p1');
+
+        expect(inDatabase('p1')).toMatchObject({ currentMatch: 'm1', currentQueues: [] });
+      });
+
+      it('returns false and writes nothing when there is nothing to clear, or nobody', async () => {
+        seedDatabase('p1');
+
+        await expect(service.clearQueuePenalties('p1')).resolves.toBe(false);
+        await expect(service.clearQueuePenalties('nobody')).resolves.toBe(false);
+
+        expect(PlayerModel.updateOne).not.toHaveBeenCalled();
+      });
+
+      it('leaves the ban in place when it cannot be stored', async () => {
+        seedDatabase('p1');
+        await service.penalizeReadyMiss('p1', NOW);
+        const before = penaltyInDatabase('p1');
+        const error = new Error('database unavailable');
+        PlayerModel.updateOne.mockRejectedValueOnce(error);
+
+        await expect(service.clearQueuePenalties('p1')).rejects.toBe(error);
+
+        expect(penaltyInDatabase('p1')).toEqual(before);
+        expect(service.getQueueBlock('p1', NOW)).not.toBeNull();
+      });
+    });
+
     it('other changes of a player keep the penalties in memory and in the database', async () => {
       seedDatabase('p1');
       await service.penalizeReadyMiss('p1', NOW);

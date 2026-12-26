@@ -43,5 +43,11 @@ export const commands = [
     .addStringOption((option) => option.setName('map').setDescription('The map name to remove').setRequired(true))
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
+  new SlashCommandBuilder()
+    .setName('queue_unban')
+    .setDescription('Lift the queue ban or cooldown of a player and forget their missed ready-ups (Admin only)')
+    .addUserOption((option) => option.setName('user').setDescription('The player to unban').setRequired(true))
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
   ...exportCommands,
 ];

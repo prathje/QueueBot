@@ -25,6 +25,7 @@ describe('slash commands', () => {
       'queue_set_algorithm',
       'queue_map_add',
       'queue_map_remove',
+      'queue_unban',
       'export_matches',
       'export_players',
     ]);
@@ -42,6 +43,7 @@ describe('slash commands', () => {
       await alice.slash('queue_set_algorithm', { in: queue, force: true, options: { algorithm: 'random teams' } }),
       await alice.slash('queue_map_add', { in: queue, force: true, options: { map: 'dm_new' } }),
       await alice.slash('queue_map_remove', { in: queue, force: true, options: { map: 'ctf_one' } }),
+      await alice.slash('queue_unban', { in: queue, force: true, options: { user: alice.id } }),
       await alice.slash('export_matches', { in: leaderboard, force: true }),
       await alice.slash('export_players', { in: leaderboard, force: true }),
     ];

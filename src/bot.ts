@@ -9,6 +9,7 @@ import { deployCommands } from './commands/deploy';
 import { commands } from './commands';
 import { handleExportCommand } from './commands/export';
 import { MatchmakingAlgorithm } from './services/matchmaking';
+import { PlayerService } from './services/players';
 
 /** The commands that are deployed for administrators only (default_member_permissions): all of them so far. */
 const ADMIN_COMMAND_NAMES: ReadonlySet<string> = new Set(
@@ -342,6 +343,22 @@ export class QueueBot {
         }
 
         await handleExportCommand(interaction, targetGamemode.getId(), this.guild);
+        return;
+      }
+
+      // Not tied to a queue or gamemode: a queue ban applies to all of them.
+      if (commandName === 'queue_unban') {
+        const user = interaction.options.getUser('user', true);
+        const cleared = await PlayerService.getInstance().clearQueuePenalties(user.id);
+        console.log(
+          `/queue_unban by ${interaction.user.id} for ${user.id}: ${cleared ? 'cleared' : 'nothing to clear'}`,
+        );
+        await interaction.reply({
+          content: cleared
+            ? `The queue ban of <@${user.id}> has been lifted and their missed ready-ups are forgotten.`
+            : `<@${user.id}> has no queue ban and no missed ready-ups.`,
+          ephemeral: true,
+        });
         return;
       }
 

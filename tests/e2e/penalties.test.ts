@@ -511,3 +511,109 @@ describe('the cooldown after a cancelled match', () => {
     });
   });
 });
+
+describe('/queue_unban', () => {
+  let admin: ScriptedPlayer;
+
+  beforeEach(() => {
+    admin = world.admin();
+  });
+
+  it('lifts the ban of a player and forgets their missed ready-ups', async () => {
+    await dodgeOnce();
+    await world.advance(MINUTE_MS);
+    await dodgeOnce();
+    expect(penaltyOf(world, dodger).misses).toBe(2);
+    expect((await dodger.clickIn(duel, 'Join Queue')).content).toMatch(/temporarily banned/);
+
+    const reply = await admin.slash('queue_unban', { in: duel, options: { user: dodger.id } });
+
+    expect(reply.content).toBe(
+      `The queue ban of ${dodger.mention} has been lifted and their missed ready-ups are forgotten.`,
+    );
+    expect(reply.ephemeral).toBe(true);
+    expect(penaltyOf(world, dodger)).toEqual({ misses: 0, blockedUntil: null, reason: null, lastMissAt: null });
+    expect((await dodger.clickIn(duel, 'Join Queue')).content).toBe(JOINED_DUEL);
+    // The next miss is a first miss again: one minute.
+    const nextMiss = await dodgeOnce();
+    expect(penaltyOf(world, dodger)).toMatchObject({ misses: 1, blockedUntil: nextMiss + MINUTE_MS });
+  });
+
+  it('lifts the cooldown after a cancelled match', async () => {
+    const match = await startMatch(world, 'duel-1v1', ['dodger', 'partner']);
+    await vote(match, match.players, 'Cancel Match');
+    await world.advance(CLOSE_DELAY_MS);
+
+    await admin.slash('queue_unban', { in: duel, options: { user: dodger.id } });
+
+    expect((await dodger.clickIn(duel, 'Join Queue')).content).toBe(JOINED_DUEL);
+    // Only the player named: the other one still waits.
+    expect((await partner.clickIn(duel, 'Join Queue')).content).toMatch(/short cooldown/);
+  });
+
+  it('is not tied to a queue channel: it works from any channel', async () => {
+    await dodgeOnce();
+
+    for (const channel of [world.channel('duel-leaderboard'), world.channel('duel-results'), queue]) {
+      const reply = await admin.slash('queue_unban', { in: channel, options: { user: dodger.id } });
+      expect(reply.content).not.toContain('can only be used');
+    }
+    expect((await dodger.clickIn(duel, 'Join Queue')).content).toBe(JOINED_DUEL);
+  });
+
+  it('says so when there is nothing to lift, also for a user who never used the bot', async () => {
+    const stranger = world.player('stranger');
+
+    const known = await admin.slash('queue_unban', { in: duel, options: { user: partner.id } });
+    await partner.clickIn(duel, 'Join Queue');
+    const again = await admin.slash('queue_unban', { in: duel, options: { user: partner.id } });
+    const unknown = await admin.slash('queue_unban', { in: duel, options: { user: stranger.id } });
+
+    for (const [reply, player] of [
+      [known, partner],
+      [again, partner],
+      [unknown, stranger],
+    ] as const) {
+      expect(reply.content).toBe(`${player.mention} has no queue ban and no missed ready-ups.`);
+      expect(reply.ephemeral).toBe(true);
+    }
+    expect(world.playerDoc(stranger)).toBeUndefined();
+    expect(world.playerDoc(partner)?.currentQueues).toEqual(['duel_1v1']);
+  });
+
+  it('stays lifted across a restart', async () => {
+    await dodgeOnce();
+    await admin.slash('queue_unban', { in: duel, options: { user: dodger.id } });
+
+    await world.restartBot();
+    await world.advance(MESSAGE_UPDATE_MS);
+
+    expect((await dodger.clickIn(duel, 'Join Queue')).content).toBe(JOINED_DUEL);
+  });
+
+  it('is refused for a non-admin, even when Discord delivers it: nobody unbans themselves or a friend', async () => {
+    const timedOutAt = await dodgeOnce();
+    const before = penaltyOf(world, dodger);
+    expect(() => world.discord.validateCommand(dodger.id, 'queue_unban', { user: dodger.id })).toThrow(/not available/);
+
+    const own = await dodger.slash('queue_unban', { in: duel, force: true, options: { user: dodger.id } });
+    const friend = await partner.slash('queue_unban', { in: duel, force: true, options: { user: dodger.id } });
+
+    for (const reply of [own, friend]) {
+      expect(reply.content).toBe('You need to be an administrator to use this command.');
+      expect(reply.ephemeral).toBe(true);
+    }
+    expect(penaltyOf(world, dodger)).toEqual(before);
+    expect((await dodger.clickIn(duel, 'Join Queue')).content).toBe(readyMissRefusal(timedOutAt + MINUTE_MS));
+  });
+
+  it('reports a failure and leaves the ban in place when the database fails', async () => {
+    await dodgeOnce();
+    world.db.failNext('Player.updateOne');
+
+    const reply = await admin.slash('queue_unban', { in: duel, options: { user: dodger.id } });
+
+    expect(reply.content).toBe('An error occurred while executing the command.');
+    expect(isBlocked(world, dodger)).toBe(true);
+  });
+});

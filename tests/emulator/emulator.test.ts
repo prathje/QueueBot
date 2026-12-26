@@ -605,8 +605,8 @@ describe('emulated Discord', () => {
           missing: interaction.options.getString('other'),
         };
         expect(() => interaction.options.getString('other', true)).toThrow(/other/);
-        expect(() => interaction.options.getUser('map')).toThrow(
-          'not emulated: CommandInteractionOptionResolver.getUser',
+        expect(() => interaction.options.getChannel('map')).toThrow(
+          'not emulated: CommandInteractionOptionResolver.getChannel',
         );
         await interaction.reply('ok');
       });
@@ -618,6 +618,36 @@ describe('emulated Discord', () => {
       expect(interaction.listenerErrors).toEqual([]);
       expect(interaction.commandName).toBe('map_add');
       expect(seen).toEqual({ isCommand: true, isButton: false, map: 'ctf1', missing: null });
+    });
+
+    it('resolves a user option, given as the id of the user', async () => {
+      const bob = discord.addUser('bob');
+      let seen: any;
+      client.on('interactionCreate', async (interaction: any) => {
+        seen = { user: interaction.options.getUser('user', true), missing: interaction.options.getUser('other') };
+        expect(() => interaction.options.getUser('other', true)).toThrow(/other/);
+        expect(() => interaction.options.getUser('stranger')).toThrow(/stranger/);
+        await interaction.reply('ok');
+      });
+      const interaction = new EmulatedCommandInteraction(discord, discord.addUser('alice'), channel, 'unban', {
+        user: bob.id,
+        stranger: 'no-such-id',
+      });
+      await discord.dispatch(interaction);
+
+      expect(interaction.listenerErrors).toEqual([]);
+      expect(seen).toEqual({ user: bob, missing: null });
+
+      discord.commands = [
+        new SlashCommandBuilder()
+          .setName('unban')
+          .setDescription('x')
+          .addUserOption((option) => option.setName('user').setDescription('x').setRequired(true))
+          .toJSON(),
+      ];
+      expect(() => discord.validateCommand(bob.id, 'unban', { user: bob.id })).not.toThrow();
+      expect(() => discord.validateCommand(bob.id, 'unban', { user: 'no-such-id' })).toThrow(/id of a user/);
+      expect(() => discord.validateCommand(bob.id, 'unban', { user: 5 })).toThrow(/has to be a string/);
     });
 
     it('checks a slash command invocation against the deployed definition', () => {

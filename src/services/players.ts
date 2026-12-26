@@ -342,6 +342,27 @@ export class PlayerService {
     return this.blockPlayer(discordId, now, () => ({ until: new Date(now + durationMs), reason: 'match_cancelled' }));
   }
 
+  /**
+   * Lifts the queue block of a player and forgets their missed ready-ups (the admin's way out). Returns whether
+   * there was anything to clear; false also for a player the service does not know.
+   */
+  async clearQueuePenalties(discordId: string): Promise<boolean> {
+    const player = await this.getPlayer(discordId);
+    if (!player) return false;
+
+    return this.changePlayer(player, (cached) => {
+      const state = penaltyState(cached);
+      if (!state.queueBlockedUntil && !state.queueBlockReason && !state.readyMisses && !state.lastReadyMissAt) {
+        return false;
+      }
+      cached.queueBlockedUntil = null;
+      cached.queueBlockReason = null;
+      cached.readyMisses = 0;
+      cached.lastReadyMissAt = null;
+      return true;
+    });
+  }
+
   isPlayerInQueue(discordId: string, queueId: string): boolean {
     const player = this.players.get(discordId);
     return player ? player.currentQueues.includes(queueId) : false;

@@ -23,6 +23,7 @@ describe('slash command definitions', () => {
       'queue_set_algorithm',
       'queue_map_add',
       'queue_map_remove',
+      'queue_unban',
       'export_matches',
       'export_players',
     ]);
@@ -53,6 +54,12 @@ describe('slash command definitions', () => {
 
   test.each(['queue_disable', 'queue_enable', 'export_matches', 'export_players'])('%s takes no options', (name) => {
     expect(definition(name).options ?? []).toEqual([]);
+  });
+
+  test('queue_unban takes one required user option "user"', () => {
+    expect(definition('queue_unban').options).toEqual([
+      expect.objectContaining({ name: 'user', type: ApplicationCommandOptionType.User, required: true }),
+    ]);
   });
 
   test.each(['queue_map_add', 'queue_map_remove'])('%s takes one required free-text option "map"', (name) => {

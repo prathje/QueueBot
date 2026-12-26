@@ -31,6 +31,7 @@ export interface FakePlayerService {
   getQueueBlock: jest.Mock;
   penalizeReadyMiss: jest.Mock;
   applyCancelCooldown: jest.Mock;
+  clearQueuePenalties: jest.Mock;
   registerQueueUpdateCallback: jest.Mock;
   unregisterQueueUpdateCallback: jest.Mock;
   resetAllPlayers: jest.Mock;
@@ -132,6 +133,16 @@ export function createFakePlayerService(): FakePlayerService {
       }
       player.currentQueues = [];
       return activeQueueBlock(player, now);
+    }),
+    clearQueuePenalties: jest.fn(async (discordId: string) => {
+      const player = players.get(discordId);
+      if (!player) return false;
+      const had = !!(player.queueBlockedUntil || player.readyMisses || player.lastReadyMissAt);
+      player.queueBlockedUntil = null;
+      player.queueBlockReason = null;
+      player.readyMisses = 0;
+      player.lastReadyMissAt = null;
+      return had;
     }),
     registerQueueUpdateCallback: jest.fn(),
     unregisterQueueUpdateCallback: jest.fn(),

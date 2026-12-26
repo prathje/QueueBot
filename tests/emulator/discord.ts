@@ -1252,6 +1252,8 @@ export class EmulatedCommandInteraction extends EmulatedInteraction {
     getInteger(name: string, required?: boolean): number | null;
     getNumber(name: string, required?: boolean): number | null;
     getBoolean(name: string, required?: boolean): boolean | null;
+    /** A user option is given by the id of the user. */
+    getUser(name: string, required?: boolean): EmulatedUser | null;
   };
 
   constructor(
@@ -1295,6 +1297,15 @@ export class EmulatedCommandInteraction extends EmulatedInteraction {
         getInteger: typed<number>('number'),
         getNumber: typed<number>('number'),
         getBoolean: typed<boolean>('boolean'),
+        getUser: (name: string, required = false) => {
+          const id = typed<string>('string')(name, required);
+          if (id === null) return null;
+          const resolved = discord.users.get(id);
+          if (!resolved) {
+            throw new DiscordjsTypeError(DiscordjsErrorCodes.CommandInteractionOptionType, name, 'string', 'user');
+          }
+          return resolved;
+        },
       },
       djs.CommandInteractionOptionResolver,
       'CommandInteractionOptionResolver',
@@ -1603,7 +1614,7 @@ export class EmulatedDiscord {
       const definition = definitions.find((candidate) => candidate.name === optionName);
       if (!definition) throw new Error(`/${name} has no option "${optionName}"`);
       const expected =
-        definition.type === ApplicationCommandOptionType.String
+        definition.type === ApplicationCommandOptionType.String || definition.type === ApplicationCommandOptionType.User
           ? 'string'
           : definition.type === ApplicationCommandOptionType.Boolean
             ? 'boolean'
@@ -1613,6 +1624,10 @@ export class EmulatedDiscord {
               : null;
       if (expected === null) throw new NotEmulatedError(`command option type ${definition.type}`);
       if (typeof value !== expected) throw new Error(`/${name}: option "${optionName}" has to be a ${expected}`);
+      // The Discord client only lets the user pick an existing user.
+      if (definition.type === ApplicationCommandOptionType.User && !this.users.has(value as string)) {
+        throw new Error(`/${name}: option "${optionName}" has to be the id of a user, got ${JSON.stringify(value)}`);
+      }
       const choices: Json[] | undefined = definition.choices;
       if (choices && !choices.some((choice) => choice.value === value)) {
         const allowed = choices.map((choice) => JSON.stringify(choice.value)).join(', ');

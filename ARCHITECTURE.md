@@ -63,6 +63,8 @@ A player can be blocked from joining queues for a while. The state is part of th
 
 A new block never shortens one that already runs longer.
 
+An administrator can lift a player's block and reset their count with `/queue_unban user:<player>` (`PlayerService.clearQueuePenalties`); the command works in any channel.
+
 All durations are in `QUEUE_PENALTY_CONFIG` (queue_penalties.ts).
 
 The penalties are applied by the queue, in the `onMatchEnd` callback it gives its match handlers (`Queue.penalizeAfterMatch`), going by `event.reason`: a force-cancelled match (admin, shutdown, failed setup) and a match that the startup reset cancels carry none. `MatchHandler` itself knows nothing about them, so a match that is run by something else than a queue (a tournament) never penalises anybody.
