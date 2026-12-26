@@ -37,6 +37,36 @@ const MatchResultSchema = new Schema<IMatchResultDocument>({
     ],
     default: undefined,
   },
+  // The map ban or vote that decided `map`. Only on results of matches that had one; not sent to the results
+  // webhook as such (see MatchHandler.postMatchResultToWebhook).
+  mapSelection: {
+    type: new Schema(
+      {
+        mode: { type: String, enum: ['ban', 'vote'], required: true },
+        pool: { type: [String], default: [] },
+        bans: [
+          {
+            _id: false,
+            map: { type: String, required: true },
+            team: { type: Number, enum: [1, 2], required: true },
+            by: { type: String, default: null },
+            at: { type: Date, required: true },
+            auto: { type: Boolean, required: true },
+          },
+        ],
+        votes: [
+          {
+            _id: false,
+            player: { type: String, required: true },
+            map: { type: String, required: true },
+          },
+        ],
+        firstBanTeam: { type: Number, enum: [1, 2], required: false },
+      },
+      { _id: false },
+    ),
+    default: undefined,
+  },
 });
 
 // Partial and not unique: queue results are not in these indexes, and building them cannot fail on existing data.

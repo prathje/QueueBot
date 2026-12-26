@@ -604,7 +604,7 @@ describe('MatchmakingService.processQueue', () => {
 
       const maps = new Set<string>();
       for (let i = 0; i < 60; i++) {
-        maps.add((await service.processQueue(duel()))!.map);
+        maps.add((await service.processQueue(duel()))!.map!);
       }
 
       expect([...maps].sort()).toEqual(['ctf_a', 'ctf_b', 'ctf_c']);

@@ -539,7 +539,7 @@ export class QueueBot {
     const shortId = handler.getId().slice(0, SHORT_MATCH_ID_LENGTH);
     const label = `Match \`${shortId}\` (${queue.getDisplayName()})`;
     const state = handler.getState();
-    if (state !== MatchState.READY_UP && state !== MatchState.IN_PROGRESS) {
+    if (state !== MatchState.READY_UP && state !== MatchState.MAP_SELECTION && state !== MatchState.IN_PROGRESS) {
       const outcome = handler.getMatch().outcome;
       await interaction.editReply({
         content:

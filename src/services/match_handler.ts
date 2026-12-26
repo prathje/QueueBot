@@ -24,12 +24,34 @@ import {
   MatchContext,
   MatchOutcome,
   MatchResultSource,
+  IMatchMapSelection,
 } from '../types';
 import { Match } from '../models/Match';
 import { MatchResult } from '../models/MatchResult';
 import { PlayerService } from './players';
 import { evaluateVotes } from './match_votes';
-import { shuffled } from '../utils';
+import {
+  BanState,
+  DEFAULT_MAP_SELECTION_CONFIG,
+  MapSelectionConfig,
+  VoteState,
+  applyBan,
+  applyBanTimeout,
+  banTurn,
+  castMapVote,
+  createBanState,
+  createVoteState,
+  decidedByBans,
+  drawMapFromVotes,
+  everyoneVoted,
+  firstBanTeam,
+  normalizeMapPool,
+  remainingMaps,
+  resolveMapSelectionConfig,
+  tallyMapVotes,
+  trimMapPool,
+} from './map_selection';
+import { randomElement } from '../utils';
 import { Mutex } from '../utils/mutex';
 import { MessageUpdater } from '../utils/message_updater';
 import { config } from '../config/environment';
@@ -59,7 +81,24 @@ export interface MatchHandlerOptions {
    * like a completed one. Off by default: the results channel shows results. A force-cancelled match is never posted.
    */
   postCancelledToResultsChannel: boolean;
+  /**
+   * How the map is decided, see MapSelectionConfig. With 'ban' or 'vote' the match goes through MAP_SELECTION
+   * between the ready-up and the start, selecting from `match.mapPool`; a match that already has a map, or whose
+   * pool has a single map, skips it.
+   */
+  mapSelection: MatchMapSelectionOptions;
 }
+
+/** The map selection of one match: the configuration plus what the caller knows about this particular match. */
+export interface MatchMapSelectionOptions extends MapSelectionConfig {
+  /** For `firstBan: 'lowerRated'`: the team that is rated lower. Without it the first ban is drawn at random. */
+  lowerRatedTeam?: 1 | 2 | null;
+}
+
+/** What can be passed as MatchHandlerConfig.options: any part of the options, and any part of the map selection. */
+export type MatchHandlerOptionOverrides = Partial<Omit<MatchHandlerOptions, 'mapSelection'>> & {
+  mapSelection?: Partial<MatchMapSelectionOptions>;
+};
 
 export const DEFAULT_MATCH_HANDLER_OPTIONS: Readonly<MatchHandlerOptions> = Object.freeze({
   readyTimeoutMs: 3 * 60 * 1000, // 3 minutes (the queue penalises the players who are not ready by then)
@@ -70,7 +109,14 @@ export const DEFAULT_MATCH_HANDLER_OPTIONS: Readonly<MatchHandlerOptions> = Obje
   createVoiceChannels: true,
   onReadyTimeout: 'cancel',
   postCancelledToResultsChannel: false,
+  mapSelection: DEFAULT_MAP_SELECTION_CONFIG,
 });
+
+/**
+ * The `map` of the MatchResult of a match that got its result (forceResult) before its map was banned or voted:
+ * a result always names a map.
+ */
+export const UNDECIDED_MAP = 'undecided';
 
 /**
  * Why a match ended.
@@ -142,16 +188,27 @@ export interface MatchHandlerConfig {
    */
   onMatchEnd?: ((event: MatchEndEvent) => void | Promise<void>) | null;
   /** Overrides for DEFAULT_MATCH_HANDLER_OPTIONS. */
-  options?: Partial<MatchHandlerOptions>;
+  options?: MatchHandlerOptionOverrides;
 }
 
 /** setTimeout fires immediately for delays beyond a signed 32 bit integer. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
-function resolveOptions(overrides: Partial<MatchHandlerOptions> = {}): MatchHandlerOptions {
+function resolveOptions(overrides: MatchHandlerOptionOverrides = {}): MatchHandlerOptions {
   // Explicit `undefined` values must not shadow the defaults.
-  const given = Object.fromEntries(Object.entries(overrides).filter(([, value]) => value !== undefined));
-  const options: MatchHandlerOptions = { ...DEFAULT_MATCH_HANDLER_OPTIONS, ...given };
+  const { mapSelection, ...given } = Object.fromEntries(
+    Object.entries(overrides).filter(([, value]) => value !== undefined),
+  ) as MatchHandlerOptionOverrides;
+  // The map selection is validated and completed where every map selection configuration is.
+  const { lowerRatedTeam, ...selection } = mapSelection ?? {};
+  const options: MatchHandlerOptions = {
+    ...DEFAULT_MATCH_HANDLER_OPTIONS,
+    ...given,
+    mapSelection: {
+      ...resolveMapSelectionConfig(selection),
+      ...(lowerRatedTeam === 1 || lowerRatedTeam === 2 ? { lowerRatedTeam } : {}),
+    },
+  };
 
   for (const key of ['readyTimeoutMs', 'voteTimeoutMs', 'closeDelayMs', 'onMatchResultTimeoutMs'] as const) {
     const value = options[key];
@@ -189,6 +246,25 @@ function fitFieldValue(value: string): string {
 function formatPlayerList(playerIds: string[]): string {
   if (playerIds.length === 0) return EMPTY_TEAM_PLACEHOLDER;
   return fitFieldValue(playerIds.map((id) => `<@${id}>`).join('\n'));
+}
+
+/** Discord rejects a button whose label is longer than this. */
+const BUTTON_LABEL_LIMIT = 80;
+/** Discord allows this many buttons in one row. */
+const BUTTONS_PER_ROW = 5;
+
+function fitButtonLabel(label: string): string {
+  return label.length <= BUTTON_LABEL_LIMIT ? label : `${label.slice(0, BUTTON_LABEL_LIMIT - 1)}…`;
+}
+
+/** How Discord is asked to show a point in time (ms) as "in 20 seconds". */
+function relativeTimestamp(at: number): string {
+  return `<t:${Math.ceil(at / 1000)}:R>`;
+}
+
+function durationText(ms: number): string {
+  const seconds = Math.round(ms / 1000);
+  return seconds === 1 ? '1 second' : `${seconds} seconds`;
 }
 
 /** Discord rejects a message whose content is longer than this. */
@@ -231,6 +307,14 @@ export class MatchHandler {
   private playerService: PlayerService;
   private readyTimeout: NodeJS.Timeout | null = null;
   private voteTimeout: NodeJS.Timeout | null = null;
+  /** The ban turn or the vote window of the map selection that is running. */
+  private mapTimeout: NodeJS.Timeout | null = null;
+  /** When `mapTimeout` fires (ms), for the players to see. */
+  private mapDeadline: number | null = null;
+  /** Counts the arming of `mapTimeout`: a timer callback that is not the latest one does nothing. */
+  private mapTimerToken = 0;
+  /** The state of the map selection (see map_selection.ts) once the phase has started; null before and without. */
+  private mapState: BanState | VoteState | null = null;
   private closeTimeout: NodeJS.Timeout | null = null;
   /**
    * The end-of-match reporting (outcome persisted and announced, result saved, onMatchResult, results channel,
@@ -258,12 +342,61 @@ export class MatchHandler {
     this.category = config.category;
     this.match = config.match;
     this.match.startedAt = null; // Initialize as null
+    this.prepareMapSelection();
     this.resultsChannel = config.resultsChannel || null;
     this.playerService = PlayerService.getInstance();
     this.onPlayersJoinQueue = config.onPlayersJoinQueue || null;
     this.onMatchClose = config.onMatchClose || null;
     this.onMatchResult = config.onMatchResult || null;
     this.onMatchEnd = config.onMatchEnd || null;
+  }
+
+  /**
+   * Settles, before anything is stored or shown, how this match gets its map:
+   * - it has one already (the caller picked it): nothing to do, whatever the options say;
+   * - 'random', or a pool of a single map: the map is picked here and now;
+   * - 'ban' / 'vote': `match.mapPool` (cut down to `poolSize`) is what the players select from after the ready-up.
+   */
+  private prepareMapSelection(): void {
+    if (this.match.map) {
+      this.match.mapSelection = undefined;
+      return;
+    }
+    this.match.map = null;
+
+    const selection = this.options.mapSelection;
+    const fullPool = normalizeMapPool(this.match.mapPool ?? []);
+    if (fullPool.length === 0) {
+      throw new Error(`Match ${this.match.id} has neither a map nor a map pool to select one from`);
+    }
+    if (selection.mode === 'random') {
+      this.match.map = randomElement(fullPool);
+      this.match.mapSelection = undefined;
+      return;
+    }
+    // The caller may have trimmed the pool already (the queue does, preferring maps that were not played recently).
+    const pool = trimMapPool(fullPool, selection.poolSize, [], Math.random);
+    if (pool.length === 1) {
+      this.match.map = pool[0];
+      this.match.mapSelection = undefined;
+      return;
+    }
+    this.match.mapPool = pool;
+    this.match.mapSelection = { mode: selection.mode, bans: [], votes: [] };
+  }
+
+  /** Whether the map of this match is still to be banned or voted. */
+  private needsMapSelection(): boolean {
+    return !this.match.map && this.match.mapSelection != null && (this.match.mapPool?.length ?? 0) > 1;
+  }
+
+  /**
+   * The map selection as it is stored on the Match, with only the fields that are set: a match whose map was picked
+   * at random is stored without them, exactly as before the map selection existed.
+   */
+  private mapSelectionFields(): { mapPool?: string[]; mapSelection?: IMatchMapSelection } {
+    if (!this.match.mapSelection) return {};
+    return { mapPool: this.match.mapPool ?? [], mapSelection: this.match.mapSelection };
   }
 
   async initialize(): Promise<void> {
@@ -298,6 +431,7 @@ export class MatchHandler {
         winningTeam: this.match.winningTeam ?? null,
         resultSource: this.match.resultSource ?? null,
         ...this.matchContext(),
+        ...this.mapSelectionFields(),
       });
       await matchDoc.save();
     } catch (error) {
@@ -327,6 +461,7 @@ export class MatchHandler {
           winningTeam: this.match.winningTeam ?? null,
           resultSource: this.match.resultSource ?? null,
           ...this.matchContext(),
+          ...this.mapSelectionFields(),
         },
       );
     } catch (error) {
@@ -452,11 +587,17 @@ export class MatchHandler {
   private createMatchEmbed(): EmbedBuilder {
     const embed = new EmbedBuilder()
       .setTitle(`Match ${this.match.id.slice(0, 8)}`)
-      .setDescription(`Map: **${this.match.map}**`)
+      .setDescription(this.mapDescription())
       .setColor(0x0099ff)
       .setTimestamp();
 
-    if (this.match.state === MatchState.READY_UP) {
+    if (this.match.state === MatchState.MAP_SELECTION) {
+      embed.addFields(
+        { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
+        { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },
+        this.mapSelectionField(),
+      );
+    } else if (this.match.state === MatchState.READY_UP) {
       const notReadyPlayers = this.match.players.filter((id) => !this.match.readyPlayers.includes(id));
       const readyStatusValue =
         notReadyPlayers.length === 0
@@ -522,13 +663,106 @@ export class MatchHandler {
     return embed;
   }
 
+  /** The first line(s) of the match embed: the map, or how it will be decided, and what was banned or voted. */
+  private mapDescription(): string {
+    const selection = this.match.mapSelection;
+    if (this.match.map) {
+      const decided = `Map: **${this.match.map}**`;
+      if (!selection) return decided;
+      const summary = this.mapSelectionSummary();
+      return summary ? `${decided}\n${summary}` : decided;
+    }
+    // A match can only be without a map while (or because) its map selection has not finished.
+    const pool = `Map pool: ${(this.match.mapPool ?? []).join(', ')}`;
+    if (this.match.state === MatchState.MAP_SELECTION) return `Map: *being decided*\n${pool}`;
+    if (this.hasEnded() || this.match.state === MatchState.CLOSED) return 'Map: *not decided*';
+    return selection?.mode === 'vote'
+      ? `Map: *decided by a vote once everyone is ready*\n${pool}`
+      : `Map: *decided by map bans once everyone is ready*\n${pool}`;
+  }
+
+  /** One line about the bans or the votes so far; '' if there is nothing to say. Never longer than a field value. */
+  private mapSelectionSummary(): string {
+    const selection = this.match.mapSelection;
+    if (!selection) return '';
+    if (selection.mode === 'ban') {
+      if (selection.bans.length === 0) return '';
+      const bans = selection.bans.map(
+        (ban) => `~~${ban.map}~~ (${getTeamName(ban.team)}${ban.auto ? ', timed out' : ''})`,
+      );
+      return fitFieldValue(`Banned: ${bans.join(', ')}`);
+    }
+    if (selection.votes.length === 0) return 'Nobody voted for a map: it was drawn at random.';
+    const counts = new Map<string, number>();
+    for (const vote of selection.votes) counts.set(vote.map, (counts.get(vote.map) ?? 0) + 1);
+    const tally = (this.match.mapPool ?? []).filter((map) => counts.has(map)).map((map) => `${map} ${counts.get(map)}`);
+    return fitFieldValue(`Map votes: ${tally.join(', ')}`);
+  }
+
+  /** The embed field of the running map selection: whose turn it is, until when, and what happened so far. */
+  private mapSelectionField(): { name: string; value: string; inline: boolean } {
+    const state = this.mapState;
+    const deadline = this.mapDeadline !== null ? relativeTimestamp(this.mapDeadline) : 'soon';
+    if (state?.mode === 'ban') {
+      const turn = banTurn(state);
+      const lines = [
+        turn !== null
+          ? `**${getTeamName(turn)}** bans a map. Otherwise a random map is banned for them ${deadline}.`
+          : 'The map is decided.',
+      ];
+      if (state.bans.length > 0) {
+        lines.push('', '**Banned:**');
+        for (const ban of state.bans) {
+          lines.push(`~~${ban.map}~~ by ${getTeamName(ban.team)} (${ban.by ? `<@${ban.by}>` : 'timed out'})`);
+        }
+      }
+      return { name: 'Map Ban', value: fitFieldValue(lines.join('\n')), inline: true };
+    }
+    if (state?.mode === 'vote') {
+      const voted = new Set(state.votes.map((vote) => vote.player));
+      const lines = [
+        `Vote for the map you want to play. The vote closes ${deadline}.`,
+        '',
+        `${this.match.players.filter((id) => voted.has(id)).length}/${this.match.players.length} voted`,
+        ...tallyMapVotes(state).map((entry) => `${entry.map}: ${entry.votes}`),
+      ];
+      return { name: 'Map Vote', value: fitFieldValue(lines.join('\n')), inline: true };
+    }
+    return { name: 'Map', value: 'The map is being decided.', inline: true };
+  }
+
+  /** One button per map that can still be picked, five per row: at most four rows (MAX_MAP_SELECTION_POOL). */
+  private createMapButtons(): ActionRowBuilder<ButtonBuilder>[] {
+    const state = this.mapState;
+    if (!state) return [];
+    const available = new Set(state.mode === 'ban' ? remainingMaps(state) : state.pool);
+    const buttons = state.pool
+      .map((map, index) => ({ map, index }))
+      .filter(({ map }) => available.has(map))
+      .map(({ map, index }) =>
+        new ButtonBuilder()
+          // The position in the pool, not the name: a map name can be anything, a custom id cannot.
+          .setCustomId(`map_pick_${this.match.id}_${index}`)
+          .setLabel(fitButtonLabel(state.mode === 'ban' ? `Ban ${map}` : map))
+          .setStyle(state.mode === 'ban' ? ButtonStyle.Danger : ButtonStyle.Primary),
+      );
+    const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+    for (let i = 0; i < buttons.length; i += BUTTONS_PER_ROW) {
+      rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(buttons.slice(i, i + BUTTONS_PER_ROW)));
+    }
+    return rows;
+  }
+
   private createMatchButtons(): ActionRowBuilder<ButtonBuilder> | null {
     const refreshButton = new ButtonBuilder()
       .setCustomId(`refresh_match_${this.match.id}`)
       .setLabel('🔄 Refresh')
       .setStyle(ButtonStyle.Secondary);
 
-    if (this.match.state === MatchState.READY_UP) {
+    if (this.match.state === MatchState.MAP_SELECTION) {
+      const rows = [...this.createMapButtons(), new ActionRowBuilder<ButtonBuilder>().addComponents(refreshButton)];
+      return rows as any; // Several rows, like the voting phase
+    } else if (this.match.state === MatchState.READY_UP) {
       return new ActionRowBuilder<ButtonBuilder>().addComponents(
         new ButtonBuilder().setCustomId(`ready_${this.match.id}`).setLabel('Ready Up!').setStyle(ButtonStyle.Success),
         refreshButton,
@@ -597,6 +831,12 @@ export class MatchHandler {
         handler = () => this.handleAutojoinRegistration(interaction);
       } else if (customId === `refresh_match_${this.match.id}`) {
         handler = () => this.handleRefreshMatch(interaction);
+      } else if (customId.startsWith(`map_pick_${this.match.id}_`)) {
+        // The rest is the position of the map in the pool. Anything else is not a button of ours.
+        const position = customId.slice(`map_pick_${this.match.id}_`.length);
+        if (/^\d{1,2}$/.test(position)) {
+          handler = () => this.handleMapPick(interaction, Number(position));
+        }
       }
       if (!handler) return;
 
@@ -688,6 +928,245 @@ export class MatchHandler {
     }, this.options.readyTimeoutMs);
   }
 
+  // --- map selection -----------------------------------------------------------------------------------------------
+  // The rules are in map_selection.ts; here they are wired to the buttons, the timers and the Match document. As
+  // everywhere in this class, a step is decided synchronously (state, timers) and only then persisted and shown.
+
+  private teamOf(playerId: string): 1 | 2 | null {
+    if (this.match.teams.team1.includes(playerId)) return 1;
+    if (this.match.teams.team2.includes(playerId)) return 2;
+    return null;
+  }
+
+  /** Copies the state of the map selection onto the match, which is what gets stored and shown. */
+  private syncMapSelection(): void {
+    const state = this.mapState;
+    if (!state) return;
+    this.match.mapSelection =
+      state.mode === 'ban'
+        ? { mode: 'ban', bans: state.bans.map((ban) => ({ ...ban })), votes: [], firstBanTeam: state.firstTeam }
+        : { mode: 'vote', bans: [], votes: state.votes.map((vote) => ({ ...vote })) };
+  }
+
+  /** (Re)arms the one timer of the map selection: the current ban turn, or the vote window. */
+  private armMapTimer(ms: number): void {
+    if (this.mapTimeout) clearTimeout(this.mapTimeout);
+    const token = ++this.mapTimerToken;
+    this.mapDeadline = Date.now() + ms;
+    this.mapTimeout = setTimeout(() => {
+      this.mapTimeout = null;
+      this.runGuarded('map selection timeout', () => this.handleMapTimeout(token));
+    }, ms);
+  }
+
+  private clearMapTimer(): void {
+    if (this.mapTimeout) clearTimeout(this.mapTimeout);
+    this.mapTimeout = null;
+    this.mapDeadline = null;
+    // Whatever timer callback is still on its way belongs to a turn that is over.
+    this.mapTimerToken++;
+  }
+
+  /** READY_UP -> MAP_SELECTION, synchronously. A ban whose turns all time out at once can end the phase right here. */
+  private beginMapSelection(): void {
+    if (this.readyTimeout) {
+      clearTimeout(this.readyTimeout);
+      this.readyTimeout = null;
+    }
+    const selection = this.options.mapSelection;
+    const pool = this.match.mapPool ?? [];
+
+    this.match.state = MatchState.MAP_SELECTION;
+    if (this.match.mapSelection?.mode === 'vote') {
+      this.mapState = createVoteState(pool);
+      this.syncMapSelection();
+      // Armed before anything is awaited, so that the phase can never be left without its timeout.
+      this.armMapTimer(selection.voteWindowMs);
+    } else {
+      const first = firstBanTeam(selection.firstBan, Math.random, selection.lowerRatedTeam);
+      this.mapState = createBanState(pool, first);
+      this.continueBans();
+    }
+  }
+
+  /**
+   * After the ban state changed (and at the start): ends the phase when one map is left, otherwise starts the turn
+   * of the next team with its timeout. A team without players cannot ban: its turn times out on the spot.
+   * Synchronous.
+   */
+  private continueBans(): void {
+    let state = this.mapState;
+    if (state?.mode !== 'ban') return;
+
+    for (let turn = banTurn(state); turn !== null; turn = banTurn(state)) {
+      const team = turn === 1 ? this.match.teams.team1 : this.match.teams.team2;
+      if (team.length > 0) break;
+      const skipped = applyBanTimeout(state, Math.random, new Date());
+      if (!skipped) break;
+      state = skipped.state;
+    }
+    this.mapState = state;
+    this.syncMapSelection();
+
+    const decided = decidedByBans(state);
+    if (decided !== null) {
+      this.finishMapSelection(decided);
+    } else {
+      this.armMapTimer(this.options.mapSelection.turnTimeoutMs);
+    }
+  }
+
+  /** MAP_SELECTION -> IN_PROGRESS with the map that was decided, synchronously. */
+  private finishMapSelection(map: string): void {
+    this.clearMapTimer();
+    this.match.map = map;
+    this.beginMatch();
+  }
+
+  /** A ban turn or the vote window ran out. Never called directly: through runGuarded, by the timer. */
+  private async handleMapTimeout(token: number): Promise<void> {
+    const state = this.mapState;
+    if (token !== this.mapTimerToken || this.match.state !== MatchState.MAP_SELECTION || !state) return;
+
+    if (state.mode === 'ban') {
+      const timedOut = applyBanTimeout(state, Math.random, new Date());
+      if (!timedOut) return;
+      this.mapState = timedOut.state;
+      this.continueBans();
+      console.log(
+        `Match ${this.match.id}: team ${timedOut.ban.team} did not ban in time, ${timedOut.ban.map} was banned`,
+      );
+    } else {
+      this.finishMapSelection(drawMapFromVotes(state, this.options.mapSelection.voteResolution, Math.random));
+    }
+    await this.reportMapSelection();
+  }
+
+  /** Persists and shows where the map selection stands: still running, or over (then the match start is announced). */
+  private async reportMapSelection(): Promise<void> {
+    if (this.match.state === MatchState.IN_PROGRESS) {
+      await this.announceMatchStart();
+    } else {
+      await this.updateMatch();
+      await this.updateMatchMessage();
+    }
+  }
+
+  /** Persists and announces the start of the map selection - or of the match, if the selection is over already. */
+  private async announceMapSelection(): Promise<void> {
+    if (this.match.state !== MatchState.MAP_SELECTION) {
+      await this.reportMapSelection();
+      return;
+    }
+    const state = this.mapState;
+    const selection = this.options.mapSelection;
+    const turn = state?.mode === 'ban' ? banTurn(state) : null;
+    const content =
+      state?.mode === 'vote'
+        ? '🗺️ **Everyone is ready - now the map!** Vote for the map you want to play with the buttons above. ' +
+          `The vote closes after ${durationText(selection.voteWindowMs)}, or as soon as everyone has voted.`
+        : '🗺️ **Everyone is ready - now the map!** The teams take turns banning a map with the buttons above ' +
+          `until one is left. ${turn !== null ? `**${getTeamName(turn)}** bans first. ` : ''}` +
+          `Every ban has ${durationText(selection.turnTimeoutMs)}.`;
+
+    await this.updateMatch();
+    await this.updateMatchMessage();
+    if (this.match.state !== MatchState.MAP_SELECTION) return;
+    await this.sendToChannel({ content, embeds: [] });
+  }
+
+  /** A click on a map button: a ban (ban mode) or a vote (vote mode) for the map at this position of the pool. */
+  private async handleMapPick(interaction: ButtonInteraction, position: number): Promise<void> {
+    try {
+      const { user } = interaction;
+
+      if (!this.match.players.includes(user.id)) {
+        await interaction.editReply({ content: 'You are not in this match!' });
+        return;
+      }
+
+      const state = this.mapState;
+      if (this.match.state !== MatchState.MAP_SELECTION || !state) {
+        await interaction.editReply({
+          content:
+            this.match.state === MatchState.READY_UP
+              ? 'The map is selected once everyone is ready!'
+              : 'The map selection of this match is over!',
+        });
+        await this.updateMatchMessage();
+        return;
+      }
+
+      const map = state.pool[position];
+      if (map === undefined) {
+        await interaction.editReply({ content: 'That map is not in the pool of this match!' });
+        return;
+      }
+
+      if (state.mode === 'ban') {
+        const team = this.teamOf(user.id);
+        const turn = banTurn(state);
+        if (team === null || turn === null || team !== turn) {
+          await interaction.editReply({
+            content: turn !== null ? `It is ${getTeamName(turn)}'s turn to ban a map!` : 'The map is already decided!',
+          });
+          await this.updateMatchMessage();
+          return;
+        }
+        const banned = applyBan(state, { team, map, by: user.id, at: new Date() });
+        if (!banned.ok) {
+          await interaction.editReply({
+            content:
+              banned.error === 'map_unavailable'
+                ? `**${map}** is already banned!`
+                : banned.error === 'not_your_turn'
+                  ? `It is ${getTeamName(turn)}'s turn to ban a map!`
+                  : 'The map is already decided!',
+          });
+          await this.updateMatchMessage();
+          return;
+        }
+
+        // Decided before anything is awaited: the ban counts, the turn has passed and its timer is replaced (or the
+        // match has started), so neither a second click nor the timeout of this turn can ban for this team again.
+        this.mapState = banned.state;
+        this.continueBans();
+
+        await this.answer(interaction, `You banned **${map}** for ${getTeamName(team)}.`);
+        await this.reportMapSelection();
+        return;
+      }
+
+      const voted = castMapVote(state, user.id, map);
+      if (!voted.ok) {
+        await interaction.editReply({ content: 'That map is not in the pool of this match!' });
+        return;
+      }
+      // Decided before anything is awaited, as above: the last vote closes the selection right here.
+      this.mapState = voted.state;
+      this.syncMapSelection();
+      if (everyoneVoted(voted.state, this.match.players)) {
+        this.finishMapSelection(drawMapFromVotes(voted.state, this.options.mapSelection.voteResolution, Math.random));
+      }
+
+      await this.answer(
+        interaction,
+        !voted.changed
+          ? `You already voted for **${map}**.`
+          : voted.previous !== null
+            ? `You changed your vote to **${map}**.`
+            : `You voted for **${map}**. You can change your vote until the vote closes.`,
+      );
+      await this.reportMapSelection();
+    } catch (error) {
+      console.error('Error handling map pick:', error);
+      try {
+        await interaction.editReply({ content: 'An error occurred while selecting the map.' });
+      } catch {}
+      await this.updateMatchMessage();
+    }
+  }
+
   /** Runs a timer callback so that neither a throw nor a rejection can escape as an unhandled rejection. */
   private runGuarded(what: string, action: () => Promise<void>): void {
     Promise.resolve()
@@ -735,6 +1214,7 @@ export class MatchHandler {
     for (const timer of [this.readyTimeout, this.voteTimeout, this.closeTimeout]) {
       if (timer) clearTimeout(timer);
     }
+    this.clearMapTimer();
     this.readyTimeout = null;
     this.voteTimeout = null;
     this.closeTimeout = null;
@@ -763,15 +1243,19 @@ export class MatchHandler {
 
       this.match.readyPlayers.push(user.id);
 
-      // Decided before anything is awaited: once everyone is ready the match is in progress and the ready timer is
-      // gone, so the timer can never cancel a match "nobody was not ready" for. As long as the state is READY_UP
-      // there is at least one player who is not ready.
+      // Decided before anything is awaited: once everyone is ready the match is in progress (or in its map
+      // selection) and the ready timer is gone, so the timer can never cancel a match "nobody was not ready" for.
+      // As long as the state is READY_UP there is at least one player who is not ready.
       const allReady = this.match.players.every((id) => this.match.readyPlayers.includes(id));
-      if (allReady) this.beginMatch();
+      const selectsMap = allReady && this.needsMapSelection();
+      if (selectsMap) this.beginMapSelection();
+      else if (allReady) this.beginMatch();
 
       await this.answer(interaction, 'You are ready!');
 
-      if (allReady) {
+      if (selectsMap) {
+        await this.announceMapSelection(); // this will update the match and the message
+      } else if (allReady) {
         await this.announceMatchStart(); // this will update the match and the message
       } else {
         await this.updateMatch();
@@ -798,7 +1282,7 @@ export class MatchHandler {
     }
   }
 
-  /** READY_UP -> IN_PROGRESS, synchronously. Follow it with announceMatchStart. */
+  /** READY_UP (or MAP_SELECTION) -> IN_PROGRESS, synchronously. Follow it with announceMatchStart. */
   private beginMatch(): void {
     if (this.readyTimeout) {
       clearTimeout(this.readyTimeout);
@@ -820,6 +1304,15 @@ export class MatchHandler {
     await this.updateMatch();
     await this.updateMatchMessage();
     if (this.match.state !== MatchState.IN_PROGRESS) return;
+    // Only a match whose map was banned or voted has something to announce here.
+    if (this.mapState && this.match.map) {
+      const summary = this.mapSelectionSummary();
+      await this.sendToChannel({
+        content: `🗺️ **The map is ${this.match.map}!**` + (summary ? `\n${summary}` : ''),
+        embeds: [],
+      });
+      if (this.match.state !== MatchState.IN_PROGRESS) return;
+    }
     await this.sendToChannel({ content: '🎮 **Match started!** Good luck and have fun!', embeds: [] });
   }
 
@@ -829,6 +1322,12 @@ export class MatchHandler {
 
       if (!this.match.players.includes(user.id)) {
         await interaction.editReply({ content: 'You are not in this match!' });
+        return;
+      }
+
+      if (this.match.state === MatchState.MAP_SELECTION) {
+        await interaction.editReply({ content: 'The match has not started yet: the map is still being decided!' });
+        await this.updateMatchMessage();
         return;
       }
 
@@ -968,7 +1467,8 @@ export class MatchHandler {
       queueId: this.match.queueId,
       gamemodeId: this.match.gamemodeId,
       winningTeam,
-      map: this.match.map,
+      // A result that was forced before the map was banned or voted still has to name one.
+      map: this.match.map || UNDECIDED_MAP,
       teams: {
         team1: this.match.teams.team1,
         team2: this.match.teams.team2,
@@ -979,6 +1479,10 @@ export class MatchHandler {
       completedAt: new Date(),
       resultSource: source,
       ...this.matchContext(),
+      // Only a match whose map was banned or voted: a queue match with a random map is stored as it always was.
+      ...(this.match.mapSelection
+        ? { mapSelection: { ...this.match.mapSelection, pool: this.match.mapPool ?? [] } }
+        : {}),
     });
 
     let resultSaved = false;
@@ -1120,7 +1624,9 @@ export class MatchHandler {
 
       // Remove MongoDB-specific fields, and the fields the payload never had: an external consumer reads this, so
       // a queue match is sent exactly as it always was. Only a tournament match adds its context and result source.
-      const { _id, __v, resultSource, tournamentId, encounterId, gameNumber, edits, ...cleanedData } = matchResultObj;
+      // The same goes for the map selection: without one (a random map) the payload does not mention it.
+      const { _id, __v, resultSource, tournamentId, encounterId, gameNumber, edits, mapSelection, ...cleanedData } =
+        matchResultObj;
       const isTournamentMatch = tournamentId != null || encounterId != null;
       const tournamentData = Object.fromEntries(
         Object.entries({ resultSource, tournamentId, encounterId, gameNumber }).filter(([, value]) => value != null),
@@ -1129,6 +1635,7 @@ export class MatchHandler {
       const webhookData = {
         ...cleanedData,
         ...(isTournamentMatch ? tournamentData : {}),
+        ...(mapSelection ? { mapSelection } : {}),
         server: isTournamentMatch ? 'tournament' : 'queue',
       };
 
@@ -1398,7 +1905,8 @@ export class MatchHandler {
 
   /**
    * Sets the result directly instead of waiting for the players' votes (admin, tournament council). Possible while
-   * the match is waiting for ready-ups or in progress; returns false, and changes nothing, in any other state.
+   * the match is waiting for ready-ups, selecting its map or in progress; returns false, and changes nothing, in any
+   * other state. A result that comes before the map is decided is stored with the map UNDECIDED_MAP.
    *
    * From there on it is an ordinary completed match: the MatchResult is stored, onMatchResult (ratings) and
    * onMatchEnd are called, and the match closes after the usual delay. The match records `resultSource: 'forced'`.
@@ -1408,7 +1916,11 @@ export class MatchHandler {
     if (winningTeam !== 1 && winningTeam !== 2) {
       throw new Error(`forceResult: winningTeam must be 1 or 2, got ${winningTeam}`);
     }
-    if (this.match.state !== MatchState.READY_UP && this.match.state !== MatchState.IN_PROGRESS) {
+    if (
+      this.match.state !== MatchState.READY_UP &&
+      this.match.state !== MatchState.MAP_SELECTION &&
+      this.match.state !== MatchState.IN_PROGRESS
+    ) {
       console.log(`Cannot force a result for match ${this.match.id} in state ${this.match.state}`);
       return false;
     }
@@ -1435,7 +1947,7 @@ export class MatchHandler {
           .setDescription(`Your match is ready! Click the link above to join the match channel.`)
           .addFields(
             { name: 'Match ID', value: this.match.id.slice(0, 8), inline: true },
-            { name: 'Map', value: this.match.map, inline: true },
+            { name: 'Map', value: this.match.map ?? this.undecidedMapText(), inline: true },
             { name: 'Players', value: `${this.match.players.length} players`, inline: true },
           )
           .setColor(0x00ff00)
@@ -1457,6 +1969,12 @@ export class MatchHandler {
         );
       }
     }
+  }
+
+  /** What stands in for the map (in a DM, in the results channel) while, or because, it was never decided. */
+  private undecidedMapText(): string {
+    if (this.hasEnded() || this.match.state === MatchState.CLOSED) return 'Not decided';
+    return this.match.mapSelection?.mode === 'vote' ? 'Decided by a map vote' : 'Decided by map bans';
   }
 
   private async updatePlayerNotifications(): Promise<void> {
@@ -1553,7 +2071,7 @@ export class MatchHandler {
       .setDescription(statusDescription)
       .addFields(
         { name: 'Match ID', value: this.match.id.slice(0, 8), inline: true },
-        { name: 'Map', value: this.match.map, inline: true },
+        { name: 'Map', value: this.match.map ?? this.undecidedMapText(), inline: true },
         { name: 'Result', value: result, inline: true },
         { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
         { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },

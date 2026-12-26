@@ -721,7 +721,7 @@ describe('in-memory database', () => {
   it('validates on save like mongoose', async () => {
     const { Match, MatchResult } = db.models;
 
-    await expect(new Match(matchFields({ map: undefined })).save()).rejects.toThrow(/`map` is required/);
+    await expect(new Match(matchFields({ queueId: undefined })).save()).rejects.toThrow(/`queueId` is required/);
     await expect(new Match(matchFields({ state: 'bogus' })).save()).rejects.toThrow(/not a valid enum value/);
     await expect(new MatchResult(resultFields({ winningTeam: 3 })).save()).rejects.toThrow(/winningTeam/);
     expect(db.docs('Match')).toEqual([]);

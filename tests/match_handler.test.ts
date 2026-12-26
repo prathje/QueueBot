@@ -1334,6 +1334,14 @@ describe('MatchHandler', () => {
         createVoiceChannels: true,
         onReadyTimeout: 'cancel',
         postCancelledToResultsChannel: false,
+        mapSelection: {
+          mode: 'random',
+          turnTimeoutMs: 30 * 1000,
+          voteWindowMs: 45 * 1000,
+          poolSize: 5,
+          firstBan: 'random',
+          voteResolution: 'weighted',
+        },
       });
     });
 

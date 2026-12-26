@@ -1,3 +1,5 @@
+import type { MapSelectionConfig } from '../services/map_selection';
+
 export interface IPlayer {
   discordId: string;
   username: string;
@@ -41,6 +43,8 @@ export interface IQueue {
   discordChannelId?: string;
   players: string[];
   disabled?: boolean;
+  /** How the map of a match is decided, see QueueConfig.mapSelection. */
+  mapSelection?: Partial<MapSelectionConfig>;
 }
 
 export interface IMatch {
@@ -52,7 +56,11 @@ export interface IMatch {
     team1: string[];
     team2: string[];
   };
-  map: string;
+  /**
+   * The map that is played. Null while it is not decided: a match whose map is banned or voted for (see
+   * `mapSelection`) only gets it at the end of the map-selection phase.
+   */
+  map: string | null;
   state: MatchState;
   discordChannelId: string | null;
   discordVoiceChannel1Id: string | null;
@@ -82,6 +90,47 @@ export interface IMatch {
   tournamentId?: string | null;
   encounterId?: string | null;
   gameNumber?: number | null;
+  /**
+   * The maps the map of this match is selected from by ban or vote. Absent for a match whose map was picked when it
+   * was created ('random' map selection), which is every match stored before the map selection existed.
+   */
+  mapPool?: string[];
+  /** What happened in the map selection so far. Absent like `mapPool`. */
+  mapSelection?: IMatchMapSelection | null;
+}
+
+/** One map taken out of the pool during a map ban. */
+export interface IMapBan {
+  map: string;
+  /** The team the ban counts for. */
+  team: 1 | 2;
+  /** Discord id of who banned; null for an automatic ban. */
+  by: string | null;
+  at: Date;
+  /** True: the team did not ban in time, so a random map was banned for it. */
+  auto: boolean;
+}
+
+/** A player's vote for a map (their last one). */
+export interface IMapVote {
+  player: string;
+  map: string;
+}
+
+/** The map selection of a match as it is stored: on the Match while it runs, and on the MatchResult. */
+export interface IMatchMapSelection {
+  mode: 'ban' | 'vote';
+  /** 'ban': the bans so far, oldest first. */
+  bans: IMapBan[];
+  /** 'vote': the votes so far. */
+  votes: IMapVote[];
+  /** 'ban': the team that had the first ban. Absent until the phase has started. */
+  firstBanTeam?: 1 | 2;
+}
+
+/** What a MatchResult keeps of the map selection: the pool it started with and what the players did. */
+export interface IMatchResultMapSelection extends IMatchMapSelection {
+  pool: string[];
 }
 
 /**
@@ -130,6 +179,8 @@ export interface IMatchResult {
   gameNumber?: number | null;
   /** Corrections made to this result after the fact, oldest first. Absent/empty if it was never corrected. */
   edits?: IMatchResultEdit[];
+  /** The map ban or vote that decided `map`. Absent for a match whose map was picked at random. */
+  mapSelection?: IMatchResultMapSelection;
 }
 
 /** One correction of a stored result (audit trail). */
@@ -163,6 +214,8 @@ export enum MatchState {
   INITIAL = 'initial',
   CREATED = 'created',
   READY_UP = 'ready_up',
+  /** Everyone is ready and the teams ban or vote the map. Only matches with a 'ban' or 'vote' map selection. */
+  MAP_SELECTION = 'map_selection',
   IN_PROGRESS = 'in_progress',
   COMPLETED = 'completed',
   CANCELLED = 'cancelled',
@@ -184,6 +237,11 @@ export interface QueueConfig {
   mapPool: string[];
   playerCount: number;
   matchmakingAlgorithm: string;
+  /**
+   * How the map of a match is decided. Defaults to `{ mode: 'random' }`: the map is picked when the match is
+   * created. What is left out takes its default from DEFAULT_MAP_SELECTION_CONFIG (services/map_selection.ts).
+   */
+  mapSelection?: Partial<MapSelectionConfig>;
 }
 
 export interface GamemodeConfig {

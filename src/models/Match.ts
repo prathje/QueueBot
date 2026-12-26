@@ -15,7 +15,8 @@ const MatchSchema = new Schema<IMatchDocument>(
       team1: [{ type: String, required: true }],
       team2: [{ type: String, required: true }],
     },
-    map: { type: String, required: true },
+    // Null until the map-selection phase has decided it; a match with a 'random' map selection has it from the start.
+    map: { type: String, required: false, default: null },
     state: {
       type: String,
       enum: Object.values(MatchState),
@@ -38,6 +39,36 @@ const MatchSchema = new Schema<IMatchDocument>(
     tournamentId: { type: String, required: false },
     encounterId: { type: String, required: false },
     gameNumber: { type: Number, required: false, min: 1 },
+    // Map selection by ban or vote. Deliberately without a default (`default: undefined` keeps mongoose from adding
+    // an empty array or object): a match whose map was picked at random does not get these fields at all.
+    mapPool: { type: [String], default: undefined },
+    mapSelection: {
+      type: new Schema(
+        {
+          mode: { type: String, enum: ['ban', 'vote'], required: true },
+          bans: [
+            {
+              _id: false,
+              map: { type: String, required: true },
+              team: { type: Number, enum: [1, 2], required: true },
+              by: { type: String, default: null },
+              at: { type: Date, required: true },
+              auto: { type: Boolean, required: true },
+            },
+          ],
+          votes: [
+            {
+              _id: false,
+              player: { type: String, required: true },
+              map: { type: String, required: true },
+            },
+          ],
+          firstBanTeam: { type: Number, enum: [1, 2], required: false },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
   },
   {
     timestamps: true,
