@@ -39,6 +39,10 @@ export interface FakePlayerService {
 
 export function createFakePlayerService(): FakePlayerService {
   const players = new Map<string, IPlayer>();
+  /** Like the real service: who joined a queue first comes first in getPlayersInQueue. */
+  const places = new Map<string, number>();
+  let nextPlace = 1;
+  const placeOf = (discordId: string, queueId: string) => places.get(`${queueId}/${discordId}`) ?? 0;
 
   const seed = (discordId: string, state: Partial<IPlayer> = {}): IPlayer => {
     const player: IPlayer = {
@@ -70,7 +74,10 @@ export function createFakePlayerService(): FakePlayerService {
     }),
     addPlayerToQueue: jest.fn(async (discordId: string, queueId: string) => {
       const player = require_(discordId);
-      if (!player.currentQueues.includes(queueId)) player.currentQueues.push(queueId);
+      if (!player.currentQueues.includes(queueId)) {
+        player.currentQueues.push(queueId);
+        places.set(`${queueId}/${discordId}`, nextPlace++);
+      }
     }),
     removePlayerFromQueue: jest.fn(async (discordId: string, queueId: string) => {
       const player = require_(discordId);
@@ -105,7 +112,10 @@ export function createFakePlayerService(): FakePlayerService {
     ),
     isPlayerInMatch: jest.fn((discordId: string) => !!players.get(discordId)?.currentMatch),
     getPlayersInQueue: jest.fn((queueId: string) =>
-      [...players.values()].filter((player) => player.currentQueues.includes(queueId)).map((p) => p.discordId),
+      [...players.values()]
+        .filter((player) => player.currentQueues.includes(queueId))
+        .map((p) => p.discordId)
+        .sort((a, b) => placeOf(a, queueId) - placeOf(b, queueId)),
     ),
     getQueueBlock: jest.fn((discordId: string, now: number = Date.now()) => {
       const player = players.get(discordId);

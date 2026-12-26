@@ -288,6 +288,115 @@ describe('PlayerService', () => {
       expect(service.getPlayersInQueue('q3')).toEqual([]);
     });
 
+    describe('the order of the players of a queue', () => {
+      const known = async (...ids: string[]) => {
+        for (const id of ids) await service.getOrCreatePlayer(id, id);
+      };
+      const join = async (...ids: string[]) => {
+        for (const id of ids) await service.addPlayerToQueue(id, 'q1');
+      };
+
+      it('is the order of joining, not the order in which the players became known', async () => {
+        await known('p1', 'p2', 'p3', 'p4');
+
+        await join('p3', 'p1', 'p4', 'p2');
+
+        expect(service.getPlayersInQueue('q1')).toEqual(['p3', 'p1', 'p4', 'p2']);
+      });
+
+      it('is kept per queue', async () => {
+        await known('p1', 'p2');
+        await service.addPlayerToQueue('p1', 'q1');
+        await service.addPlayerToQueue('p2', 'q1');
+        await service.addPlayerToQueue('p2', 'q2');
+        await service.addPlayerToQueue('p1', 'q2');
+
+        expect(service.getPlayersInQueue('q1')).toEqual(['p1', 'p2']);
+        expect(service.getPlayersInQueue('q2')).toEqual(['p2', 'p1']);
+      });
+
+      it('puts a player who leaves and joins again at the end', async () => {
+        await known('p1', 'p2', 'p3');
+        await join('p1', 'p2', 'p3');
+
+        await service.removePlayerFromQueue('p1', 'q1');
+        await join('p1');
+
+        expect(service.getPlayersInQueue('q1')).toEqual(['p2', 'p3', 'p1']);
+      });
+
+      it('is not disturbed by what other players do', async () => {
+        await known('p1', 'p2', 'p3', 'p4', 'p5');
+        await join('p1', 'p2', 'p3', 'p4');
+
+        await service.removePlayerFromQueue('p2', 'q1');
+        await service.addPlayerToQueue('p4', 'q2');
+        await service.getOrCreatePlayer('p3', 'renamed');
+        await join('p5', 'p2');
+        await service.onPlayersFoundMatch(['p5'], 'm1');
+
+        expect(service.getPlayersInQueue('q1')).toEqual(['p1', 'p3', 'p4', 'p2']);
+      });
+
+      it('ignores a second join of a player who is already waiting: they keep their place', async () => {
+        await known('p1', 'p2');
+        await join('p1', 'p2');
+
+        await join('p1');
+
+        expect(service.getPlayersInQueue('q1')).toEqual(['p1', 'p2']);
+      });
+
+      it('follows the order in which simultaneous joins were made', async () => {
+        await known('p1', 'p2', 'p3');
+
+        await Promise.all(['p2', 'p3', 'p1'].map((id) => service.addPlayerToQueue(id, 'q1')));
+
+        expect(service.getPlayersInQueue('q1')).toEqual(['p2', 'p3', 'p1']);
+      });
+
+      it('keeps the place of a player whose leave could not be stored', async () => {
+        await known('p1', 'p2', 'p3');
+        await join('p1', 'p2', 'p3');
+        PlayerModel.updateOne.mockRejectedValueOnce(new Error('database unavailable'));
+
+        await expect(service.removePlayerFromQueue('p1', 'q1')).rejects.toThrow('database unavailable');
+
+        expect(service.getPlayersInQueue('q1')).toEqual(['p1', 'p2', 'p3']);
+      });
+
+      it('does not let a join that could not be stored take a place', async () => {
+        await known('p1', 'p2');
+        PlayerModel.updateOne.mockRejectedValueOnce(new Error('database unavailable'));
+        await expect(service.addPlayerToQueue('p1', 'q1')).rejects.toThrow('database unavailable');
+
+        await join('p2', 'p1');
+
+        expect(service.getPlayersInQueue('q1')).toEqual(['p2', 'p1']);
+      });
+
+      it('starts afresh after resetAllPlayers', async () => {
+        await known('p1', 'p2');
+        await join('p1', 'p2');
+
+        await service.resetAllPlayers();
+        await known('p1', 'p2');
+        await join('p2', 'p1');
+
+        expect(service.getPlayersInQueue('q1')).toEqual(['p2', 'p1']);
+      });
+
+      it('puts a player who was loaded already waiting (no join seen) before those who joined', async () => {
+        seedDatabase('old', { currentQueues: ['q1'] });
+        await known('p1');
+        await join('p1');
+
+        await service.getPlayer('old');
+
+        expect(service.getPlayersInQueue('q1')).toEqual(['old', 'p1']);
+      });
+    });
+
     // Current behaviour: the queue lookups are synchronous and only look at the cache.
     it('only knows about queue members that have been loaded into the cache', async () => {
       seedDatabase('p1', { currentQueues: ['q1'] });

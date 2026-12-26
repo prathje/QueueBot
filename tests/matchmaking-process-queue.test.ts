@@ -216,16 +216,16 @@ describe('MatchmakingService.processQueue', () => {
   describe('player selection with more players than needed', () => {
     const waiting = ['p1', 'p2', 'p3', 'p4', 'p5'];
 
-    test('takes the first playerCount players of a shuffle of the queue', async () => {
+    test('takes the players at the head of the queue, whatever the random draw', async () => {
       queued(...waiting);
       const queue = makeQueue({ playerCount: 2 });
 
-      // HIGH: the shuffle is the identity.
+      // HIGH: the shuffle of the selected players is the identity.
       expect((await service.processQueue(queue))!.players).toEqual(['p1', 'p2']);
 
-      // 0: the shuffle rotates left by one, so the head of the queue is left out.
+      // 0: the shuffle rotates the two selected players; the selection itself does not depend on it.
       random.mockReturnValue(0);
-      expect((await service.processQueue(queue))!.players).toEqual(['p2', 'p3']);
+      expect((await service.processQueue(queue))!.players).toEqual(['p2', 'p1']);
     });
 
     test('never selects a player twice and never more than playerCount', async () => {
@@ -242,8 +242,8 @@ describe('MatchmakingService.processQueue', () => {
       }
     });
 
-    // Current rule: selection is random and ignores how long somebody has been waiting.
-    test('selection is random: queue position gives no priority', async () => {
+    // First come, first served: the list PlayerService gives is in the order of joining.
+    test('the players who have waited longest are always selected, the others never', async () => {
       queued(...waiting);
       const next = seededRandom(5);
       random.mockImplementation(() => next());
@@ -255,11 +255,26 @@ describe('MatchmakingService.processQueue', () => {
         match.players.forEach((player) => timesSelected.set(player, timesSelected.get(player)! + 1));
       }
 
-      // Expected 2/5 of the runs each; nobody is always in and nobody is always out.
-      for (const player of waiting) {
-        expect(timesSelected.get(player)).toBeGreaterThan(runs * 0.25);
-        expect(timesSelected.get(player)).toBeLessThan(runs * 0.55);
+      expect(Object.fromEntries(timesSelected)).toEqual({ p1: runs, p2: runs, p3: 0, p4: 0, p5: 0 });
+    });
+
+    test('the order of joining decides who plays, not who plays with whom: the selected players are shuffled', async () => {
+      queued(...waiting);
+      const next = seededRandom(5);
+      random.mockImplementation(() => next());
+
+      const firstTeams = new Set<string>();
+      const orders = new Set<string>();
+      for (let i = 0; i < 100; i++) {
+        const match = (await service.processQueue(makeQueue({ playerCount: 4 })))!;
+        expect([...match.players].sort()).toEqual(['p1', 'p2', 'p3', 'p4']);
+        orders.add(match.players.join());
+        firstTeams.add([...match.teams.team1].sort().join());
       }
+
+      // All six ways to pick p1's side of a 2v2 come up, and many orders of the match's player list.
+      expect(firstTeams.size).toBe(6);
+      expect(orders.size).toBeGreaterThan(12);
     });
 
     test('only the selected players have their rating read for fair teams', async () => {
@@ -282,7 +297,7 @@ describe('MatchmakingService.processQueue', () => {
 
       expect((await service.processQueue(queue))!.teams).toEqual({ team1: ['a', 'b'], team2: ['c', 'd'] });
 
-      // 0: rotated once for the selection and once more for the teams.
+      // 0: rotated once when the selected players are shuffled and once more for the teams.
       random.mockReturnValue(0);
       expect((await service.processQueue(queue))!.teams).toEqual({ team1: ['c', 'd'], team2: ['a', 'b'] });
     });

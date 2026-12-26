@@ -27,6 +27,12 @@ export class PlayerService {
   private queueUpdateCallbacks: Map<string, () => Promise<void>> = new Map();
   /** Per player: the end of the changes that are running or waiting, see changePlayer. */
   private pendingChanges: Map<string, Promise<void>> = new Map();
+  /**
+   * Per queue: the place of every waiting player, a number that only grows (see nextQueuePlace), so a smaller
+   * number joined earlier. In memory only: a restart empties every queue anyway.
+   */
+  private queuePlaces: Map<string, Map<string, number>> = new Map();
+  private nextQueuePlace = 1;
 
   private constructor() {}
 
@@ -183,8 +189,19 @@ export class PlayerService {
     await this.changePlayer(player, (cached) => {
       if (cached.currentQueues.includes(queueId)) return false;
       cached.currentQueues.push(queueId);
+      // Taken here, as part of the change: the place follows the order in which the joins are applied.
+      this.setQueuePlace(queueId, discordId, this.nextQueuePlace++);
       return true;
     });
+  }
+
+  private setQueuePlace(queueId: string, discordId: string, place: number): void {
+    let places = this.queuePlaces.get(queueId);
+    if (!places) {
+      places = new Map();
+      this.queuePlaces.set(queueId, places);
+    }
+    places.set(discordId, place);
   }
 
   async removePlayerFromQueue(discordId: string, queueId: string): Promise<void> {
@@ -373,14 +390,24 @@ export class PlayerService {
     return player ? !!player.currentMatch : false;
   }
 
+  /**
+   * The players waiting in a queue, in the order they joined it: who has waited longest comes first. Leaving and
+   * joining again puts a player at the end; what other players do never changes somebody's place.
+   *
+   * Who is in the queue is read from the players themselves (currentQueues), the places only give the order: a
+   * place that is left over from an earlier stay in the queue is never used, as joining always takes a new one.
+   * A player without a place (loaded from the database already in the queue) counts as having waited longest.
+   */
   getPlayersInQueue(queueId: string): string[] {
-    const playersInQueue: string[] = [];
+    const places = this.queuePlaces.get(queueId);
+    const playersInQueue: Array<{ discordId: string; place: number }> = [];
     for (const [discordId, player] of this.players) {
       if (player.currentQueues.includes(queueId)) {
-        playersInQueue.push(discordId);
+        playersInQueue.push({ discordId, place: places?.get(discordId) ?? 0 });
       }
     }
-    return playersInQueue;
+    // Array.prototype.sort is stable: players without a place keep the order in which they were loaded.
+    return playersInQueue.sort((a, b) => a.place - b.place).map((entry) => entry.discordId);
   }
 
   registerQueueUpdateCallback(queueId: string, callback: () => Promise<void>): void {
@@ -410,6 +437,7 @@ export class PlayerService {
 
       // Clear in-memory cache first
       this.players.clear();
+      this.queuePlaces.clear();
 
       // Clear all player queues and matches in database. The queue penalties (a running block, the count of missed
       // ready-ups) are deliberately left alone: restarting the bot must not be a way out of a ban.

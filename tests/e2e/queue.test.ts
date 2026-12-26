@@ -1,7 +1,7 @@
 import { EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
 import { DEFAULT_GAMEMODE_CONFIGS } from '../../src/bot';
 import { GamemodeConfig } from '../../src/types';
-import { MESSAGE_UPDATE_MS, fields, joinQueue, staleClick } from './helpers';
+import { CLOSE_DELAY_MS, MESSAGE_UPDATE_MS, fields, joinQueue, staleClick, startMatch, vote } from './helpers';
 
 describe('queue', () => {
   let world: World;
@@ -312,6 +312,118 @@ describe('queue', () => {
       expect(reply.acknowledged).toBe(false);
       expect(world.playerDoc(alice)).toBeUndefined();
     });
+  });
+});
+
+/**
+ * Normally a match is made the moment the queue is full, so nobody is left over. More players than a match needs
+ * only wait when making a match failed (here: the database, when the map is picked); then the order matters.
+ */
+describe('first come, first served', () => {
+  let world: World;
+
+  afterEach(() => world.dispose());
+
+  const queuesOf = (player: ScriptedPlayer) => world.playerDoc(player)?.currentQueues;
+
+  it.each([1, 2, 3, 4, 5, 6, 7, 8])('matches the players who joined first (random seed %i)', async (seed) => {
+    world = await World.start({ seed });
+    const duel = world.channel('duel-1v1');
+    const [first, second, third] = world.players('first', 'second', 'third');
+    await first.clickIn(duel, 'Join Queue');
+    world.db.failNext('MatchResult.aggregate');
+    await second.clickIn(duel, 'Join Queue');
+    expect(world.matches()).toEqual([]);
+
+    await third.clickIn(duel, 'Join Queue');
+
+    expect(world.matches()).toHaveLength(1);
+    expect([...world.matches()[0].players].sort()).toEqual([first.id, second.id].sort());
+    expect(queuesOf(third)).toEqual(['duel_1v1']);
+    expect(world.playerDoc(third)?.currentMatch).toBeNull();
+  });
+
+  it('is not disturbed by other players leaving and rejoining: who rejoins goes to the end', async () => {
+    world = await World.start();
+    const queue = world.channel('duel-2v2');
+    const [a, b, c, d, e, f] = world.players('a', 'b', 'c', 'd', 'e', 'f');
+    await joinQueue(queue, [a, b, c]);
+    // Three times the queue is full and no match can be made.
+    for (let i = 0; i < 3; i++) world.db.failNext('MatchResult.aggregate');
+    await joinQueue(queue, [d, e]);
+    await b.clickIn(queue, 'Leave Queue');
+    await b.clickIn(queue, 'Join Queue');
+    expect(world.matches()).toEqual([]);
+
+    await f.clickIn(queue, 'Join Queue');
+
+    // Waiting, in order: a, c, d, e, b, f.
+    expect(world.matches()).toHaveLength(1);
+    expect([...world.matches()[0].players].sort()).toEqual([a.id, c.id, d.id, e.id].sort());
+    expect(queuesOf(b)).toEqual(['duel_2v2']);
+    expect(queuesOf(f)).toEqual(['duel_2v2']);
+  });
+
+  it('goes by the time of joining each queue for a player who waits in two', async () => {
+    world = await World.start();
+    const duel = world.channel('duel-1v1');
+    const queue = world.channel('duel-2v2');
+    const [a, b, c] = world.players('a', 'b', 'c');
+    // b is first in the 1v1 queue although a was there first in the 2v2 queue.
+    await a.clickIn(queue, 'Join Queue');
+    await b.clickIn(duel, 'Join Queue');
+    world.db.failNext('MatchResult.aggregate');
+    await a.clickIn(duel, 'Join Queue');
+    world.db.failNext('MatchResult.aggregate');
+    await a.clickIn(duel, 'Leave Queue');
+    await c.clickIn(duel, 'Join Queue');
+    world.db.failNext('MatchResult.aggregate');
+    await a.clickIn(duel, 'Join Queue');
+
+    await world.player('d').clickIn(queue, 'Join Queue'); // changes nothing in the 1v1 queue
+    await world.player('e').clickIn(duel, 'Join Queue');
+
+    // 1v1 queue, in order: b, c, a, e.
+    expect(world.matches()).toHaveLength(1);
+    expect([...world.matches()[0].players].sort()).toEqual([b.id, c.id].sort());
+    expect(queuesOf(a)).toEqual(['duel_2v2', 'duel_1v1']);
+  });
+
+  it('puts the players who auto-join after a match behind those who were already waiting', async () => {
+    world = await World.start();
+    const queue = world.channel('duel-2v2');
+    const played = await startMatch(world, 'duel-2v2', ['p1', 'p2', 'p3', 'p4']);
+    await vote(played, played.players.slice(0, 3), 'Red Wins');
+    await world.advance(MESSAGE_UPDATE_MS);
+    for (const player of played.players) await player.clickIn(played.channel, 'Auto-join');
+    const [w1, w2] = world.players('w1', 'w2');
+    await joinQueue(queue, [w1, w2]);
+
+    await world.advance(CLOSE_DELAY_MS);
+
+    // The two who were waiting play with the first two of the four who come back; the other two wait.
+    const next = world.matches().find((match) => match.matchId !== played.id)!;
+    expect(next.players).toEqual(expect.arrayContaining([w1.id, w2.id]));
+    const back = played.players.filter((player) => queuesOf(player)?.includes('duel_2v2'));
+    expect(back).toHaveLength(2);
+    expect(world.matches()).toHaveLength(2);
+  });
+
+  it('starts every queue empty after a restart: the order begins anew', async () => {
+    world = await World.start();
+    const duel = world.channel('duel-1v1');
+    const [a, b, c] = world.players('a', 'b', 'c');
+    await a.clickIn(duel, 'Join Queue');
+
+    await world.restartBot();
+    await world.advance(MESSAGE_UPDATE_MS);
+    await b.clickIn(world.channel('duel-1v1'), 'Join Queue');
+    world.db.failNext('MatchResult.aggregate');
+    await c.clickIn(world.channel('duel-1v1'), 'Join Queue');
+    await a.clickIn(world.channel('duel-1v1'), 'Join Queue');
+
+    expect([...world.matches()[0].players].sort()).toEqual([b.id, c.id].sort());
+    expect(queuesOf(a)).toEqual(['duel_1v1']);
   });
 });
 

@@ -66,8 +66,13 @@ export class MatchmakingService {
     return match;
   }
 
+  /**
+   * First come, first served: `playersInQueue` is in the order of joining (see PlayerService.getPlayersInQueue), and
+   * the players who have waited longest get the match. The selected players are then shuffled, so that the order
+   * of joining has no influence on the teams (the team algorithms go by the order of this list).
+   */
   private selectPlayersForMatch(playersInQueue: string[], playerCount: number): string[] {
-    return shuffled(playersInQueue).slice(0, playerCount);
+    return shuffled(playersInQueue.slice(0, playerCount));
   }
 
   private async createTeams(
