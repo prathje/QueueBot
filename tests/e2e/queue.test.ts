@@ -1,5 +1,7 @@
 import { EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
-import { MESSAGE_UPDATE_MS, fields, joinQueue } from './helpers';
+import { DEFAULT_GAMEMODE_CONFIGS } from '../../src/bot';
+import { GamemodeConfig } from '../../src/types';
+import { MESSAGE_UPDATE_MS, fields, joinQueue, staleClick } from './helpers';
 
 describe('queue', () => {
   let world: World;
@@ -318,32 +320,64 @@ describe('queue of a gamemode whose ping role is not "<id>-lfg"', () => {
 
   afterEach(() => world.dispose());
 
-  // BUG (gamemode.ts initializeQueues): the queues are given `${id}-lfg` instead of the configured pingRole, so the
-  // buttons answer "Role not found!" for any other role name (and are shown even with pingRole: null).
-  it.failing('assigns the configured ping role', async () => {
-    world = await World.start({
-      gamemodes: [
+  const arena = (pingRole: string | null): GamemodeConfig[] => [
+    {
+      id: 'arena',
+      pingRole,
+      displayName: 'Arena',
+      queues: [
         {
-          id: 'arena',
-          pingRole: 'arena-pings',
-          displayName: 'Arena',
-          queues: [
-            {
-              id: 'arena_1v1',
-              displayName: 'Arena 1v1',
-              mapPool: ['m'],
-              playerCount: 2,
-              matchmakingAlgorithm: 'random teams',
-            },
-          ],
+          id: 'arena_1v1',
+          displayName: 'Arena 1v1',
+          mapPool: ['m'],
+          playerCount: 2,
+          matchmakingAlgorithm: 'random teams',
         },
       ],
-    });
+    },
+  ];
+
+  it('assigns the configured ping role', async () => {
+    world = await World.start({ gamemodes: arena('arena-pings') });
     const alice = world.player('alice');
 
     const reply = await alice.clickIn(world.channel('arena-1v1'), 'Enable LFG');
 
     expect(reply.content).toBe('🚀 Notifications Enabled!');
     expect(alice.hasRole('arena-pings')).toBe(true);
+    expect(alice.hasRole('arena-lfg')).toBe(false);
+    expect((await alice.clickIn(world.channel('arena-1v1'), 'Disable LFG')).content).toBe('👀 Notifications Disabled!');
+    expect(alice.hasRole('arena-pings')).toBe(false);
+  });
+
+  it('keeps the name "<id>-lfg" for the LFG channel and creates no role of that name', async () => {
+    world = await World.start({ gamemodes: arena('arena-pings') });
+
+    expect(world.channel('arena-lfg', 'Arena')).toBeDefined();
+    expect(world.discord.guild.roles.cache.some((role) => role.name === 'arena-lfg')).toBe(false);
+  });
+
+  it('shows no LFG buttons when the gamemode has no ping role', async () => {
+    world = await World.start({ gamemodes: arena(null) });
+    const queue = world.channel('arena-1v1');
+    const alice = world.player('alice');
+
+    expect(queue.history[0].buttons.map((button) => button.label)).toEqual(['Join Queue', 'Leave Queue']);
+    // The row is rebuilt on every update of the message.
+    await alice.clickIn(queue, 'Join Queue');
+    await world.advance(MESSAGE_UPDATE_MS);
+    expect(queue.history[0].buttons.map((button) => button.label)).toEqual(['Join Queue', 'Leave Queue']);
+    // A crafted click on the button that is not there is answered, and gives no role.
+    const rolesBefore = alice.member!.roles.cache.map((role) => role.name);
+    const reply = await staleClick(world, alice, queue.history[0], 'ping_role_add_arena_1v1');
+    expect(reply.content).toBe('No role defined');
+    expect(alice.member!.roles.cache.map((role) => role.name)).toEqual(rolesBefore);
+    expect(world.discord.guild.roles.cache.some((role) => role.name === 'arena-lfg')).toBe(false);
+  });
+
+  it('does not change production: every default gamemode has the ping role "<id>-lfg"', () => {
+    expect(DEFAULT_GAMEMODE_CONFIGS.map((gamemode) => gamemode.pingRole)).toEqual(
+      DEFAULT_GAMEMODE_CONFIGS.map((gamemode) => `${gamemode.id}-lfg`),
+    );
   });
 });

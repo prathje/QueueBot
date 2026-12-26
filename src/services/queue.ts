@@ -202,12 +202,13 @@ export class Queue {
       .setLabel('😴 Disable LFG')
       .setStyle(ButtonStyle.Secondary);
 
-    return new ActionRowBuilder<ButtonBuilder>().addComponents(
-      joinButton,
-      leaveButton,
-      pingRoleAddButton,
-      pingRoleRemoveButton /*, refreshButton */,
-    );
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(joinButton, leaveButton);
+    // Without a ping role there is nothing the LFG buttons could give or take.
+    if (this.pingRole) {
+      row.addComponents(pingRoleAddButton, pingRoleRemoveButton);
+    }
+    /* row.addComponents(refreshButton); */
+    return row;
   }
 
   private setupInteractionHandlers(): void {

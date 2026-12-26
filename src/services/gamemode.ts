@@ -226,7 +226,8 @@ export class Gamemode {
           this.matchmakingMutex,
           this.resultsChannel,
           this.onMatchResult.bind(this),
-          this.config.id + '-lfg',
+          // The role the LFG buttons give and take. The LFG channel is named `${id}-lfg` whatever the role is called.
+          this.config.pingRole ?? null,
         );
         await queue.initialize();
         this.queues.set(queueConfig.id, queue);
