@@ -1,5 +1,16 @@
 import { EmulatedCommandInteraction, EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
-import { CLOSE_DELAY_MS, MESSAGE_UPDATE_MS, RunningMatch, fields, joinQueue, startMatch, vote } from './helpers';
+import {
+  CLOSE_DELAY_MS,
+  MESSAGE_UPDATE_MS,
+  READY_TIMEOUT_MS,
+  RunningMatch,
+  fields,
+  findMatch,
+  joinQueue,
+  penaltyOf,
+  startMatch,
+  vote,
+} from './helpers';
 
 const FOUR = ['alice', 'bob', 'carol', 'dave'];
 
@@ -26,6 +37,8 @@ describe('slash commands', () => {
       'queue_map_add',
       'queue_map_remove',
       'queue_unban',
+      'match_force_result',
+      'match_cancel',
       'export_matches',
       'export_players',
     ]);
@@ -44,6 +57,8 @@ describe('slash commands', () => {
       await alice.slash('queue_map_add', { in: queue, force: true, options: { map: 'dm_new' } }),
       await alice.slash('queue_map_remove', { in: queue, force: true, options: { map: 'ctf_one' } }),
       await alice.slash('queue_unban', { in: queue, force: true, options: { user: alice.id } }),
+      await alice.slash('match_force_result', { in: queue, force: true, options: { match: 'abcdef12', team: 'red' } }),
+      await alice.slash('match_cancel', { in: queue, force: true, options: { match: 'abcdef12' } }),
       await alice.slash('export_matches', { in: leaderboard, force: true }),
       await alice.slash('export_players', { in: leaderboard, force: true }),
     ];
@@ -119,6 +134,263 @@ describe('slash commands', () => {
       expect(reply.errors).toEqual([]);
       expect(reply.acknowledged).toBe(false);
       expect(world.logs.error.join('\n')).toContain('Could not tell the user that the slash command failed');
+    });
+  });
+
+  describe('match_force_result / match_cancel', () => {
+    const NO_PENALTY = { misses: 0, blockedUntil: null, reason: null, lastMissAt: null };
+    let match: RunningMatch;
+    let short: string;
+
+    beforeEach(async () => {
+      match = await startMatch(world, 'duel-2v2', FOUR);
+      short = match.id.slice(0, 8);
+    });
+
+    describe('match_force_result', () => {
+      it('sets the result of a running match: stored, rated and announced like a voted one', async () => {
+        const reply = await admin.slash('match_force_result', {
+          in: leaderboard,
+          options: { match: short, team: 'blue' },
+        });
+
+        expect(reply.content).toBe(
+          `Match \`${short}\` (Duel 2v2): the result has been set, **Blue** wins. The players were told in the match channel.`,
+        );
+        expect(reply.ephemeral).toBe(true);
+        expect(match.doc()).toMatchObject({
+          state: 'completed',
+          outcome: 'completed',
+          winningTeam: 2,
+          resultSource: 'forced',
+        });
+        expect(world.results()).toHaveLength(1);
+        expect(world.results()[0]).toMatchObject({ matchId: match.id, winningTeam: 2, resultSource: 'forced' });
+        expect(world.ratings()).toHaveLength(4);
+        expect(match.channel.latest?.content).toBe('🏆 **Match result set by an administrator:** Blue wins!');
+        expect(world.channel('duel-results').history).toHaveLength(1);
+
+        await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
+        expect(match.doc().state).toBe('closed');
+        for (const player of match.players) {
+          expect(penaltyOf(world, player)).toEqual(NO_PENALTY);
+          expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
+        }
+        expect(world.logs.error).toEqual([]);
+      });
+
+      it('shows the reason to the players', async () => {
+        await admin.slash('match_force_result', {
+          in: queue,
+          options: { match: short, team: 'red', reason: 'Blue left the server' },
+        });
+
+        expect(match.channel.latest?.content).toBe(
+          '🏆 **Match result set by an administrator:** Red wins!\nReason: Blue left the server',
+        );
+        expect(match.doc()).toMatchObject({ winningTeam: 1 });
+      });
+
+      it.each([
+        ['the full id', (id: string) => id],
+        ['the full id in upper case', (id: string) => id.toUpperCase()],
+        ['the name of the match channel', (id: string) => `match-${id.slice(0, 8)}`],
+        ['the short id with blanks around it', (id: string) => `  ${id.slice(0, 8)} `],
+      ])('accepts %s', async (_name, form) => {
+        const reply = await admin.slash('match_force_result', {
+          in: queue,
+          options: { match: form(match.id), team: 'red' },
+        });
+
+        expect(reply.content).toContain('the result has been set');
+        expect(match.doc()).toMatchObject({ outcome: 'completed', winningTeam: 1 });
+      });
+
+      it('works while the match still waits for ready-ups, and nobody is penalised for not being ready', async () => {
+        const waiting = await findMatch(world, 'duel-1v1', ['erin', 'frank']);
+
+        const reply = await admin.slash('match_force_result', {
+          in: queue,
+          options: { match: waiting.id.slice(0, 8), team: 'red' },
+        });
+        await world.advance(READY_TIMEOUT_MS + CLOSE_DELAY_MS);
+
+        expect(reply.content).toContain('(Duel 1v1): the result has been set, **Red** wins');
+        expect(waiting.doc()).toMatchObject({ state: 'closed', outcome: 'completed', winningTeam: 1 });
+        for (const player of waiting.players) expect(penaltyOf(world, player)).toEqual(NO_PENALTY);
+        // The other match is untouched.
+        expect(match.doc().state).toBe('in_progress');
+      });
+
+      it('does not change a match that is already decided', async () => {
+        await vote(match, [match.red[0], match.red[1], match.blue[0]], 'Red Wins');
+
+        const reply = await admin.slash('match_force_result', { in: queue, options: { match: short, team: 'blue' } });
+
+        expect(reply.content).toBe(`Match \`${short}\` (Duel 2v2) is already over (completed); nothing was changed.`);
+        expect(world.results()).toHaveLength(1);
+        expect(world.results()[0]).toMatchObject({ winningTeam: 1, resultSource: 'votes' });
+      });
+    });
+
+    describe('match_cancel', () => {
+      it('cancels and closes a running match at once, without result, cooldown or penalty', async () => {
+        const reply = await admin.slash('match_cancel', { in: leaderboard, options: { match: short } });
+
+        expect(reply.content).toBe(
+          `Match \`${short}\` (Duel 2v2) has been cancelled and closed. Its players can queue again right away.`,
+        );
+        expect(reply.ephemeral).toBe(true);
+        expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'cancelled', discordChannelId: null });
+        expect(match.channel.deleted).toBe(true);
+        expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+        expect(world.results()).toEqual([]);
+        expect(world.ratings()).toEqual([]);
+        expect(world.channel('duel-results').history).toEqual([]);
+        for (const player of match.players) {
+          expect(penaltyOf(world, player)).toEqual(NO_PENALTY);
+          expect(player.dms()[0].embed?.title).toBe('Match Cancelled ❌');
+          expect((await player.clickIn(queue, 'Join Queue')).content).toBe('You joined the Duel 2v2 queue!');
+        }
+        expect(world.logs.error).toEqual([]);
+      });
+
+      it('says in the match channel that an administrator cancelled it, with the reason', async () => {
+        const gate = world.discord.pause('channel.delete');
+
+        const pending = admin.trySlash('match_cancel', {
+          in: queue,
+          options: { match: short, reason: 'Server is down' },
+        });
+        await gate.reached;
+        const said = match.channel.latest;
+        gate.release();
+        await pending;
+
+        expect(said?.content).toBe('❌ **Match force cancelled:** Server is down');
+        expect(said?.embed?.description).toBe(
+          'This match was cancelled by an administrator. You can join queues once this match closes.',
+        );
+      });
+
+      it('cancels a match that still waits for ready-ups without banning those who were not ready', async () => {
+        const waiting = await findMatch(world, 'duel-1v1', ['erin', 'frank']);
+        await waiting.players[0].clickIn(waiting.channel, 'Ready Up!');
+
+        await admin.slash('match_cancel', { in: queue, options: { match: waiting.id } });
+        await world.advance(READY_TIMEOUT_MS + CLOSE_DELAY_MS);
+
+        expect(waiting.doc()).toMatchObject({ state: 'closed', outcome: 'cancelled' });
+        for (const player of waiting.players) {
+          expect(penaltyOf(world, player)).toEqual(NO_PENALTY);
+          expect(world.playerDoc(player)?.currentQueues).toEqual([]);
+        }
+      });
+
+      it('leaves the outcome of a match that is already decided', async () => {
+        await vote(match, [match.red[0], match.red[1], match.blue[0]], 'Red Wins');
+
+        const reply = await admin.slash('match_cancel', { in: queue, options: { match: short } });
+
+        expect(reply.content).toBe(`Match \`${short}\` (Duel 2v2) is already over (completed); nothing was changed.`);
+        expect(match.doc()).toMatchObject({ state: 'completed', outcome: 'completed', winningTeam: 1 });
+        expect(match.channel.deleted).toBe(false);
+      });
+    });
+
+    describe.each([
+      ['match_force_result', { team: 'red' }],
+      ['match_cancel', {}],
+    ])('%s', (command, extra) => {
+      const run = (id: string) => admin.slash(command, { in: queue, options: { match: id, ...extra } });
+
+      it('refuses an id that no running match has', async () => {
+        const reply = await run('0123abcd');
+
+        expect(reply.content).toBe(
+          'There is no running match with the id `0123abcd`. It may be over already, or the id is wrong.',
+        );
+        expect(reply.ephemeral).toBe(true);
+        expect(match.doc().state).toBe('in_progress');
+      });
+
+      it('refuses a match that is closed', async () => {
+        await vote(match, [match.red[0], match.red[1], match.blue[0]], 'Red Wins');
+        await world.advance(CLOSE_DELAY_MS);
+
+        const reply = await run(match.id);
+
+        expect(reply.content).toBe(
+          `There is no running match with the id \`${match.id}\`. It may be over already, or the id is wrong.`,
+        );
+        expect(world.results()).toHaveLength(1);
+        expect(world.results()[0]).toMatchObject({ winningTeam: 1 });
+      });
+
+      it('refuses something that is not a match id, instead of guessing from a few characters', async () => {
+        for (const input of [short.slice(0, 7), short.slice(0, 1), '   ', 'match-']) {
+          const reply = await run(input);
+          expect(reply.content).toContain('is not a match id');
+        }
+        expect(match.doc().state).toBe('in_progress');
+      });
+
+      it('is refused for a non-admin even when Discord delivers it', async () => {
+        const reply = await match.players[0].slash(command, {
+          in: queue,
+          force: true,
+          options: { match: match.id, ...extra },
+        });
+
+        expect(reply.content).toBe('You need to be an administrator to use this command.');
+        expect(match.doc()).toMatchObject({ state: 'in_progress', outcome: null });
+      });
+
+      it('reports a failure instead of leaving the admin with a spinner', async () => {
+        const handler = world
+          .bot!.getGamemodes()[0]
+          .getAllQueues()
+          .flatMap((q) => q.getActiveMatches())[0];
+        jest
+          .spyOn(handler, command === 'match_cancel' ? 'forceCancel' : 'forceResult')
+          .mockRejectedValueOnce(new Error('broken'));
+
+        const reply = await run(short);
+
+        expect(reply.content).toBe('An error occurred while executing the command.');
+        expect(reply.thinking).toBe(false);
+      });
+    });
+
+    it('finds the match in whatever gamemode it runs', async () => {
+      await world.dispose();
+      const mode = (id: string, name: string) => ({
+        id,
+        pingRole: null,
+        displayName: name,
+        queues: [
+          {
+            id: `${id}_1v1`,
+            displayName: `${name} 1v1`,
+            mapPool: ['m'],
+            playerCount: 2,
+            matchmakingAlgorithm: 'random teams',
+          },
+        ],
+      });
+      world = await World.start({ gamemodes: [mode('alpha', 'Alpha'), mode('beta', 'Beta')] });
+      admin = world.admin();
+      const inAlpha = await startMatch(world, 'alpha-1v1', ['a1', 'a2']);
+      const inBeta = await startMatch(world, 'beta-1v1', ['b1', 'b2']);
+
+      const reply = await admin.slash('match_cancel', {
+        in: world.channel('alpha-1v1'),
+        options: { match: inBeta.id.slice(0, 8) },
+      });
+
+      expect(reply.content).toContain('(Beta 1v1) has been cancelled');
+      expect(inBeta.doc().outcome).toBe('cancelled');
+      expect(inAlpha.doc().state).toBe('in_progress');
     });
   });
 

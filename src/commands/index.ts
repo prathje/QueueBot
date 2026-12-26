@@ -49,5 +49,40 @@ export const commands = [
     .addUserOption((option) => option.setName('user').setDescription('The player to unban').setRequired(true))
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
+  new SlashCommandBuilder()
+    .setName('match_force_result')
+    .setDescription('Set the result of a running queue match (Admin only)')
+    .addStringOption((option) =>
+      option
+        .setName('match')
+        .setDescription('The match id: the 8 characters in the name of the match channel, or the full id')
+        .setRequired(true),
+    )
+    .addStringOption((option) =>
+      option
+        .setName('team')
+        .setDescription('The team that won')
+        .setRequired(true)
+        .addChoices({ name: 'Red', value: 'red' }, { name: 'Blue', value: 'blue' }),
+    )
+    .addStringOption((option) =>
+      option.setName('reason').setDescription('Shown to the players in the match channel').setRequired(false),
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName('match_cancel')
+    .setDescription('Cancel a running queue match without a result (Admin only)')
+    .addStringOption((option) =>
+      option
+        .setName('match')
+        .setDescription('The match id: the 8 characters in the name of the match channel, or the full id')
+        .setRequired(true),
+    )
+    .addStringOption((option) =>
+      option.setName('reason').setDescription('Shown to the players in the match channel').setRequired(false),
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
   ...exportCommands,
 ];

@@ -45,6 +45,8 @@ Besides the players' votes there are two ways to end a match from the outside:
 - `forceResult(winningTeam, reason?)`: sets the winner while the match is in `ready_up` or `in_progress` (returns false otherwise). From there on it is an ordinary completed match (result stored, ratings updated, closed after `closeDelayMs`).
 - `forceCancel(reason?)`: cancels the match and closes it right away. A match that is already decided keeps its outcome and is only closed early. If the end of the match is still being reported (result being saved, `onMatchResult` running), that is finished first, in the callback order above; the returned promise resolves once the match is closed.
 
+Administrators reach both through slash commands that work in any channel: `/match_force_result match:<id> team:<Red|Blue> [reason]` and `/match_cancel match:<id> [reason]`. The id is the 8 characters of the match channel name (`match-xxxxxxxx`) or the full id; the match is looked up among the live matches of all gamemodes, and a match that is unknown or already decided is refused.
+
 What is stored on the `Match` document when it ends, and kept when the state moves on to `closed`:
 - `outcome`: `completed` | `cancelled` (null while undecided)
 - `winningTeam`: 1 | 2 (completed matches only)

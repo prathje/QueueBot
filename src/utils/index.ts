@@ -54,3 +54,15 @@ export function generateCombinations<T>(array: T[], size: number): T[][] {
 
   return [...withFirst, ...withoutFirst];
 }
+
+/**
+ * What an admin typed as a match id, in the form ids are compared in: without surrounding blanks or backticks, in
+ * lower case, and without the `match-` (or `#match-`) of a channel name that was copied whole.
+ */
+export function normaliseMatchIdInput(input: string): string {
+  return input
+    .trim()
+    .replace(/`/g, '')
+    .toLowerCase()
+    .replace(/^#?match-/, '');
+}

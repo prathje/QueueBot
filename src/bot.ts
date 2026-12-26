@@ -1,4 +1,11 @@
-import { Client, GatewayIntentBits, Guild, ChatInputCommandInteraction, PermissionFlagsBits } from 'discord.js';
+import {
+  Client,
+  GatewayIntentBits,
+  Guild,
+  ChatInputCommandInteraction,
+  MessageFlags,
+  PermissionFlagsBits,
+} from 'discord.js';
 import { config, validateEnvironment } from './config/environment';
 import { connectToDatabase } from './config/database';
 import { Gamemode } from './services/gamemode';
@@ -10,6 +17,13 @@ import { commands } from './commands';
 import { handleExportCommand } from './commands/export';
 import { MatchmakingAlgorithm } from './services/matchmaking';
 import { PlayerService } from './services/players';
+import { MatchHandler } from './services/match_handler';
+import { Queue } from './services/queue';
+import { MatchState, getTeamName } from './types';
+import { normaliseMatchIdInput } from './utils';
+
+/** The part of a match id that the name of its channel shows (`match-<these characters>`). */
+const SHORT_MATCH_ID_LENGTH = 8;
 
 /** The commands that are deployed for administrators only (default_member_permissions): all of them so far. */
 const ADMIN_COMMAND_NAMES: ReadonlySet<string> = new Set(
@@ -346,6 +360,12 @@ export class QueueBot {
         return;
       }
 
+      // Not tied to a channel either: the match is found by its id, in whatever gamemode it runs.
+      if (commandName === 'match_force_result' || commandName === 'match_cancel') {
+        await this.handleMatchCommand(interaction);
+        return;
+      }
+
       // Not tied to a queue or gamemode: a queue ban applies to all of them.
       if (commandName === 'queue_unban') {
         const user = interaction.options.getUser('user', true);
@@ -450,6 +470,106 @@ export class QueueBot {
       console.error('Error handling slash command:', error);
       await this.answerFailedCommand(interaction);
     }
+  }
+
+  /**
+   * The live queue matches (not yet closed) whose id is `input` or, for an input of at least the 8 characters that
+   * the channel name shows, starts with it.
+   */
+  private findLiveMatches(input: string): Array<{ handler: MatchHandler; queue: Queue }> {
+    const wanted = normaliseMatchIdInput(input);
+    if (wanted.length < SHORT_MATCH_ID_LENGTH) return [];
+
+    const found: Array<{ handler: MatchHandler; queue: Queue }> = [];
+    for (const gamemode of this.gamemodes.values()) {
+      for (const queue of gamemode.getAllQueues()) {
+        for (const handler of queue.getActiveMatches()) {
+          if (handler.getId().toLowerCase().startsWith(wanted)) found.push({ handler, queue });
+        }
+      }
+    }
+    return found;
+  }
+
+  /**
+   * /match_force_result and /match_cancel: an administrator decides a running queue match, through
+   * MatchHandler.forceResult / forceCancel (which tell the players in the match channel). A forced result is an
+   * ordinary completed match (ratings included); a forced cancel carries no queue cooldown or penalty.
+   */
+  private async handleMatchCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+    // The result is stored and the ratings are updated before the answer: that can take more than three seconds.
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+    const input = interaction.options.getString('match', true);
+    const reason = interaction.options.getString('reason')?.trim() || undefined;
+    const shown = normaliseMatchIdInput(input).slice(0, 64) || input.trim().slice(0, 64);
+
+    if (normaliseMatchIdInput(input).length < SHORT_MATCH_ID_LENGTH) {
+      await interaction.editReply({
+        content:
+          `\`${shown}\` is not a match id. Use the ${SHORT_MATCH_ID_LENGTH} characters in the name of the match ` +
+          'channel (`match-xxxxxxxx`) or the full id.',
+      });
+      return;
+    }
+
+    const found = this.findLiveMatches(input);
+    if (found.length === 0) {
+      await interaction.editReply({
+        content: `There is no running match with the id \`${shown}\`. It may be over already, or the id is wrong.`,
+      });
+      return;
+    }
+    if (found.length > 1) {
+      await interaction.editReply({
+        content: `\`${shown}\` fits ${found.length} running matches. Please use the full match id.`,
+      });
+      return;
+    }
+
+    const { handler, queue } = found[0];
+    const shortId = handler.getId().slice(0, SHORT_MATCH_ID_LENGTH);
+    const label = `Match \`${shortId}\` (${queue.getDisplayName()})`;
+    const state = handler.getState();
+    if (state !== MatchState.READY_UP && state !== MatchState.IN_PROGRESS) {
+      const outcome = handler.getMatch().outcome;
+      await interaction.editReply({
+        content:
+          state === MatchState.COMPLETED || state === MatchState.CANCELLED || state === MatchState.CLOSED
+            ? `${label} is already over (${outcome ?? state}); nothing was changed.`
+            : `${label} is still being set up; try again in a moment.`,
+      });
+      return;
+    }
+
+    if (interaction.commandName === 'match_force_result') {
+      const winningTeam = interaction.options.getString('team', true) === 'red' ? 1 : 2;
+      console.log(
+        `/match_force_result by ${interaction.user.id}: match ${handler.getId()}, team ${winningTeam}` +
+          (reason ? `, reason: ${reason}` : ''),
+      );
+      const forced = await handler.forceResult(winningTeam, reason);
+      await interaction.editReply({
+        content: forced
+          ? `${label}: the result has been set, **${getTeamName(winningTeam)}** wins. The players were told in ` +
+            'the match channel.'
+          : `${label} is already over; nothing was changed.`,
+      });
+      return;
+    }
+
+    console.log(
+      `/match_cancel by ${interaction.user.id}: match ${handler.getId()}` + (reason ? `, reason: ${reason}` : ''),
+    );
+    await handler.forceCancel(reason ?? 'Cancelled by an administrator');
+    // Another end of the match may have got in first (the deciding vote, a timeout): then that outcome stands.
+    const outcome = handler.getMatch().outcome;
+    await interaction.editReply({
+      content:
+        outcome === 'cancelled'
+          ? `${label} has been cancelled and closed. Its players can queue again right away.`
+          : `${label} was already over (${outcome ?? 'closed'}); it has only been closed.`,
+    });
   }
 
   /**

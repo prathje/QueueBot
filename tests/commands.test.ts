@@ -24,6 +24,8 @@ describe('slash command definitions', () => {
       'queue_map_add',
       'queue_map_remove',
       'queue_unban',
+      'match_force_result',
+      'match_cancel',
       'export_matches',
       'export_players',
     ]);
@@ -60,6 +62,40 @@ describe('slash command definitions', () => {
     expect(definition('queue_unban').options).toEqual([
       expect.objectContaining({ name: 'user', type: ApplicationCommandOptionType.User, required: true }),
     ]);
+  });
+
+  describe('match_force_result and match_cancel', () => {
+    const shape = (name: string) =>
+      (definition(name).options as any[]).map((option) => ({
+        name: option.name,
+        type: option.type,
+        required: option.required ?? false,
+        choices: (option.choices ?? []).map((choice: { name: string; value: string }) => [choice.name, choice.value]),
+      }));
+    const text = (name: string, required: boolean) => ({
+      name,
+      type: ApplicationCommandOptionType.String,
+      required,
+      choices: [],
+    });
+
+    test('match_force_result takes a match id, the winning team (Red or Blue) and an optional reason', () => {
+      expect(shape('match_force_result')).toEqual([
+        text('match', true),
+        {
+          ...text('team', true),
+          choices: [
+            ['Red', 'red'],
+            ['Blue', 'blue'],
+          ],
+        },
+        text('reason', false),
+      ]);
+    });
+
+    test('match_cancel takes a match id and an optional reason', () => {
+      expect(shape('match_cancel')).toEqual([text('match', true), text('reason', false)]);
+    });
   });
 
   test.each(['queue_map_add', 'queue_map_remove'])('%s takes one required free-text option "map"', (name) => {

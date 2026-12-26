@@ -1,4 +1,4 @@
-import { generateCombinations, randomElement, shuffle, shuffled } from '../src/utils';
+import { generateCombinations, normaliseMatchIdInput, randomElement, shuffle, shuffled } from '../src/utils';
 
 describe('utils', () => {
   let random: jest.SpyInstance;
@@ -200,6 +200,31 @@ describe('utils', () => {
       generateCombinations(input, 2);
 
       expect(input).toEqual([1, 2, 3]);
+    });
+  });
+
+  describe('normaliseMatchIdInput', () => {
+    const FULL = '3f2a9c1e-7b4d-4e2a-9f1c-0a1b2c3d4e5f';
+
+    test('leaves a full id and a short id as they are', () => {
+      expect(normaliseMatchIdInput(FULL)).toBe(FULL);
+      expect(normaliseMatchIdInput('3f2a9c1e')).toBe('3f2a9c1e');
+    });
+
+    test('ignores case, surrounding blanks and backticks', () => {
+      expect(normaliseMatchIdInput('  3F2A9C1E ')).toBe('3f2a9c1e');
+      expect(normaliseMatchIdInput('`3f2a9c1e`')).toBe('3f2a9c1e');
+    });
+
+    test('accepts the name of the match channel, with or without the #', () => {
+      expect(normaliseMatchIdInput('match-3f2a9c1e')).toBe('3f2a9c1e');
+      expect(normaliseMatchIdInput('#match-3f2a9c1e')).toBe('3f2a9c1e');
+      expect(normaliseMatchIdInput(' #Match-3F2A9C1E')).toBe('3f2a9c1e');
+    });
+
+    test('gives an empty string for nothing', () => {
+      expect(normaliseMatchIdInput('   ')).toBe('');
+      expect(normaliseMatchIdInput('match-')).toBe('');
     });
   });
 });
