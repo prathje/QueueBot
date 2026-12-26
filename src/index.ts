@@ -54,6 +54,11 @@ class QueueBot {
       console.error('Discord client error:', error);
     });
 
+    // Last resort: log a promise rejection that nobody handled instead of letting it take the process down.
+    process.on('unhandledRejection', (reason) => {
+      console.error('Unhandled promise rejection:', reason);
+    });
+
     process.on('SIGINT', async () => {
       console.log('Received SIGINT, shutting down gracefully...');
       await this.shutdown();

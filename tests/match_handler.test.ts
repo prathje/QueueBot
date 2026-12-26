@@ -875,10 +875,9 @@ describe('MatchHandler', () => {
     });
   });
 
-  describe('known bugs (desired behaviour, failing today)', () => {
-    // BUG: handleReady has no state check. Between the ready timeout and the close 10 seconds later, the last
-    // missing Ready click restarts the cancelled match.
-    it.failing('does not start a match from a Ready click that arrives after the ready timeout', async () => {
+  describe('state guards', () => {
+    // Between the ready timeout and the close 10 seconds later the Ready button may still be clicked.
+    it('does not start a match from a Ready click that arrives after the ready timeout', async () => {
       const t = await setup(2);
       await t.click('ready', 'p1');
       await advanceTime(READY_TIMEOUT);
@@ -888,15 +887,102 @@ describe('MatchHandler', () => {
 
       expect(t.handler.getState()).toBe(MatchState.CANCELLED);
       expect(t.match.startedAt).toBeNull();
+      expect(t.match.readyPlayers).toEqual(['p1']);
       await advanceTime(CLOSE_DELAY);
       expect(t.handler.getState()).toBe(MatchState.CLOSED);
       expect(t.onMatchClose).toHaveBeenCalledTimes(1);
     });
 
-    // BUG: cancelMatch runs unguarded inside the timer callback. If the cancellation notice cannot be sent, the
-    // rejection is unhandled and the close is never scheduled: the match stays CANCELLED forever and its players
-    // stay locked in it.
-    it.failing('closes the match when the channel cannot be written to as the ready timeout fires', async () => {
+    it('does not count Ready clicks once the match is in progress or completed', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      const startedAt = t.match.startedAt;
+
+      await t.click('ready', 'p1');
+      expect(t.match.readyPlayers).toEqual(['p1', 'p2']);
+      expect(t.match.startedAt).toBe(startedAt);
+
+      await t.vote([
+        ['p1', 'team1'],
+        ['p2', 'team1'],
+      ]);
+      const late = await t.click('ready', 'p1');
+
+      expect(t.handler.getState()).toBe(MatchState.COMPLETED);
+      expect(late.editReply).toHaveBeenCalledTimes(1);
+    });
+
+    it('only registers players for auto-join once the match has ended', async () => {
+      const t = await setup(2);
+
+      const duringReadyUp = await t.click('autojoin_queue', 'p1');
+      await t.readyAll();
+      const duringMatch = await t.click('autojoin_queue', 'p2');
+      expect(duringReadyUp.editReply).toHaveBeenCalledTimes(1);
+      expect(duringMatch.editReply).toHaveBeenCalledTimes(1);
+
+      await t.vote([
+        ['p1', 'cancel'],
+        ['p2', 'cancel'],
+      ]);
+      await advanceTime(CLOSE_DELAY);
+
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(t.onPlayersJoinQueue).not.toHaveBeenCalled();
+    });
+
+    it('forceCancel keeps the outcome of a completed match and only closes it early', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      await t.vote([
+        ['p1', 'team1'],
+        ['p2', 'team1'],
+      ]);
+      const messagesBefore = t.textChannel.sentMessages.length;
+
+      await t.handler.forceCancel('shutdown');
+
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(persistedStates()).toEqual([
+        MatchState.CREATED,
+        MatchState.READY_UP,
+        MatchState.IN_PROGRESS,
+        MatchState.COMPLETED,
+        MatchState.CLOSED,
+      ]);
+      expect(t.textChannel.sentMessages).toHaveLength(messagesBefore);
+      expect(t.callbacks).toEqual(['result', 'close']);
+
+      await advanceTime(CLOSE_DELAY);
+      expect(t.onMatchClose).toHaveBeenCalledTimes(1);
+      expect(t.textChannel.delete).toHaveBeenCalledTimes(1);
+    });
+
+    it('forceCancel on a closed match does nothing', async () => {
+      const t = await setup(2);
+      await t.handler.forceCancel();
+      const updates = MatchModel.updateOne.mock.calls.length;
+
+      await t.handler.forceCancel();
+
+      expect(MatchModel.updateOne.mock.calls).toHaveLength(updates);
+      expect(t.onMatchClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('closes once when forceCancel is called twice at the same moment', async () => {
+      const t = await setup(2);
+
+      await Promise.all([t.handler.forceCancel(), t.handler.forceCancel()]);
+
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(t.onMatchClose).toHaveBeenCalledTimes(1);
+      expect(t.textChannel.delete).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('failing Discord and database calls', () => {
+    // captureTimerRejections turns a rejection that escapes a timer callback into an ordinary assertion failure.
+    it('closes the match when the channel cannot be written to as the ready timeout fires', async () => {
       const unhandledRejections = captureTimerRejections();
       const t = await setup(2);
       failAlways(t.textChannel.send, new Error('Missing Access'));
@@ -910,10 +996,7 @@ describe('MatchHandler', () => {
       expect(currentMatches(t.players)).toEqual([null, null]);
     });
 
-    // BUG: closeMatch runs unguarded inside the timer callback and clears the players outside of its try block.
-    // If that throws for one player, the rejection is unhandled, the remaining players are not cleared, the
-    // channels stay and the queue is never told that the match is over.
-    it.failing('finishes closing the match when clearing one player fails', async () => {
+    it('finishes closing the match when clearing one player fails', async () => {
       const unhandledRejections = captureTimerRejections();
       const t = await setup(2);
       failOnce(playerService.setPlayerMatch, new Error('Player not found'));
@@ -928,6 +1011,102 @@ describe('MatchHandler', () => {
       expect(playerService.get('p2')?.currentMatch).toBeNull();
     });
 
+    it('closes the match when the channel cannot be written to as the vote timeout fires', async () => {
+      const unhandledRejections = captureTimerRejections();
+      const t = await setup(2);
+      await t.readyAll();
+      failAlways(t.textChannel.send, new Error('Unknown Channel'));
+
+      await advanceTime(VOTE_TIMEOUT);
+      expect(t.handler.getState()).toBe(MatchState.CANCELLED);
+      await advanceTime(CLOSE_DELAY);
+
+      expect(unhandledRejections).toEqual([]);
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(t.onMatchClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('still times out a match whose start could not be announced', async () => {
+      const t = await setup(2);
+      await t.click('ready', 'p1');
+      failAlways(t.textChannel.send, new Error('Unknown Channel'));
+      await t.click('ready', 'p2');
+      expect(t.handler.getState()).toBe(MatchState.IN_PROGRESS);
+
+      await advanceTime(VOTE_TIMEOUT + CLOSE_DELAY);
+
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(currentMatches(t.players)).toEqual([null, null]);
+    });
+
+    it('closes a completed match whose result could not be announced', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      failAlways(t.textChannel.send, new Error('Unknown Channel'));
+      failAlways(t.resultsChannel.send, new Error('Unknown Channel'));
+
+      await t.vote([
+        ['p1', 'team1'],
+        ['p2', 'team1'],
+      ]);
+      expect(t.handler.getState()).toBe(MatchState.COMPLETED);
+      expect(t.onMatchResult).toHaveBeenCalledTimes(1);
+      await advanceTime(CLOSE_DELAY);
+
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(t.callbacks).toEqual(['result', 'close']);
+    });
+
+    it('releases the players, deletes the other channels and tells the queue when a channel cannot be deleted', async () => {
+      const unhandledRejections = captureTimerRejections();
+      const t = await setup(4);
+      failAlways(t.textChannel.delete, new Error('Unknown Channel'));
+      failAlways(t.voiceChannel1.delete, new Error('Missing Permissions'));
+
+      await advanceTime(READY_TIMEOUT);
+      await advanceTime(CLOSE_DELAY);
+
+      expect(unhandledRejections).toEqual([]);
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(t.voiceChannel2.delete).toHaveBeenCalledTimes(1);
+      expect(t.onMatchClose).toHaveBeenCalledTimes(1);
+      expect(currentMatches(t.players)).toEqual([null, null, null, null]);
+      expect(t.client.listenerCount('interactionCreate')).toBe(0);
+      // The ids of the channels that are still there stay in the database.
+      expect(MatchModel.fake.docs[0]).toMatchObject({
+        state: MatchState.CLOSED,
+        discordChannelId: t.textChannel.id,
+        discordVoiceChannel1Id: t.voiceChannel1.id,
+        discordVoiceChannel2Id: null,
+      });
+    });
+
+    it('still re-queues auto-join players when the queue callback for the close throws', async () => {
+      const t = await setup(2);
+      await advanceTime(READY_TIMEOUT);
+      await t.click('autojoin_queue', 'p1');
+      t.onMatchClose.mockImplementationOnce(() => {
+        throw new Error('queue is gone');
+      });
+
+      await advanceTime(CLOSE_DELAY);
+
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(t.onPlayersJoinQueue).toHaveBeenCalledWith(['p1'], QUEUE_ID);
+    });
+
+    it('still closes when the DM of a player cannot be updated', async () => {
+      const t = await setup(2);
+      failAlways(t.client.getUser('p1').sentMessages[0].edit, new Error('Cannot send messages to this user'));
+
+      await advanceTime(READY_TIMEOUT + CLOSE_DELAY);
+
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(t.client.getUser('p2').sentMessages[0].edit).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('known bugs (desired behaviour, failing today)', () => {
     // BUG: a failed matchResult.save() is only logged; the queue is still handed the result (and updates ratings
     // from a match that was never stored).
     it.failing('does not report a result that could not be saved', async () => {

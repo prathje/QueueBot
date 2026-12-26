@@ -37,6 +37,9 @@ export class MatchHandler {
   private playerService: PlayerService;
   private readyTimeout: NodeJS.Timeout | null = null;
   private voteTimeout: NodeJS.Timeout | null = null;
+  private closeTimeout: NodeJS.Timeout | null = null;
+  /** Set as soon as closeMatch starts, so that the match is closed exactly once. */
+  private closePromise: Promise<void> | null = null;
   private queueAutojoin: Set<string> = new Set();
   private onPlayersJoinQueue: ((playerIds: string[], queueId: string) => Promise<boolean>) | null = null;
   private onMatchClose: ((matchId: string) => void) | null = null;
@@ -46,6 +49,7 @@ export class MatchHandler {
 
   private static readonly READY_TIMEOUT = 3 * 60 * 1000; // 3 minutes (there is no penalty for being slow to ready up rn)
   private static readonly VOTE_TIMEOUT = 2 * 60 * 60 * 1000; // 2 hours
+  private static readonly CLOSE_DELAY = 10 * 1000; // time between the end of a match and its channels being deleted
 
   constructor(
     client: Client,
@@ -220,33 +224,6 @@ export class MatchHandler {
     }
   }
 
-  private async setupMatchMessage(): Promise<void> {
-    if (!this.channel) return;
-
-    const embed = this.createMatchEmbed();
-    const buttons = this.createMatchButtons();
-
-    try {
-      const messageOptions: any = {
-        content: `Match found! <@${this.match.players.join('> <@')}>`,
-        embeds: [embed],
-      };
-
-      if (buttons) {
-        // Handle both single row and multiple rows
-        if (Array.isArray(buttons)) {
-          messageOptions.components = buttons;
-        } else {
-          messageOptions.components = [buttons];
-        }
-      }
-
-      this.matchMessage = await this.channel.send(messageOptions);
-    } catch (error) {
-      console.error('Error setting up match message:', error);
-    }
-  }
-
   private createMatchEmbed(): EmbedBuilder {
     const embed = new EmbedBuilder()
       .setTitle(`Match ${this.match.id.slice(0, 8)}`)
@@ -289,17 +266,15 @@ export class MatchHandler {
       const team2Votes = this.match.votes.team2.length;
       const winningTeam = team1Votes > team2Votes ? 1 : 2;
 
-      embed
-        .setColor(0xffd700)
-        .addFields(
-          { name: TeamName.TEAM1, value: this.match.teams.team1.map((id) => `<@${id}>`).join('\n'), inline: true },
-          { name: TeamName.TEAM2, value: this.match.teams.team2.map((id) => `<@${id}>`).join('\n'), inline: true },
-          {
-            name: '🏆 Result',
-            value: `**${getTeamName(winningTeam)} Wins!**\n\nFinal Votes:\n${TeamName.TEAM1}: ${team1Votes}\n${TeamName.TEAM2}: ${team2Votes}`,
-            inline: true,
-          },
-        );
+      embed.setColor(0xffd700).addFields(
+        { name: TeamName.TEAM1, value: this.match.teams.team1.map((id) => `<@${id}>`).join('\n'), inline: true },
+        { name: TeamName.TEAM2, value: this.match.teams.team2.map((id) => `<@${id}>`).join('\n'), inline: true },
+        {
+          name: '🏆 Result',
+          value: `**${getTeamName(winningTeam)} Wins!**\n\nFinal Votes:\n${TeamName.TEAM1}: ${team1Votes}\n${TeamName.TEAM2}: ${team2Votes}`,
+          inline: true,
+        },
+      );
     } else if (this.match.state === MatchState.CANCELLED) {
       embed
         .setColor(0xff0000)
@@ -396,7 +371,13 @@ export class MatchHandler {
         return;
       }
 
-      await m.runExclusive(handler);
+      try {
+        await m.runExclusive(handler);
+      } catch (error) {
+        // The handlers catch their own errors; this only keeps a bug in one of them from becoming an unhandled
+        // rejection of the event listener.
+        console.error(`Error handling interaction ${customId}:`, error);
+      }
     };
 
     this.client.on('interactionCreate', this.interactionListener);
@@ -417,6 +398,12 @@ export class MatchHandler {
 
       if (!this.match.players.includes(user.id)) {
         await interaction.editReply({ content: 'You were not in this match!' });
+        return;
+      }
+
+      // The auto-join button is only shown once the match is over, and closeMatch reads the list exactly once.
+      if (this.closePromise || !this.hasEnded()) {
+        await interaction.editReply({ content: 'Auto-join is only available once the match has ended.' });
         return;
       }
 
@@ -456,9 +443,57 @@ export class MatchHandler {
     await this.updateMatch();
     await this.updateMatchMessage(); // create the message
 
-    this.readyTimeout = setTimeout(async () => {
-      await this.cancelMatch('Ready timeout exceeded');
+    this.readyTimeout = setTimeout(() => {
+      this.readyTimeout = null;
+      this.runGuarded('ready timeout', () => this.cancelMatch('Ready timeout exceeded'));
     }, MatchHandler.READY_TIMEOUT);
+  }
+
+  /** Runs a timer callback so that neither a throw nor a rejection can escape as an unhandled rejection. */
+  private runGuarded(what: string, action: () => Promise<void>): void {
+    Promise.resolve()
+      .then(action)
+      .catch((error) => {
+        console.error(`Error in ${what} of match ${this.match.id}:`, error);
+      });
+  }
+
+  /** COMPLETED or CANCELLED: the match is decided, its channels are still there until it is closed. */
+  private hasEnded(): boolean {
+    return this.match.state === MatchState.COMPLETED || this.match.state === MatchState.CANCELLED;
+  }
+
+  /** True once nothing can change the outcome any more (COMPLETED, CANCELLED, CLOSED or being closed). */
+  private isTerminal(): boolean {
+    return this.closePromise !== null || this.hasEnded() || this.match.state === MatchState.CLOSED;
+  }
+
+  /** Sends to the match channel; a failure (channel deleted, missing access) is logged and never thrown. */
+  private async sendToChannel(payload: any): Promise<void> {
+    if (!this.channel) return;
+    try {
+      await this.channel.send(payload);
+    } catch (error) {
+      console.error(`Error sending to the channel of match ${this.match.id}:`, error);
+    }
+  }
+
+  /** Schedules the one and only close of this match. Safe to call more than once. */
+  private scheduleClose(): void {
+    if (this.closePromise || this.closeTimeout) return;
+    this.closeTimeout = setTimeout(() => {
+      this.closeTimeout = null;
+      this.runGuarded('close timer', () => this.closeMatch());
+    }, MatchHandler.CLOSE_DELAY);
+  }
+
+  private clearTimers(): void {
+    for (const timer of [this.readyTimeout, this.voteTimeout, this.closeTimeout]) {
+      if (timer) clearTimeout(timer);
+    }
+    this.readyTimeout = null;
+    this.voteTimeout = null;
+    this.closeTimeout = null;
   }
 
   private async handleReady(interaction: ButtonInteraction): Promise<void> {
@@ -467,6 +502,12 @@ export class MatchHandler {
 
       if (!this.match.players.includes(user.id)) {
         await interaction.editReply({ content: 'You are not in this match!' });
+        return;
+      }
+
+      if (this.match.state !== MatchState.READY_UP) {
+        await interaction.editReply({ content: 'Ready-up is no longer available for this match!' });
+        await this.updateMatchMessage();
         return;
       }
 
@@ -495,6 +536,8 @@ export class MatchHandler {
   }
 
   private async startMatch(): Promise<void> {
+    if (this.match.state !== MatchState.READY_UP) return;
+
     if (this.readyTimeout) {
       clearTimeout(this.readyTimeout);
       this.readyTimeout = null;
@@ -502,23 +545,16 @@ export class MatchHandler {
 
     this.match.state = MatchState.IN_PROGRESS;
     this.match.startedAt = new Date();
+
+    // Armed before anything is awaited, so that a match can never be left in progress without its timeout.
+    this.voteTimeout = setTimeout(() => {
+      this.voteTimeout = null;
+      this.runGuarded('vote timeout', () => this.cancelMatch('Vote timeout exceeded'));
+    }, MatchHandler.VOTE_TIMEOUT);
+
     await this.updateMatch();
     await this.updateMatchMessage();
-
-    if (this.channel) {
-      await this.channel.send({
-        content: '🎮 **Match started!** Good luck and have fun!',
-        embeds: [
-          /*new EmbedBuilder()
-          .setDescription(`Voice channels have been created for your teams.`)
-          .setColor(0x00FF00)*/
-        ],
-      });
-    }
-
-    this.voteTimeout = setTimeout(async () => {
-      await this.cancelMatch('Vote timeout exceeded');
-    }, MatchHandler.VOTE_TIMEOUT);
+    await this.sendToChannel({ content: '🎮 **Match started!** Good luck and have fun!', embeds: [] });
   }
 
   private async handleVote(interaction: ButtonInteraction, voteType: 'team1' | 'team2' | 'cancel'): Promise<void> {
@@ -581,12 +617,21 @@ export class MatchHandler {
   }
 
   private async completeMatch(winningTeam: 1 | 2): Promise<void> {
-    if (this.voteTimeout) {
-      clearTimeout(this.voteTimeout);
-      this.voteTimeout = null;
-    }
+    if (this.isTerminal()) return;
+    this.clearTimers();
 
+    // The state changes before anything is awaited: from here on no other transition can get in between.
     this.match.state = MatchState.COMPLETED;
+    try {
+      await this.reportCompletedMatch(winningTeam);
+    } catch (error) {
+      console.error(`Error completing match ${this.match.id}:`, error);
+    } finally {
+      this.scheduleClose();
+    }
+  }
+
+  private async reportCompletedMatch(winningTeam: 1 | 2): Promise<void> {
     await this.updateMatch();
     await this.updateMatchMessage();
 
@@ -631,12 +676,10 @@ export class MatchHandler {
       console.error('Error saving match result:', error);
     }
 
-    if (this.channel) {
-      await this.channel.send({
-        content: `🏆 **Match completed!** ${getTeamName(winningTeam)} wins!`,
-        embeds: [new EmbedBuilder().setDescription('GG! The match will be closed in 10 seconds.').setColor(0xffd700)],
-      });
-    }
+    await this.sendToChannel({
+      content: `🏆 **Match completed!** ${getTeamName(winningTeam)} wins!`,
+      embeds: [new EmbedBuilder().setDescription('GG! The match will be closed in 10 seconds.').setColor(0xffd700)],
+    });
 
     // Post match data to webhook
     await this.postMatchResultToWebhook(matchResult);
@@ -653,10 +696,6 @@ export class MatchHandler {
 
     // Post to results channel
     await this.postToResultsChannel();
-
-    setTimeout(async () => {
-      await this.closeMatch();
-    }, 10000);
   }
 
   private async postMatchResultToWebhook(matchResult: any): Promise<void> {
@@ -716,21 +755,16 @@ export class MatchHandler {
   }
 
   private async cancelMatch(reason: string): Promise<void> {
-    if (this.readyTimeout) {
-      clearTimeout(this.readyTimeout);
-      this.readyTimeout = null;
-    }
-    if (this.voteTimeout) {
-      clearTimeout(this.voteTimeout);
-      this.voteTimeout = null;
-    }
+    if (this.isTerminal()) return;
+    this.clearTimers();
 
+    // The state changes before anything is awaited: from here on no other transition can get in between.
     this.match.state = MatchState.CANCELLED;
-    await this.updateMatch();
-    await this.updateMatchMessage();
+    try {
+      await this.updateMatch();
+      await this.updateMatchMessage();
 
-    if (this.channel) {
-      await this.channel.send({
+      await this.sendToChannel({
         content: `❌ **Match cancelled:** ${reason}`,
         embeds: [
           new EmbedBuilder()
@@ -738,35 +772,37 @@ export class MatchHandler {
             .setColor(0xff0000),
         ],
       });
+
+      console.log(`Match ${this.match.id} cancelled: ${reason}`);
+
+      // Post to results channel for cancelled matches
+      await this.postToResultsChannel();
+    } catch (error) {
+      console.error(`Error cancelling match ${this.match.id}:`, error);
+    } finally {
+      this.scheduleClose();
     }
-
-    console.log(`Match ${this.match.id} cancelled: ${reason}`);
-
-    // Post to results channel for cancelled matches
-    await this.postToResultsChannel();
-
-    setTimeout(async () => {
-      await this.closeMatch();
-    }, 10000);
   }
 
-  private async closeMatch(): Promise<void> {
-    // Clear any timeouts
-    if (this.readyTimeout) {
-      clearTimeout(this.readyTimeout);
-      this.readyTimeout = null;
+  /**
+   * Releases the players, deletes the channels and tells the queue. Runs at most once per match; every step is
+   * guarded on its own so that one failing Discord or database call cannot keep the others from happening.
+   */
+  private closeMatch(): Promise<void> {
+    if (!this.closePromise) {
+      this.closePromise = this.runClose();
     }
-    if (this.voteTimeout) {
-      clearTimeout(this.voteTimeout);
-      this.voteTimeout = null;
-    }
+    return this.closePromise;
+  }
 
-    // Clean up player notification messages before setting match state
-    await this.updatePlayerNotifications();
+  private async runClose(): Promise<void> {
+    this.clearTimers();
 
-    if (this.match.state === MatchState.CLOSED) {
-      console.log(`Match ${this.match.id} is already closed`);
-      return;
+    // Clean up player notification messages before setting match state (they show the final state)
+    try {
+      await this.updatePlayerNotifications();
+    } catch (error) {
+      console.error(`Error updating player notifications of match ${this.match.id}:`, error);
     }
 
     this.match.state = MatchState.CLOSED;
@@ -782,34 +818,36 @@ export class MatchHandler {
     }
 
     for (const playerId of this.match.players) {
-      await this.playerService.setPlayerMatch(playerId, null);
+      try {
+        await this.playerService.setPlayerMatch(playerId, null);
+      } catch (error) {
+        console.error(`Error clearing match ${this.match.id} of player ${playerId}:`, error);
+      }
     }
 
-    try {
-      if (this.channel) {
-        await this.channel.delete();
-        this.match.discordChannelId = null;
-        this.channel = null;
-      }
-      if (this.voiceChannel1) {
-        await this.voiceChannel1.delete();
-        this.match.discordVoiceChannel1Id = null;
-        this.voiceChannel1 = null;
-      }
-      if (this.voiceChannel2) {
-        await this.voiceChannel2.delete();
-        this.match.discordVoiceChannel2Id = null;
-        this.voiceChannel2 = null;
-      }
-      console.log(`Match ${this.match.id} closed and channels deleted`);
-      await this.updateMatch();
+    // A channel whose deletion fails keeps its id in the database, so that it can still be found later.
+    if (await this.deleteChannel(this.channel, 'text channel')) {
+      this.match.discordChannelId = null;
+    }
+    this.channel = null;
+    if (await this.deleteChannel(this.voiceChannel1, 'voice channel 1')) {
+      this.match.discordVoiceChannel1Id = null;
+    }
+    this.voiceChannel1 = null;
+    if (await this.deleteChannel(this.voiceChannel2, 'voice channel 2')) {
+      this.match.discordVoiceChannel2Id = null;
+    }
+    this.voiceChannel2 = null;
+    console.log(`Match ${this.match.id} closed`);
+    await this.updateMatch();
 
-      // Notify queue to remove this match handler
-      if (this.onMatchClose) {
+    // Notify queue to remove this match handler
+    if (this.onMatchClose) {
+      try {
         this.onMatchClose(this.match.id);
+      } catch (error) {
+        console.error(`Error in onMatchClose callback of match ${this.match.id}:`, error);
       }
-    } catch (error) {
-      console.error('Error deleting match channels:', error);
     }
 
     // Handle autojoin for registered players as a batch, we add them later so that the old channel is fully deleted first
@@ -832,6 +870,18 @@ export class MatchHandler {
       } catch (error) {
         console.error(`Failed to process batch autojoin for players in queue:`, error);
       }
+    }
+  }
+
+  /** Returns true when there was a channel and it is gone now. */
+  private async deleteChannel(channel: TextChannel | VoiceChannel | null, what: string): Promise<boolean> {
+    if (!channel) return false;
+    try {
+      await channel.delete();
+      return true;
+    } catch (error) {
+      console.error(`Error deleting ${what} of match ${this.match.id}:`, error);
+      return false;
     }
   }
 
@@ -883,28 +933,27 @@ export class MatchHandler {
     return this.match.state;
   }
 
+  /**
+   * Cancels the match and closes it right away, without the usual delay. A match that is already decided
+   * (COMPLETED or CANCELLED) keeps its outcome and is only closed early; a closed match is left alone.
+   */
   async forceCancel(reason: string = 'Force cancelled by administrator'): Promise<void> {
     console.log(`Force cancelling match ${this.match.id}: ${reason}`);
 
-    // Update match state
-    this.match.state = MatchState.CANCELLED;
-    await this.updateMatch();
+    if (!this.isTerminal()) {
+      this.clearTimers();
+      this.match.state = MatchState.CANCELLED;
+      await this.updateMatch();
 
-    // Send notification if channel exists
-    if (this.channel) {
-      try {
-        await this.channel.send({
-          content: `❌ **Match force cancelled:** ${reason}`,
-          embeds: [
-            {
-              description: 'This match was cancelled by an administrator. You can join queues once this match closes.',
-              color: 0xff0000,
-            },
-          ],
-        });
-      } catch (error) {
-        console.error('Error sending force cancel message:', error);
-      }
+      await this.sendToChannel({
+        content: `❌ **Match force cancelled:** ${reason}`,
+        embeds: [
+          {
+            description: 'This match was cancelled by an administrator. You can join queues once this match closes.',
+            color: 0xff0000,
+          },
+        ],
+      });
     }
 
     await this.closeMatch();
