@@ -10,6 +10,7 @@ import {
   MatchEndEvent,
   MatchHandler,
   MatchHandlerOptions,
+  matchFoundContent,
 } from '../src/services/match_handler';
 import { Match } from '../src/models/Match';
 import { MatchResult } from '../src/models/MatchResult';
@@ -2426,5 +2427,57 @@ describe('MatchHandler', () => {
 
       expect(MatchResultModel.fake.docs[0]).toMatchObject({ winningTeam: 1, resultSource: 'forced' });
     });
+  });
+});
+
+describe('matchFoundContent', () => {
+  // Discord ids are 17 to 19 digits; a mention of the longest is 22 characters.
+  const ids = (count: number) => Array.from({ length: count }, (_, i) => String(1000000000000000000n + BigInt(i)));
+  const mentions = (playerIds: string[]) => playerIds.map((id) => `<@${id}>`).join(' ');
+
+  it('mentions every player of an ordinary match', () => {
+    expect(matchFoundContent(['1', '2', '3', '4'])).toBe('Match found! <@1> <@2> <@3> <@4>');
+    expect(matchFoundContent(['1'])).toBe('Match found! <@1>');
+  });
+
+  it('mentions everyone as long as the line fits into one message', () => {
+    // 12 + 86 * 23 = 1990 characters
+    const players = ids(86);
+
+    const content = matchFoundContent(players);
+
+    expect(content).toBe(`Match found! ${mentions(players)}`);
+    expect(content).toHaveLength(1990);
+  });
+
+  it('uses the limit to the last character', () => {
+    // 12 + 86 * 23 + 10 = 2000 characters
+    const players = [...ids(86), '123456'];
+
+    expect(matchFoundContent(players)).toBe(`Match found! ${mentions(players)}`);
+    expect(matchFoundContent(players)).toHaveLength(2000);
+  });
+
+  it.each([87, 100, 200, 1000])(
+    'stays within the limit for %i players and says how many are not mentioned',
+    (count) => {
+      const players = ids(count);
+
+      const content = matchFoundContent(players);
+
+      expect(content.length).toBeLessThanOrEqual(2000);
+      const [, list, left] = content.match(/^Match found! ((?:<@\d+> ?)+) and (\d+) more players$/)!;
+      const mentioned = list.split(' ');
+      // Whole mentions, in order, and nobody is lost between the mentions and the count.
+      expect(mentioned).toEqual(players.slice(0, mentioned.length).map((id) => `<@${id}>`));
+      expect(mentioned.length + Number(left)).toBe(count);
+      expect(mentioned.length).toBeGreaterThanOrEqual(85);
+    },
+  );
+
+  it('says "1 more player" when a single player is left out', () => {
+    const content = matchFoundContent(['1', '2', '9'.repeat(3000)]);
+
+    expect(content).toBe('Match found! <@1> <@2> and 1 more player');
   });
 });

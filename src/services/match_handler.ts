@@ -184,6 +184,32 @@ function formatPlayerList(playerIds: string[]): string {
   return fitFieldValue(playerIds.map((id) => `<@${id}>`).join('\n'));
 }
 
+/** Discord rejects a message whose content is longer than this. */
+const MESSAGE_CONTENT_LIMIT = 2000;
+
+/**
+ * The line above the match embed that mentions (and so pings) the players. A lobby whose mentions do not all fit
+ * into one message (about 85 players and up) gets as many mentions as fit, followed by how many players are left
+ * out; those still get their DM and see the channel. A mention is never cut in half.
+ */
+export function matchFoundContent(playerIds: string[]): string {
+  const prefix = 'Match found!';
+  const full = [prefix, ...playerIds.map((id) => `<@${id}>`)].join(' ');
+  if (full.length <= MESSAGE_CONTENT_LIMIT) return full;
+
+  const suffix = (left: number) => ` and ${left} more ${left === 1 ? 'player' : 'players'}`;
+  let content = prefix;
+  let mentioned = 0;
+  for (const id of playerIds) {
+    const next = `${content} <@${id}>`;
+    // Leaving one more player out can only make the suffix longer by the digits of the count: reserve for the worst.
+    if (next.length + suffix(playerIds.length).length > MESSAGE_CONTENT_LIMIT) break;
+    content = next;
+    mentioned++;
+  }
+  return content + suffix(playerIds.length - mentioned);
+}
+
 export class MatchHandler {
   private client: Client;
   private guild: Guild;
@@ -1275,7 +1301,7 @@ export class MatchHandler {
     const buttons = this.createMatchButtons();
 
     const messageOptions: any = {
-      content: `Match found! <@${this.match.players.join('> <@')}>`,
+      content: matchFoundContent(this.match.players),
       embeds: [embed],
     };
 
