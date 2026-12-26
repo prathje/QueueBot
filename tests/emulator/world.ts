@@ -24,6 +24,9 @@
  * Time is fake (setTimeout, setInterval, Date): nothing happens "later" unless the test calls `world.advance(ms)`.
  * Math.random is seeded, so team and map selection are reproducible.
  *
+ * Tournaments are stored in an in-memory TournamentStore (`world.tournamentStore`) over data that outlives the bot
+ * (`world.tournamentData`), like a database: a restarted bot gets a new store object over the same data.
+ *
  * Every boot loads src/ into a fresh module registry, so a restarted bot starts with empty module state (the
  * PlayerService singleton, the rating locks, ...) exactly like a new process; only the guild and the database
  * carry over. A stopped bot's timers are discarded, like those of a process that exited.
@@ -32,6 +35,7 @@ import * as djs from 'discord.js';
 import type { Client } from 'discord.js';
 import type { QueueBot, QueueBotOptions } from '../../src/bot';
 import type { GamemodeConfig } from '../../src/types';
+import { InMemoryTournamentData, InMemoryTournamentStore } from '../../src/tournament/storage';
 import { InMemoryDb } from './db';
 import {
   CommandOptions,
@@ -263,6 +267,13 @@ export class ScriptedPlayer {
 export class World {
   readonly discord: EmulatedDiscord;
   readonly db: InMemoryDb;
+  /** The stored tournaments: the "database" behind `tournamentStore`. It survives restarts of the bot. */
+  readonly tournamentData = new InMemoryTournamentData();
+  /**
+   * The store the running (or last) bot uses, for inspecting tournaments and for injecting failures
+   * (`failNext`, `pause`). Every boot gets a new store object over `tournamentData`, without the injected failures.
+   */
+  tournamentStore = new InMemoryTournamentStore(this.tournamentData);
   /** The running bot, null while it is down. */
   bot: QueueBot | null = null;
   /** What the bot wrote to the console, per level; each entry is one call, formatted as a string. */
@@ -358,7 +369,7 @@ export class World {
   }
 
   /** Starts a new bot instance against the guild and the database as they are. */
-  async boot(): Promise<void> {
+  async boot(options: { prepareTournamentStore?: (store: InMemoryTournamentStore) => void } = {}): Promise<void> {
     if (this.bot) throw new Error('The bot is already running');
     const { QueueBot: Bot, commands } = this.loadBot();
 
@@ -367,9 +378,13 @@ export class World {
     this.discord.commands = commands.map((command) => command.toJSON());
 
     const client = this.discord.connect() as unknown as Client;
+    this.tournamentStore = new InMemoryTournamentStore(this.tournamentData);
+    // For failures and gates that have to be in place before the bot's first read.
+    options.prepareTournamentStore?.(this.tournamentStore);
     const bot = new Bot({
       client,
       deployCommands: false,
+      tournamentStore: this.tournamentStore,
       ...(this.gamemodes ? { gamemodeConfigs: structuredClone(this.gamemodes) } : {}),
     });
     await this.drive(bot.start());

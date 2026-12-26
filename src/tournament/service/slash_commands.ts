@@ -1,0 +1,75 @@
+/** The slash commands of the tournament layer. They are deployed with the others (src/commands/index.ts). */
+import { PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
+import { MAX_CHECKIN_MINUTES, MAX_NAME_LENGTH, MAX_TEAM_SIZE } from './limits';
+import { START_FORMAT } from './time';
+
+const gamemodeOption = (option: import('discord.js').SlashCommandStringOption) =>
+  option
+    .setName('gamemode')
+    .setDescription('The id of the gamemode, e.g. gctf. Not needed in a channel of the gamemode')
+    .setRequired(false);
+
+export const tournamentCommands = [
+  new SlashCommandBuilder()
+    .setName('tournament_create')
+    .setDescription('Create a tournament for this gamemode and open its registration (Admin only)')
+    .addStringOption((option) =>
+      option
+        .setName('start')
+        .setDescription(`When it starts: ${START_FORMAT}, 24 h, Europe/Berlin time unless the gamemode says otherwise`)
+        .setRequired(true),
+    )
+    .addStringOption((option) =>
+      option
+        .setName('name')
+        .setDescription('The name of the tournament; "<Gamemode> Tournament" when left out')
+        .setMaxLength(MAX_NAME_LENGTH)
+        .setRequired(false),
+    )
+    .addIntegerOption((option) =>
+      option
+        .setName('team_size')
+        .setDescription('Players per team; default: 2 if the gamemode has a 2v2 queue, else its largest team size')
+        .setMinValue(1)
+        .setMaxValue(MAX_TEAM_SIZE)
+        .setRequired(false),
+    )
+    .addBooleanOption((option) =>
+      option
+        .setName('rated')
+        .setDescription('Whether the results count for the ratings (default: yes). No for a test tournament')
+        .setRequired(false),
+    )
+    .addIntegerOption((option) =>
+      option
+        .setName('checkin_minutes')
+        .setDescription('How many minutes before the start check-in opens (default: 30)')
+        .setMinValue(1)
+        .setMaxValue(MAX_CHECKIN_MINUTES)
+        .setRequired(false),
+    )
+    .addStringOption(gamemodeOption)
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName('tournament_cancel')
+    .setDescription('Cancel the active tournament of this gamemode (Admin only)')
+    .addStringOption((option) =>
+      option
+        .setName('reason')
+        .setDescription('Shown in the weekly channel and sent to the players who signed up')
+        .setMaxLength(300)
+        .setRequired(true),
+    )
+    .addStringOption(gamemodeOption)
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  // Not restricted in Discord: the council (whoever sees the council channel) may use it too. The bot checks.
+  new SlashCommandBuilder()
+    .setName('tournament_info')
+    .setDescription('Show the state of the tournament of this gamemode: ids, phase, deadlines (council only)')
+    .addStringOption(gamemodeOption),
+];
+
+/** The commands the TournamentManager handles. */
+export const TOURNAMENT_COMMAND_NAMES: ReadonlySet<string> = new Set(tournamentCommands.map((command) => command.name));

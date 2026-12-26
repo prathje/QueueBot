@@ -32,6 +32,7 @@ import {
   startMatch,
   vote,
   voteMap,
+  TOURNAMENT_CHANNELS,
 } from './helpers';
 
 const FOUR = ['alice', 'bob', 'carol', 'dave'];
@@ -319,6 +320,7 @@ describe('a 2v2 whose teams ban the map', () => {
             'duel-leaderboard',
             'duel-1v1',
             'duel-2v2',
+            ...TOURNAMENT_CHANNELS,
           ]);
           expect(world.results()).toEqual([]);
           expect(world.logs.error).toEqual([]);

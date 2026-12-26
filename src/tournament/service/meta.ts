@@ -1,0 +1,201 @@
+/**
+ * The service-level data of a tournament: what the Discord layer has to know across restarts and what the pure
+ * core does not hold. It is the `meta` object of the TournamentStore, replaced as a whole under the store's
+ * optimistic `metaVersion` (see TournamentService.mutate).
+ *
+ * The layout is versioned in `v`. Rules for changing it:
+ *  - a new OPTIONAL top-level key (the later stages add e.g. `checkin`, `draft`, `encounters`, `polls`) needs no
+ *    new version: `parseMeta` keeps keys it does not know, so an older layout simply does not have the key;
+ *  - changing the meaning or shape of an existing key needs `v + 1` and a step in MIGRATIONS that turns the old
+ *    layout into the new one. Migrations run when a tournament is loaded, the result is written with the next
+ *    change of the meta;
+ *  - a `v` this code does not know (written by a newer bot) is refused: the tournament is left alone.
+ */
+import type { TournamentMeta } from '../storage/types';
+import type { Enrolment, Roster } from './enrolment';
+import { DEFAULT_TIMEZONE } from './time';
+
+export const META_VERSION = 1;
+
+/**
+ * registration -> checkin -> running -> completed | cancelled (cancelled is reachable from every phase before
+ * completed). Stage 1 moves a tournament from registration into checkin and can cancel it.
+ */
+export type ServicePhase = 'registration' | 'checkin' | 'running' | 'completed' | 'cancelled';
+
+export const SERVICE_PHASES: readonly ServicePhase[] = ['registration', 'checkin', 'running', 'completed', 'cancelled'];
+
+/** Ids of the channels a tournament uses. After creation the bot finds them by these ids only. */
+export interface TournamentChannelIds {
+  /** `<gamemodeId>-weekly`: the status message and the announcements. */
+  weeklyChannelId: string;
+  /** `<gamemodeId>-weekly-council`: who sees it is the council. */
+  councilChannelId: string;
+  loungeVoiceId: string;
+  councilVoiceId: string;
+  /** `<gamemodeId>-lfg`, null for a gamemode without a ping role. */
+  lfgChannelId: string | null;
+  /** The temporary category for the match channels of this tournament (stage 2), null while there is none. */
+  matchCategoryId: string | null;
+}
+
+/**
+ * One announcement, per channel it goes to: the id of the posted message, or null when the channel does not exist
+ * (nothing to post). A key that is absent has not been posted yet: the tick posts it.
+ */
+export interface AnnouncementState {
+  weeklyMessageId?: string | null;
+  lfgMessageId?: string | null;
+}
+
+export type AnnouncementKind = 'created' | 'checkin' | 'cancelled';
+
+export interface Cancellation {
+  at: number;
+  /** User id of the administrator, or 'system'. */
+  by: string;
+  reason: string;
+  /** Whether the enrolled players have been told by DM. */
+  playersNotified?: boolean;
+}
+
+export interface ServiceMetaV1 extends Roster {
+  v: 1;
+  phase: ServicePhase;
+  /** Absolute times in epoch milliseconds. The tick compares them with the clock; no timer is the truth. */
+  startAt: number;
+  /** When check-in opens: `startAt - checkinMinutes`. Stored so that it can be moved on its own. */
+  checkinOpensAt: number;
+  checkinMinutes: number;
+  /** The time zone the start was typed in; used to show wall-clock times in the debug summary. */
+  timezone: string;
+  /** User id of the administrator who created it, or 'system' for the weekly cycle. */
+  createdBy: string;
+  channels: TournamentChannelIds;
+  /** The status message in the weekly channel, null until it is posted. */
+  statusMessageId: string | null;
+  announcements: Partial<Record<AnnouncementKind, AnnouncementState>>;
+  cancellation?: Cancellation;
+  // enrolments, nextSeq: see Roster.
+}
+
+export type ServiceMeta = ServiceMetaV1;
+
+export class MetaVersionError extends Error {
+  constructor(readonly found: unknown) {
+    super(`tournament meta has layout version ${JSON.stringify(found)}, this bot knows up to ${META_VERSION}`);
+    this.name = 'MetaVersionError';
+  }
+}
+
+type Json = Record<string, unknown>;
+
+const isObject = (value: unknown): value is Json =>
+  value !== null && typeof value === 'object' && !Array.isArray(value);
+const isTime = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+
+/**
+ * `MIGRATIONS[n]` turns layout n into layout n + 1.
+ *
+ * 0 is a meta without `v`: what a tournament has that was created without the service (by a script, or by a test
+ * of the store). It gets an empty roster and no Discord ids; its times have to be there already.
+ */
+export const MIGRATIONS: Record<number, (meta: Json) => Json> = {
+  0: (meta) => {
+    const startAt = isTime(meta.startAt) ? meta.startAt : 0;
+    const checkinMinutes = isTime(meta.checkinMinutes) ? meta.checkinMinutes : 30;
+    return {
+      ...meta,
+      v: 1,
+      phase: typeof meta.phase === 'string' ? meta.phase : 'registration',
+      startAt,
+      checkinMinutes,
+      checkinOpensAt: isTime(meta.checkinOpensAt) ? meta.checkinOpensAt : startAt - checkinMinutes * 60_000,
+      timezone: typeof meta.timezone === 'string' ? meta.timezone : DEFAULT_TIMEZONE,
+      createdBy: typeof meta.createdBy === 'string' ? meta.createdBy : 'system',
+      enrolments: isObject(meta.enrolments) ? meta.enrolments : {},
+      nextSeq: isTime(meta.nextSeq) ? meta.nextSeq : 0,
+      channels: isObject(meta.channels) ? meta.channels : {},
+      statusMessageId: typeof meta.statusMessageId === 'string' ? meta.statusMessageId : null,
+      announcements: isObject(meta.announcements) ? meta.announcements : {},
+    };
+  },
+};
+
+function fail(what: string): never {
+  throw new TypeError(`tournament meta is damaged: ${what}`);
+}
+
+/**
+ * The stored meta as the current layout: migrated if it is older, checked, and a copy (changing it does not change
+ * what was passed in). Keys this version does not know are kept. Throws MetaVersionError for a newer layout and a
+ * TypeError for one that is damaged.
+ */
+export function parseMeta(stored: TournamentMeta): ServiceMeta {
+  if (!isObject(stored)) fail('not an object');
+  let meta = JSON.parse(JSON.stringify(stored)) as Json;
+  let version = meta.v === undefined ? 0 : meta.v;
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 0 || version > META_VERSION) {
+    throw new MetaVersionError(meta.v);
+  }
+  while (version < META_VERSION) {
+    meta = MIGRATIONS[version](meta);
+    version++;
+  }
+
+  if (!SERVICE_PHASES.includes(meta.phase as ServicePhase)) fail(`phase ${JSON.stringify(meta.phase)}`);
+  if (!isTime(meta.startAt)) fail('startAt');
+  if (!isTime(meta.checkinOpensAt)) fail('checkinOpensAt');
+  if (!isTime(meta.checkinMinutes)) fail('checkinMinutes');
+  if (!isObject(meta.enrolments)) fail('enrolments');
+  if (!isTime(meta.nextSeq)) fail('nextSeq');
+  if (!isObject(meta.channels)) fail('channels');
+  if (!isObject(meta.announcements)) fail('announcements');
+  for (const [playerId, enrolment] of Object.entries(meta.enrolments)) {
+    if (!isObject(enrolment) || enrolment.playerId !== playerId || typeof enrolment.status !== 'string') {
+      fail(`enrolment of ${playerId}`);
+    }
+  }
+  const channels = meta.channels;
+  meta.channels = {
+    ...channels,
+    lfgChannelId: typeof channels.lfgChannelId === 'string' ? channels.lfgChannelId : null,
+    matchCategoryId: typeof channels.matchCategoryId === 'string' ? channels.matchCategoryId : null,
+  };
+  if (typeof meta.statusMessageId !== 'string') meta.statusMessageId = null;
+  if (typeof meta.timezone !== 'string') meta.timezone = DEFAULT_TIMEZONE;
+  if (typeof meta.createdBy !== 'string') meta.createdBy = 'system';
+  return meta as unknown as ServiceMeta;
+}
+
+export interface NewMetaInput {
+  startAt: number;
+  checkinMinutes: number;
+  timezone: string;
+  createdBy: string;
+  channels: TournamentChannelIds;
+}
+
+/** The meta of a tournament that has just been created: registration is open, nobody is signed up. */
+export function newMeta(input: NewMetaInput): ServiceMeta {
+  return {
+    v: 1,
+    phase: 'registration',
+    startAt: input.startAt,
+    checkinOpensAt: input.startAt - input.checkinMinutes * 60_000,
+    checkinMinutes: input.checkinMinutes,
+    timezone: input.timezone,
+    createdBy: input.createdBy,
+    channels: { ...input.channels },
+    statusMessageId: null,
+    announcements: {},
+    enrolments: {},
+    nextSeq: 0,
+  };
+}
+
+/** What the store takes. */
+export const toStoredMeta = (meta: ServiceMeta): TournamentMeta => meta as unknown as TournamentMeta;
+
+export const enrolmentOf = (meta: ServiceMeta, playerId: string): Enrolment | undefined =>
+  Object.prototype.hasOwnProperty.call(meta.enrolments, playerId) ? meta.enrolments[playerId] : undefined;

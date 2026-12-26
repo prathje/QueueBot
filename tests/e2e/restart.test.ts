@@ -8,6 +8,8 @@ import {
   joinQueue,
   startMatch,
   vote,
+  IDLE_CHANNELS,
+  TOURNAMENT_CHANNELS,
 } from './helpers';
 
 const FOUR = ['alice', 'bob', 'carol', 'dave'];
@@ -65,6 +67,7 @@ describe('restart', () => {
         'duel-leaderboard',
         'duel-1v1',
         'duel-2v2',
+        ...TOURNAMENT_CHANNELS,
       ]);
       expect(world.logs.error).toEqual([]);
     });
@@ -214,7 +217,7 @@ describe('restart', () => {
 
       expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'cancelled', discordChannelId: null });
       expect(match.channel.deleted).toBe(true);
-      expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+      expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
       for (const player of match.players) {
         expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
         expect(player.dms().map((dm) => dm.embed?.title)).toEqual(['Match Cancelled ❌']);

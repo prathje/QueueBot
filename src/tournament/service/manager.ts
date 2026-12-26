@@ -1,0 +1,328 @@
+/**
+ * What the tournaments of all gamemodes share: ONE listener for every tournament button, the tick timer, and the
+ * routing of the tournament slash commands to the TournamentService of the gamemode they are about.
+ *
+ * Buttons carry `t:<tournamentId>:<action>[:<arg>]`. The tournament id is the only thing a click is routed by
+ * (not the channel it came from, not the message it sits on), and everything is checked again on the server side:
+ * the tournament exists and is active, its phase allows the action, the user may do it.
+ */
+import {
+  ButtonInteraction,
+  CategoryChannel,
+  ChatInputCommandInteraction,
+  Client,
+  Guild,
+  GuildMember,
+  Interaction,
+  MessageFlags,
+  PermissionFlagsBits,
+  TextChannel,
+} from 'discord.js';
+import { alertAdmins } from '../../services/admin_alerts';
+import type { GamemodeConfig } from '../../types';
+import { inlineName } from '../format';
+import type { TournamentStore } from '../storage/types';
+import { BUTTON_PREFIX, settingsOf, TEXT } from './render';
+import { Clock, systemClock, TournamentService } from './service';
+import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, parseLocalDateTime } from './time';
+
+/** How often the due transitions are looked for. Deadlines are stored; the timer only decides how late they fire. */
+export const TICK_INTERVAL_MS = 30 * 1000;
+
+export interface TournamentManagerOptions {
+  client: Client;
+  guild: Guild;
+  store: TournamentStore;
+  clock?: Clock;
+  tickIntervalMs?: number;
+}
+
+export interface TournamentGamemode {
+  config: GamemodeConfig;
+  category: CategoryChannel;
+  lfgChannel: TextChannel | null;
+}
+
+export interface ParsedButtonId {
+  tournamentId: string;
+  action: string;
+  arg: string | undefined;
+}
+
+const TOURNAMENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const ACTION = /^[a-z][a-z0-9_]{0,31}$/;
+
+/** Whether a custom id is meant for the tournament layer at all (whatever follows the prefix). */
+export const isTournamentButton = (customId: unknown): customId is string =>
+  typeof customId === 'string' && customId.startsWith(`${BUTTON_PREFIX}:`);
+
+/** `t:<tournamentId>:<action>[:<arg>]` taken apart; null for anything that does not have exactly that shape. */
+export function parseButtonId(customId: string): ParsedButtonId | null {
+  if (!isTournamentButton(customId) || customId.length > 100) return null;
+  const [, tournamentId, action, ...rest] = customId.split(':');
+  if (!tournamentId || !action || !TOURNAMENT_ID.test(tournamentId) || !ACTION.test(action)) return null;
+  return { tournamentId, action, arg: rest.length > 0 ? rest.join(':') : undefined };
+}
+
+export class TournamentManager {
+  private readonly client: Client;
+  private readonly guild: Guild;
+  private readonly store: TournamentStore;
+  private readonly clock: Clock;
+  private readonly tickIntervalMs: number;
+  private readonly services = new Map<string, TournamentService>();
+  private listener: ((interaction: Interaction) => Promise<void>) | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  /** The tick that is running, so that a slow one is not overtaken by the next. */
+  private ticking: Promise<void> | null = null;
+
+  constructor(options: TournamentManagerOptions) {
+    this.client = options.client;
+    this.guild = options.guild;
+    this.store = options.store;
+    this.clock = options.clock ?? systemClock;
+    this.tickIntervalMs = options.tickIntervalMs ?? TICK_INTERVAL_MS;
+  }
+
+  /**
+   * Brings the tournament layer up: the permanent channels of every gamemode, then one tick right away (which
+   * loads the stored tournaments, re-attaches to their status messages and does what became due while the bot was
+   * down), then the listener and the timer. A gamemode whose channels cannot be set up is left out and reported.
+   */
+  async initialize(gamemodes: TournamentGamemode[]): Promise<void> {
+    for (const gamemode of gamemodes) {
+      const service = new TournamentService({
+        client: this.client,
+        guild: this.guild,
+        category: gamemode.category,
+        gamemode: gamemode.config,
+        lfgChannel: gamemode.lfgChannel,
+        store: this.store,
+        clock: this.clock,
+      });
+      try {
+        await service.initialize();
+        this.services.set(gamemode.config.id, service);
+      } catch (error) {
+        console.error(`Error setting up the tournament channels of gamemode ${gamemode.config.id}:`, error);
+        alertAdmins(
+          `TOURNAMENTS UNAVAILABLE for gamemode ${gamemode.config.id}: its channels could not be set up`,
+          error,
+        );
+      }
+    }
+
+    await this.tick();
+
+    this.listener = (interaction) => this.onInteraction(interaction);
+    this.client.on('interactionCreate', this.listener);
+    this.timer = setInterval(() => void this.tick(), this.tickIntervalMs);
+  }
+
+  /** Stops the timer and the listener. The tournaments stay as they are in the store. */
+  async shutdown(): Promise<void> {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    if (this.listener) {
+      this.client.removeListener('interactionCreate', this.listener);
+      this.listener = null;
+    }
+    if (this.ticking) await this.ticking;
+    for (const service of this.services.values()) await service.shutdown();
+  }
+
+  getService(gamemodeId: string): TournamentService | undefined {
+    return this.services.get(gamemodeId);
+  }
+
+  getServices(): TournamentService[] {
+    return [...this.services.values()];
+  }
+
+  /** One tick of every gamemode, one after the other. Never throws. A tick that is still running is not doubled. */
+  async tick(): Promise<void> {
+    if (this.ticking) return this.ticking;
+    this.ticking = (async () => {
+      for (const service of this.services.values()) {
+        try {
+          await service.tick();
+        } catch (error) {
+          console.error(`Tournament tick failed for gamemode ${service.gamemodeId}:`, error);
+        }
+      }
+    })();
+    try {
+      await this.ticking;
+    } finally {
+      this.ticking = null;
+    }
+  }
+
+  /**
+   * THE council check for code outside the services: whether the user is an administrator or can see the council
+   * channel of that gamemode right now.
+   */
+  async isCouncil(who: { user: { id: string } } | GuildMember | string, gamemodeId: string): Promise<boolean> {
+    const service = this.services.get(gamemodeId);
+    return service ? service.isCouncil(who) : false;
+  }
+
+  // --- buttons -----------------------------------------------------------------------------------------------------
+
+  private async onInteraction(interaction: Interaction): Promise<void> {
+    if (!interaction.isButton() || !isTournamentButton(interaction.customId)) return;
+
+    // Acknowledge within Discord's three seconds before anything else; everything after it answers with editReply.
+    try {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    } catch (error) {
+      console.error('Failed to ack tournament interaction:', error);
+      return;
+    }
+
+    let content: string;
+    try {
+      content = await this.handleButton(interaction);
+    } catch (error) {
+      console.error(`Error handling tournament button ${String(interaction.customId).slice(0, 100)}:`, error);
+      content = TEXT.failed;
+    }
+    try {
+      await interaction.editReply({ content, allowedMentions: { parse: [] } });
+    } catch (error) {
+      console.error('Could not answer a tournament interaction:', error);
+    }
+  }
+
+  private async handleButton(interaction: ButtonInteraction): Promise<string> {
+    const parsed = parseButtonId(interaction.customId);
+    if (!parsed) return TEXT.malformed;
+    const { tournamentId, action, arg } = parsed;
+
+    let service = this.getServices().find((candidate) => candidate.getActive()?.record.id === tournamentId);
+    if (!service) {
+      // Not a tournament a service is working on: finished, cancelled, of a gamemode that is gone, or made up.
+      const loaded = await this.store.load(tournamentId);
+      if (!loaded) return TEXT.unknownTournament;
+      if (loaded.record.status !== 'active') return TEXT.over(loaded.record.name, loaded.record.status);
+      service = this.services.get(loaded.record.gamemodeId);
+      if (!service) return TEXT.unknownTournament;
+    }
+    return service.handleButton({ interaction, tournamentId, arg }, action);
+  }
+
+  // --- slash commands ----------------------------------------------------------------------------------------------
+
+  /** The service a command is about: the `gamemode` option, else the gamemode whose category the channel is in. */
+  private resolveService(interaction: ChatInputCommandInteraction): TournamentService | string {
+    const known = [...this.services.keys()].map((id) => `\`${id}\``).join(', ') || 'none';
+    const wanted = interaction.options.getString('gamemode')?.trim().toLowerCase();
+    if (wanted) {
+      const service = [...this.services.values()].find((candidate) => candidate.gamemodeId.toLowerCase() === wanted);
+      return service ?? `There is no gamemode \`${inlineName(wanted, 40)}\`. Gamemodes: ${known}.`;
+    }
+    const channel = interaction.channelId ? this.guild.channels.cache.get(interaction.channelId) : undefined;
+    const service = channel?.parentId
+      ? this.getServices().find((candidate) => candidate.categoryId === channel.parentId)
+      : undefined;
+    return (
+      service ??
+      `Use this command in a channel of the gamemode (for example its weekly channel), or name it with the ` +
+        `\`gamemode\` option. Gamemodes: ${known}.`
+    );
+  }
+
+  /** Handles /tournament_create, /tournament_cancel and /tournament_info. The caller catches what this throws. */
+  async handleCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    const answer = (content: string) => interaction.editReply({ content, allowedMentions: { parse: [] } });
+
+    const service = this.resolveService(interaction);
+    if (typeof service === 'string') {
+      await answer(service);
+      return;
+    }
+    const isAdmin = interaction.memberPermissions?.has(PermissionFlagsBits.Administrator) ?? false;
+
+    switch (interaction.commandName) {
+      case 'tournament_info': {
+        if (!isAdmin && !(await service.isCouncil(interaction))) {
+          await answer(TEXT.councilOnly);
+          return;
+        }
+        await answer((await service.info()).slice(0, 1900));
+        return;
+      }
+      case 'tournament_create': {
+        if (!isAdmin) {
+          await answer('You need to be an administrator to use this command.');
+          return;
+        }
+        const gamemode = service.getGamemode();
+        const timezone = gamemode.tournament?.timezone ?? DEFAULT_TIMEZONE;
+        const typed = interaction.options.getString('start', true);
+        const start = parseLocalDateTime(typed, timezone);
+        if (!start.ok) {
+          await answer(`${start.error} (The time is read as ${timezone} time.)`);
+          return;
+        }
+        const name = interaction.options.getString('name') ?? undefined;
+        const teamSize = interaction.options.getInteger('team_size') ?? undefined;
+        const rated = interaction.options.getBoolean('rated') ?? undefined;
+        const checkinMinutes = interaction.options.getInteger('checkin_minutes') ?? undefined;
+        const created = await service.create({
+          kind: 'manual',
+          startAt: start.at,
+          timezone,
+          createdBy: interaction.user.id,
+          ...(name !== undefined ? { name } : {}),
+          ...(teamSize !== undefined ? { teamSize } : {}),
+          ...(rated !== undefined ? { rated } : {}),
+          ...(checkinMinutes !== undefined ? { checkinMinutes } : {}),
+        });
+        if (!created.ok) {
+          await answer(created.error);
+          return;
+        }
+        const { record, meta } = created.value;
+        const settings = settingsOf(record);
+        await answer(
+          [
+            `Created **${inlineName(record.name, 100)}** for ${gamemode.displayName}: registration is open in ` +
+              `<#${meta.channels.weeklyChannelId}>.`,
+            `**Start:** ${discordTimeWithRelative(meta.startAt)} — you typed \`${typed.trim().slice(0, 40)}\`, read as ` +
+              `${timezone} time. This line shows it in your own time zone: check that it is what you meant.` +
+              (start.ambiguous
+                ? ' That hour exists twice on this day (the clocks go back); the earlier one was taken.'
+                : ''),
+            `**Check-in opens:** ${discordTime(meta.checkinOpensAt, 'f')} (${meta.checkinMinutes} minutes before).`,
+            `${settings.teamSize === 1 ? '1v1' : `Teams of ${settings.teamSize}`}, at least ${settings.minTeams} teams, ` +
+              `${settings.rated ? 'rated' : '**unrated** (a test)'}.`,
+          ].join('\n'),
+        );
+        return;
+      }
+      case 'tournament_cancel': {
+        if (!isAdmin) {
+          await answer('You need to be an administrator to use this command.');
+          return;
+        }
+        const reason = interaction.options.getString('reason', true);
+        const cancelled = await service.cancel({ by: interaction.user.id, reason });
+        if (!cancelled.ok) {
+          await answer(cancelled.error);
+          return;
+        }
+        await answer(
+          `**${inlineName(cancelled.value.record.name, 100)}** has been cancelled. It is announced in ` +
+            `<#${cancelled.value.meta.channels.weeklyChannelId}> and the players who signed up are told by DM.`,
+        );
+        return;
+      }
+      default:
+        await answer('The bot does not know this tournament command.');
+    }
+  }
+}

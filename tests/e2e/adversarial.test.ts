@@ -34,6 +34,7 @@ import {
   staleClick,
   startMatch,
   vote,
+  IDLE_CHANNELS,
 } from './helpers';
 
 const FOUR = ['alice', 'bob', 'carol', 'dave'];
@@ -835,7 +836,7 @@ describe('griefing', () => {
     }
 
     expect(world.matches({ state: 'closed', outcome: 'cancelled' })).toHaveLength(12);
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
     expect(world.discord.guild.channels.cache.size).toBe(channelsBefore);
     expect(jest.getTimerCount()).toBe(timersBefore);
     expect(world.channel('duel-results').history).toEqual([]);
@@ -846,11 +847,11 @@ describe('griefing', () => {
     const match = await startMatch(world, 'duel-1v1', ['squatter-1', 'squatter-2']);
 
     await world.advance(VOTE_TIMEOUT_MS - 1000);
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(8);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS + 3);
     await world.advance(1000 + CLOSE_DELAY_MS);
 
     expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'cancelled' });
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
   });
 
   it('a player cannot hold channels of more than one match at a time, in whatever order they join', async () => {
@@ -993,7 +994,7 @@ describe('griefing', () => {
 
     expect(reply.content).toBe('The bot is restarting. Please join again once it is back up.');
     expect(world.matches()).toEqual([]);
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
     expect(world.playerDoc(a)?.currentQueues).toEqual([]);
     expect(world.playerDoc(b)?.currentQueues).toEqual([]);
     expect(a.dms().map((dm) => dm.text)).toEqual([
@@ -1009,7 +1010,7 @@ describe('griefing', () => {
     await world.boot();
     await world.advance(MESSAGE_UPDATE_MS);
 
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
     expect(world.matches().filter((match) => !['closed', 'cancelled'].includes(match.state))).toEqual([]);
     for (const player of [a, b]) {
       expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
@@ -1027,7 +1028,7 @@ describe('griefing', () => {
     await world.shutdownBot();
 
     expect(world.matches()).toHaveLength(1);
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
     for (const player of match.players)
       expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
   });
@@ -1131,7 +1132,7 @@ describe('griefing', () => {
 
     expect(match.channel.deleted).toBe(true);
     expect(match.doc().state).toBe('closed');
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
   });
 
   it('a player who cannot be DMed does not block the match or the others', async () => {
@@ -1146,7 +1147,7 @@ describe('griefing', () => {
 
     expect(world.matches({ state: 'closed' })).toHaveLength(3);
     expect(world.playerDoc(bob)).toMatchObject({ currentQueues: [], currentMatch: null });
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
   });
 
   it('a player who leaves the server while waiting does not break the queue for the others', async () => {
@@ -1161,7 +1162,7 @@ describe('griefing', () => {
 
     expect(world.playerDoc(a)).toMatchObject({ currentMatch: null });
     expect(matchOf(world, b).doc()).toMatchObject({ state: 'ready_up', players: expect.arrayContaining([b.id, c.id]) });
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(8);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS + 3);
   });
 
   it('a player who leaves the server in the middle of a match only costs the others the vote timeout', async () => {
@@ -1175,7 +1176,7 @@ describe('griefing', () => {
     // Three of four still decide; the player who left is rated like everyone else.
     expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'completed', winningTeam: 1 });
     expect(world.ratings()).toHaveLength(4);
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
   });
 });
 
@@ -1262,7 +1263,7 @@ describe('auto-join', () => {
 
     // Whatever became of the match with the ghost: nobody is stuck and nothing is left behind.
     for (const player of others) expect(world.playerDoc(player)).toMatchObject({ currentMatch: null });
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
     expect(world.matches().filter((doc) => !['closed'].includes(doc.state))).toEqual([]);
   });
 });
@@ -1330,7 +1331,7 @@ describe('state corruption when the database misbehaves', () => {
     await players[3].tryClickIn(queue, 'Join Queue');
     await world.advance(MESSAGE_UPDATE_MS);
 
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
     for (const player of players) {
       expect(world.playerDoc(player)?.currentMatch ?? null).toBeNull();
       expect((await player.clickIn(duel, 'Join Queue')).content).not.toBe('You are already in a match!');

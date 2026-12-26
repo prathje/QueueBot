@@ -17,6 +17,8 @@ import {
   staleClick,
   startMatch,
   vote,
+  IDLE_CHANNELS,
+  TOURNAMENT_CHANNELS,
 } from './helpers';
 
 const FOUR = ['alice', 'bob', 'carol', 'dave'];
@@ -50,7 +52,7 @@ describe('2v2 match', () => {
       expect(
         world
           .channelsUnder('Duel Arena')
-          .slice(5)
+          .slice(IDLE_CHANNELS)
           .map((channel) => `${ChannelType[channel.type]} ${channel.name}`),
       ).toEqual([`GuildText match-${short}`, `GuildVoice Match ${short} - Red`, `GuildVoice Match ${short} - Blue`]);
     });
@@ -380,7 +382,7 @@ describe('2v2 match', () => {
       const reply = await winners[0].clickIn(queue, 'Join Queue');
 
       expect(reply.content).toBe('You are already in a match!');
-      expect(world.channelsUnder('Duel Arena')).toHaveLength(8);
+      expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS + 3);
     });
 
     describe('and the close delay has passed', () => {
@@ -396,6 +398,7 @@ describe('2v2 match', () => {
           'duel-leaderboard',
           'duel-1v1',
           'duel-2v2',
+          ...TOURNAMENT_CHANNELS,
         ]);
       });
 
@@ -434,8 +437,8 @@ describe('2v2 match', () => {
 
       it('leaves nothing behind: no timers of the match, no errors', async () => {
         await world.advance(MESSAGE_UPDATE_MS);
-        // Only the bot's hourly listener-count log is left.
-        expect(jest.getTimerCount()).toBe(1);
+        // Only the bot's hourly listener-count log and the tournament tick are left.
+        expect(jest.getTimerCount()).toBe(2);
         expect(world.logs.error).toEqual([]);
       });
     });
@@ -552,7 +555,7 @@ describe('2v2 match', () => {
       await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
 
       expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'cancelled', discordChannelId: null });
-      expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+      expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
       for (const player of match.players) {
         expect(world.playerDoc(player)).toMatchObject({
           currentQueues: requeued.includes(player) ? ['duel_2v2'] : [],
@@ -719,7 +722,7 @@ describe('2v2 match', () => {
       await world.advance(60 * 60 * 1000 + CLOSE_DELAY_MS);
       expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'cancelled' });
       expect(world.playerDoc(match.players[0])?.currentMatch).toBeNull();
-      expect(world.voiceChannels()).toEqual([]);
+      expect(world.voiceChannels(/^Match /)).toEqual([]);
     });
   });
 
@@ -733,7 +736,7 @@ describe('2v2 match', () => {
       await world.advance(MESSAGE_UPDATE_MS);
 
       expect(reply.content).toBe('You joined the Duel 2v2 queue!');
-      expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+      expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
       expect(world.matches()).toHaveLength(1);
       expect(world.matches()[0]).toMatchObject({ state: 'closed', outcome: 'cancelled' });
       for (const player of players) {
@@ -759,7 +762,7 @@ describe('matches in parallel', () => {
     const team = await startMatch(world, 'duel-2v2', ['carol', 'dave', 'erin', 'frank']);
 
     expect(world.textChannels(/^match-/)).toHaveLength(2);
-    expect(world.voiceChannels()).toHaveLength(4);
+    expect(world.voiceChannels(/^Match /)).toHaveLength(4);
     expect(duel.doc()).toMatchObject({ queueId: 'duel_1v1', state: 'in_progress' });
     expect(team.doc()).toMatchObject({ queueId: 'duel_2v2', state: 'in_progress' });
     expect(['dm_one', 'dm_two']).toContain(duel.doc().map);
@@ -789,7 +792,7 @@ describe('matches in parallel', () => {
     await vote(team, team.players.slice(0, 3), 'Cancel Match');
     await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
 
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
     expect(world.results()).toHaveLength(1);
     // Only the completed match is posted to the results channel.
     expect(world.channel('duel-results').history.map((message) => message.embed?.title)).toEqual([
@@ -815,28 +818,29 @@ describe('matches in parallel', () => {
     ]);
     expect(world.ratings()).toHaveLength(8);
     expect(fields(world.channel('duel-leaderboard').history[0]).Player.split('\n')).toHaveLength(8);
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
   });
 
-  it('can run 15 matches at once in a gamemode; the 16th hits the 50 channels per category limit', async () => {
+  it('can run 13 matches at once in a gamemode; the 14th hits the 50 channels per category limit', async () => {
     const duel = world.channel('duel-1v1');
-    const names = Array.from({ length: 32 }, (_, index) => `player-${index + 1}`);
+    const names = Array.from({ length: 28 }, (_, index) => `player-${index + 1}`);
     const players = world.players(...names);
 
-    for (const player of players.slice(0, 30)) await player.clickIn(duel, 'Join Queue');
+    for (const player of players.slice(0, 26)) await player.clickIn(duel, 'Join Queue');
 
-    // 5 permanent channels + 15 matches with a text and two voice channels each = 50.
-    expect(world.matches({ state: 'ready_up' })).toHaveLength(15);
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(50);
+    // 9 permanent channels (4 of them for tournaments) + 13 matches with a text and two voice channels each = 48:
+    // not enough room left for the three channels of another match.
+    expect(world.matches({ state: 'ready_up' })).toHaveLength(13);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS + 13 * 3);
 
-    for (const player of players.slice(30)) await player.clickIn(duel, 'Join Queue');
+    for (const player of players.slice(26)) await player.clickIn(duel, 'Join Queue');
     await world.advance(MESSAGE_UPDATE_MS);
 
-    // The 16th match is rolled back: its players are told and are free again, but not back in the queue.
-    expect(world.matches({ state: 'ready_up' })).toHaveLength(15);
+    // The 14th match is rolled back: its players are told and are free again, but not back in the queue.
+    expect(world.matches({ state: 'ready_up' })).toHaveLength(13);
     expect(world.matches({ state: 'closed', outcome: 'cancelled' })).toHaveLength(1);
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(50);
-    for (const player of players.slice(30)) {
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS + 13 * 3);
+    for (const player of players.slice(26)) {
       expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
       expect(
         player

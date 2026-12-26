@@ -11,6 +11,7 @@ import {
   readyUp,
   startMatch,
   vote,
+  IDLE_CHANNELS,
 } from './helpers';
 
 const FOUR = ['alice', 'bob', 'carol', 'dave'];
@@ -43,8 +44,16 @@ describe('slash commands', () => {
       'match_cancel',
       'export_matches',
       'export_players',
+      'tournament_create',
+      'tournament_cancel',
+      'tournament_info',
     ]);
-    expect(world.discord.commands.every((command) => command.default_member_permissions === '8')).toBe(true);
+    // All but /tournament_info, which the tournament council may use (the bot checks who that is).
+    expect(
+      world.discord.commands
+        .filter((command) => command.default_member_permissions !== '8')
+        .map((command) => command.name),
+    ).toEqual(['tournament_info']);
     // Discord does not offer the commands to anyone else:
     expect(() => world.discord.validateCommand(world.player('alice').id, 'queue_disable', {})).toThrow(/not available/);
   });
@@ -247,7 +256,7 @@ describe('slash commands', () => {
         expect(reply.ephemeral).toBe(true);
         expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'cancelled', discordChannelId: null });
         expect(match.channel.deleted).toBe(true);
-        expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+        expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
         expect(world.results()).toEqual([]);
         expect(world.ratings()).toEqual([]);
         expect(world.channel('duel-results').history).toEqual([]);

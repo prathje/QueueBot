@@ -28,7 +28,7 @@ describe('boot', () => {
       world = await World.start();
     });
 
-    it('creates the category with results, lfg, leaderboard and queue channels', () => {
+    it('creates the category with results, lfg, leaderboard, queue and tournament channels', () => {
       // At the top level: the private alert channel of the administrators, and the category of the gamemode.
       expect(
         world
@@ -42,6 +42,10 @@ describe('boot', () => {
         'GuildText duel-leaderboard',
         'GuildText duel-1v1',
         'GuildText duel-2v2',
+        'GuildText duel-weekly',
+        'GuildText duel-weekly-council',
+        'GuildVoice Weekly Lounge',
+        'GuildVoice Weekly Council',
       ]);
       expect(world.logs.error).toEqual([]);
     });
@@ -195,6 +199,10 @@ describe('boot', () => {
           `${prefix}-lfg`,
           `${prefix}-leaderboard`,
           ...queues,
+          `${prefix}-weekly`,
+          `${prefix}-weekly-council`,
+          'Weekly Lounge',
+          'Weekly Council',
         ]);
         expect(world.discord.guild.roles.cache.some((role) => role.name === `${prefix}-lfg`)).toBe(true);
 

@@ -1,4 +1,5 @@
 import type { MapSelectionConfig } from '../services/map_selection';
+import type { SettingsOverrides } from '../tournament/types';
 
 export interface IPlayer {
   discordId: string;
@@ -244,9 +245,24 @@ export interface QueueConfig {
   mapSelection?: Partial<MapSelectionConfig>;
 }
 
+/** What the tournaments of a gamemode start from. Everything is optional. */
+export interface GamemodeTournamentConfig {
+  /** The gamemode in tournament names ("<short name> Weekly #3"). Defaults to the display name up to " - ". */
+  shortName?: string;
+  /** IANA time zone the start an administrator types is read in. Defaults to Europe/Berlin. */
+  timezone?: string;
+  /** How long before the start check-in opens. Defaults to 30. */
+  checkinMinutes?: number;
+  /** Players per team when a tournament is created without a team size, see defaultTeamSize(). */
+  teamSize?: number;
+  /** The gamemode level of the tournament settings (src/tournament/settings.ts). */
+  settings?: SettingsOverrides;
+}
+
 export interface GamemodeConfig {
   id: string;
   pingRole: string | null;
   displayName: string;
   queues: QueueConfig[];
+  tournament?: GamemodeTournamentConfig;
 }

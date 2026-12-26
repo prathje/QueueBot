@@ -744,6 +744,17 @@ abstract class EmulatedGuildChannel extends Emulated {
     if (this.deleted) throw apiError(10003, 'Unknown Channel', 404, method, `channels/${this.id}`);
   }
 
+  /**
+   * The permissions of a member (or of the member with that user id) in this channel, overwrites included. Like
+   * discord.js it is computed from what the client knows, without a request, and is null for somebody who is not
+   * a member of the guild.
+   */
+  permissionsFor(memberOrId: { id: string } | string): djs.PermissionsBitField | null {
+    const userId = typeof memberOrId === 'string' ? memberOrId : memberOrId.id;
+    if (!this.guild.memberList.has(userId)) return null;
+    return this.discord.permissionsFor(userId, this as unknown as EmulatedChannel);
+  }
+
   async delete(): Promise<this> {
     await this.discord.rest('channel.delete');
     this.assertExists('DELETE');
@@ -1516,6 +1527,29 @@ export class EmulatedDiscord {
   /** Someone with the permission to do so deletes a message by hand (not the bot). */
   deleteMessageManually(message: EmulatedMessage): void {
     message.markDeleted();
+  }
+
+  /**
+   * Someone with the permission to do so (an administrator, in the channel settings of the Discord client) gives
+   * a user or a role an overwrite on a channel, replacing the one they had there. Not a call of the bot.
+   */
+  setOverwriteManually(
+    channel: EmulatedChannel,
+    target: EmulatedUser | EmulatedRole | { id: string },
+    permissions: { allow?: bigint | bigint[]; deny?: bigint | bigint[] },
+  ): void {
+    const type = this.guild.roles.cache.has(target.id) ? OverwriteType.Role : OverwriteType.Member;
+    channel.permissionOverwrites.cache.set(target.id, {
+      id: target.id,
+      type,
+      allow: new PermissionsBitField(permissions.allow ?? 0n).freeze(),
+      deny: new PermissionsBitField(permissions.deny ?? 0n).freeze(),
+    });
+  }
+
+  /** Someone with the permission to do so removes the overwrite a user or a role has on a channel. */
+  removeOverwriteManually(channel: EmulatedChannel, target: EmulatedUser | EmulatedRole | { id: string }): void {
+    channel.permissionOverwrites.cache.delete(target.id);
   }
 
   /** Like discord.js: a bare id has to be a role or a user in the client's cache. */

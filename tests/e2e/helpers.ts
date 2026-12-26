@@ -15,6 +15,14 @@ export const READY_TIMEOUT_MS = 3 * 60 * 1000;
 export const VOTE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 export const CLOSE_DELAY_MS = 10 * 1000;
 
+/** The permanent tournament channels of the test gamemode, in the order the bot creates them (after the queues). */
+export const TOURNAMENT_CHANNELS = ['duel-weekly', 'duel-weekly-council', 'Weekly Lounge', 'Weekly Council'];
+/**
+ * How many channels the category of the test gamemode has when no match is running: results, lfg, leaderboard, the
+ * two queues and the four tournament channels.
+ */
+export const IDLE_CHANNELS = 5 + TOURNAMENT_CHANNELS.length;
+
 type Doc = Record<string, any>;
 
 export interface RunningMatch {

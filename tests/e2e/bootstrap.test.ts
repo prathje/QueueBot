@@ -6,6 +6,7 @@
  */
 import * as djs from 'discord.js';
 import { EmulatedClient, EmulatedDiscord, InMemoryDb } from '../emulator';
+import { InMemoryTournamentStore } from '../../src/tournament/storage';
 
 type BotModule = typeof import('../../src/bot');
 
@@ -62,6 +63,15 @@ describe('bootstrap', () => {
       jest.doMock('../../src/models/MatchResult', () => ({ MatchResult: db.models.MatchResult }));
       jest.doMock('../../src/models/Player', () => ({ Player: db.models.Player }));
       jest.doMock('../../src/models/Rating', () => ({ Rating: db.models.Rating }));
+      // The production bot stores its tournaments in MongoDB; here that store is the in-memory one, with the
+      // init() the bot has to call before it uses it.
+      jest.doMock('../../src/tournament/storage/mongo', () => ({
+        MongoTournamentStore: class extends InMemoryTournamentStore {
+          async init(): Promise<void> {
+            events.push('tournamentStore.init');
+          }
+        },
+      }));
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       loaded = require(path);
     });
@@ -181,6 +191,8 @@ describe('bootstrap', () => {
         'connectToDatabase',
         'login production-token',
         `deployCommands ${discord.applicationId}`,
+        // The indexes of the tournament store are built before the tournament layer uses it.
+        'tournamentStore.init',
       ]);
       expect(bot.getGamemodes().map((gamemode) => gamemode.getId())).toEqual(['gctf', 'ctf', 'dm', 'ictf', 'test']);
       // The five gamemode categories and the alert channel.
@@ -298,6 +310,10 @@ describe('bootstrap', () => {
         'solo-lfg',
         'solo-leaderboard',
         'solo-1v1',
+        'solo-weekly',
+        'solo-weekly-council',
+        'Weekly Lounge',
+        'Weekly Council',
       ]);
     });
 

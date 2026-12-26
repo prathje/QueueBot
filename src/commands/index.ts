@@ -1,5 +1,6 @@
 import { SlashCommandBuilder, PermissionFlagsBits } from 'discord.js';
 import { exportCommands } from './export';
+import { tournamentCommands } from '../tournament/service/slash_commands';
 
 // Simple array of command data for deployment
 export const commands = [
@@ -101,4 +102,5 @@ export const commands = [
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
   ...exportCommands,
+  ...tournamentCommands,
 ];

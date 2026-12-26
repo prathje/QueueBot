@@ -1,6 +1,6 @@
 /** The private alert channel: what the administrators are told about errors nobody expected. */
 import { EmulatedTextChannel, World } from '../emulator';
-import { CLOSE_DELAY_MS, MESSAGE_UPDATE_MS, joinQueue, startMatch, vote } from './helpers';
+import { CLOSE_DELAY_MS, IDLE_CHANNELS, MESSAGE_UPDATE_MS, joinQueue, startMatch, vote } from './helpers';
 
 const MINUTE_MS = 60 * 1000;
 
@@ -139,7 +139,7 @@ describe('admin alerts', () => {
     await world.settle();
 
     expect(world.textChannels('queuebot-alerts')).toEqual([]);
-    expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
+    expect(world.channelsUnder('Duel Arena')).toHaveLength(IDLE_CHANNELS);
     expect(world.logs.error[0]).toContain('Error setting up the admin alert channel');
   });
 });

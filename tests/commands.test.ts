@@ -30,6 +30,9 @@ describe('slash command definitions', () => {
       'match_cancel',
       'export_matches',
       'export_players',
+      'tournament_create',
+      'tournament_cancel',
+      'tournament_info',
     ]);
   });
 
@@ -37,9 +40,11 @@ describe('slash command definitions', () => {
     exportCommands.forEach((command) => expect(commands).toContain(command));
   });
 
-  test('every command is restricted to administrators by default', () => {
+  test('every command is restricted to administrators by default, except the one the tournament council uses', () => {
     definitions.forEach((candidate) => {
-      expect(candidate.default_member_permissions).toBe(PermissionFlagsBits.Administrator.toString());
+      // /tournament_info is offered to everyone; the bot answers the council (and administrators) only.
+      if (candidate.name === 'tournament_info') expect(candidate.default_member_permissions).toBeUndefined();
+      else expect(candidate.default_member_permissions).toBe(PermissionFlagsBits.Administrator.toString());
     });
   });
 

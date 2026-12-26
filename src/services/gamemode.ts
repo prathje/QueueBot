@@ -279,6 +279,15 @@ export class Gamemode {
     return this.resultsChannel;
   }
 
+  /** `<id>-lfg`; null for a gamemode without a ping role. */
+  getLfgChannel(): TextChannel | null {
+    return this.lfgChannel;
+  }
+
+  getConfig(): GamemodeConfig {
+    return this.config;
+  }
+
   getRatingService(): RatingService {
     return this.ratingService;
   }

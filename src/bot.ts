@@ -23,11 +23,17 @@ import { MatchState, getTeamName } from './types';
 import { normaliseMatchIdInput } from './utils';
 import { adminAlerts } from './services/admin_alerts';
 import { MAP_SELECTION_MODES, MapSelectionMode } from './services/map_selection';
+import { InMemoryTournamentStore, TournamentStore } from './tournament/storage';
+import { TournamentManager } from './tournament/service/manager';
+import { TOURNAMENT_COMMAND_NAMES } from './tournament/service/slash_commands';
 
 /** The part of a match id that the name of its channel shows (`match-<these characters>`). */
 const SHORT_MATCH_ID_LENGTH = 8;
 
-/** The commands that are deployed for administrators only (default_member_permissions): all of them so far. */
+/**
+ * The commands that are deployed for administrators only (default_member_permissions): all of them except
+ * /tournament_info, which the tournament council may use too (the tournament layer checks that itself).
+ */
 const ADMIN_COMMAND_NAMES: ReadonlySet<string> = new Set(
   commands
     .filter((command) => {
@@ -187,12 +193,20 @@ export interface QueueBotOptions {
   deployCommands?: boolean;
   /** Defaults to GUILD_ID from the environment. */
   guildId?: string;
+  /**
+   * Where tournaments are stored. Defaults to MongoDB (MongoTournamentStore) for the production bot. An embedded
+   * bot without one keeps its tournaments in memory: they work, but do not survive that bot object.
+   */
+  tournamentStore?: TournamentStore;
 }
 
 export class QueueBot {
   private client: Client;
   private guild: Guild | null = null;
   private gamemodes: Map<string, Gamemode> = new Map();
+  /** The tournament layer; null until it is up, and when it could not be brought up. */
+  private tournaments: TournamentManager | null = null;
+  private tournamentStore: TournamentStore | null;
   private globalMatchmakingMutex: Mutex = new Mutex();
   private readonly gamemodeConfigs: GamemodeConfig[];
   private readonly shouldDeployCommands: boolean;
@@ -210,6 +224,7 @@ export class QueueBot {
     this.gamemodeConfigs = options.gamemodeConfigs ?? DEFAULT_GAMEMODE_CONFIGS;
     this.shouldDeployCommands = options.deployCommands ?? true;
     this.guildId = options.guildId ?? config.discord.guildId;
+    this.tournamentStore = options.tournamentStore ?? null;
     this.initialized = new Promise<void>((resolve, reject) => {
       this.resolveInitialized = resolve;
       this.rejectInitialized = reject;
@@ -303,6 +318,7 @@ export class QueueBot {
       await StartupResetService.performStartupReset(this.guild);
 
       await this.initializeGamemodes();
+      await this.initializeTournaments();
       this.resolveInitialized();
     } catch (error) {
       console.error('Error initializing bot:', error);
@@ -326,6 +342,51 @@ export class QueueBot {
     }
 
     console.log('All gamemodes initialized successfully!');
+  }
+
+  /**
+   * Brings the tournament layer up on top of the gamemodes. The queues do not depend on it: if it fails, the bot
+   * runs without tournaments and the administrators are told.
+   */
+  private async initializeTournaments(): Promise<void> {
+    try {
+      if (!this.tournamentStore) {
+        if (this.ownsProcess) {
+          // Loaded here and not at the top: an embedded bot never touches mongoose.
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const { MongoTournamentStore } =
+            require('./tournament/storage/mongo') as typeof import('./tournament/storage/mongo');
+          const store = new MongoTournamentStore();
+          // Builds the unique indexes the store's guarantees rest on.
+          await store.init();
+          this.tournamentStore = store;
+        } else {
+          console.log('No tournament store was given: tournaments are kept in memory only');
+          this.tournamentStore = new InMemoryTournamentStore();
+        }
+      }
+
+      const manager = new TournamentManager({ client: this.client, guild: this.guild!, store: this.tournamentStore });
+      await manager.initialize(
+        this.getGamemodes()
+          .filter((gamemode) => gamemode.getCategory() !== null)
+          .map((gamemode) => ({
+            config: gamemode.getConfig(),
+            category: gamemode.getCategory()!,
+            lfgChannel: gamemode.getLfgChannel(),
+          })),
+      );
+      this.tournaments = manager;
+      console.log('Tournament layer initialized');
+    } catch (error) {
+      console.error('Error initializing the tournament layer, the bot runs without tournaments:', error);
+      adminAlerts.alert('TOURNAMENTS UNAVAILABLE: the tournament layer could not be started', error);
+    }
+  }
+
+  /** The tournament layer; null when it is not up. */
+  getTournaments(): TournamentManager | null {
+    return this.tournaments;
   }
 
   private async handleSlashCommand(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -369,6 +430,15 @@ export class QueueBot {
         }
 
         await handleExportCommand(interaction, targetGamemode.getId(), this.guild);
+        return;
+      }
+
+      if (TOURNAMENT_COMMAND_NAMES.has(commandName)) {
+        if (!this.tournaments) {
+          await interaction.reply({ content: 'Tournaments are not available right now.', ephemeral: true });
+          return;
+        }
+        await this.tournaments.handleCommand(interaction);
         return;
       }
 
@@ -683,6 +753,12 @@ export class QueueBot {
       console.log('Shutting down queues and cancelling active matches...');
       for (const gamemode of this.gamemodes.values()) {
         await gamemode.shutdown();
+      }
+
+      // Tournaments are not cancelled by a shutdown: they are in the store and continue after the next start.
+      if (this.tournaments) {
+        await this.tournaments.shutdown();
+        this.tournaments = null;
       }
 
       // Give a moment for the queue messages to be updated
