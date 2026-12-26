@@ -1,0 +1,534 @@
+import { encounterOutcome, nextGameNumber } from './encounter';
+import { pairSwissRound, Pairing, roundRobinSchedule } from './pairing';
+import { planLayout, roundRobinRounds } from './planning';
+import {
+  activeTeams,
+  allEncounters,
+  currentSettings,
+  formatOf,
+  getPhase,
+  getStandings,
+  openEncounters,
+  settingsLevels,
+  totalRounds,
+} from './queries';
+import { REVERTIBLE_EVENT_TYPES } from './reducer';
+import { createRng, mixSeed } from './rng';
+import { applySettingsPatch, validateSettingsPatch } from './settings';
+import {
+  CommandContext,
+  CommandResult,
+  EncounterId,
+  EncounterState,
+  ErrorCode,
+  EventBody,
+  EventId,
+  GameScore,
+  NoShowKind,
+  PairedEncounter,
+  PlayerId,
+  SettingsPatch,
+  SettingsTarget,
+  Side,
+  TeamId,
+  TeamInit,
+  TournamentEvent,
+  TournamentSettings,
+  TournamentState,
+} from './types';
+
+/*
+ * Commands: the only way events should come into being. Each one checks the request against the current state
+ * and returns the events to append (none when nothing changes) or a typed rejection. They never throw and never
+ * modify the state; apply the returned events with applyEvents().
+ *
+ * Roles: 'council' may do everything. 'system' (the bot itself) runs the tournament: teams, layout, pairings,
+ * games, no-shows. 'player' may only withdraw the own team or oneself.
+ */
+
+const reject = (code: ErrorCode, message: string): CommandResult => ({ ok: false, error: { code, message } });
+const NOTHING: CommandResult = { ok: true, events: [] };
+
+function emit(state: TournamentState, ctx: CommandContext, ...bodies: EventBody[]): CommandResult {
+  const events = bodies.map(
+    (body, index) =>
+      ({
+        id: `e${state.events.length + index + 1}`,
+        at: ctx.now,
+        actor: ctx.actor,
+        role: ctx.role,
+        ...body,
+      }) as TournamentEvent,
+  );
+  return { ok: true, events };
+}
+
+const isCouncil = (ctx: CommandContext): boolean => ctx.role === 'council';
+const isOrganiser = (ctx: CommandContext): boolean => ctx.role === 'council' || ctx.role === 'system';
+const COUNCIL_ONLY = reject('notAllowed', 'only the council can do this');
+const ORGANISER_ONLY = reject('notAllowed', 'only the council or the bot can do this');
+
+const sameScore = (a: GameScore | undefined, b: GameScore | undefined): boolean =>
+  (a === undefined && b === undefined) || (a !== undefined && b !== undefined && a.a === b.a && a.b === b.b);
+
+function checkScore(score: GameScore | undefined, winner: Side, draw: boolean): CommandResult | null {
+  if (score === undefined) return null;
+  const valid = (value: unknown): boolean => typeof value === 'number' && Number.isInteger(value) && value >= 0;
+  if (!valid(score.a) || !valid(score.b)) return reject('invalidInput', 'scores must be whole numbers from 0');
+  if (score.a === score.b) {
+    return draw ? null : reject('scoreContradictsWinner', 'a level score needs the draw-at-time-limit flag');
+  }
+  if (score.a > score.b !== (winner === 'A')) {
+    return reject('scoreContradictsWinner', 'the winner has the lower score');
+  }
+  return null;
+}
+
+/** The settings a game of this encounter gets if it starts now: the current ones, with the encounter's bestOf. */
+function gameSettings(state: TournamentState, encounter: EncounterState): TournamentSettings {
+  const current = currentSettings(state, { stage: encounter.stage, kind: encounter.kind });
+  return { ...current, bestOf: encounter.settings.bestOf, teamSize: encounter.settings.teamSize };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Running the tournament
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * Check-in is closed: these are the teams (premade and drafted, seeded 1..n) and the standby players. Can be
+ * repeated until the layout is frozen.
+ */
+export function finaliseTeams(
+  state: TournamentState,
+  input: { teams: TeamInit[]; standby?: PlayerId[] },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isOrganiser(ctx)) return ORGANISER_ONLY;
+  if (state.layout) return reject('wrongPhase', 'the layout is frozen, the teams can no longer be replaced');
+  const settings = currentSettings(state);
+  const { teams } = input;
+  if (teams.length === 0) return reject('invalidInput', 'no teams');
+  if (settings.maxTeams !== undefined && teams.length > settings.maxTeams) {
+    return reject('tooManyTeams', `${teams.length} teams, at most ${settings.maxTeams} are allowed`);
+  }
+  if (new Set(teams.map((team) => team.id)).size !== teams.length) return reject('invalidInput', 'duplicate team id');
+  const players = teams.flatMap((team) => team.players);
+  if (new Set(players).size !== players.length) return reject('invalidInput', 'a player is in two teams');
+  if (teams.some((team) => team.players.length !== settings.teamSize)) {
+    return reject('invalidInput', `every team needs exactly ${settings.teamSize} players`);
+  }
+  const seeds = teams.map((team) => team.seed).sort((a, b) => a - b);
+  if (seeds.some((seed, index) => seed !== index + 1)) return reject('invalidInput', 'seeds must be 1..n');
+  const standby = [...new Set(input.standby ?? [])].filter((player) => !players.includes(player));
+  return emit(state, ctx, { type: 'teamsFinalised', teams, standby });
+}
+
+/** Fixes format and number of rounds for the teams that are active now. Needs at least minTeams of them. */
+export function freezeLayout(state: TournamentState, ctx: CommandContext): CommandResult {
+  if (!isOrganiser(ctx)) return ORGANISER_ONLY;
+  if (getPhase(state) !== 'seeded') return reject('wrongPhase', 'the layout can only be frozen once, after the teams');
+  const teams = activeTeams(state);
+  const result = planLayout(teams.length, settingsLevels(state));
+  if (!result.chosen) return reject('notEnoughTeams', result.reason ?? 'not enough teams');
+  return emit(state, ctx, { type: 'layoutFrozen', plan: result.chosen, teamOrder: teams.map((team) => team.id) });
+}
+
+function pairNextRound(state: TournamentState): Pairing[] {
+  const round = state.rounds.length + 1;
+  const withdrawn = new Set(state.teams.filter((team) => team.withdrawn).map((team) => team.id));
+
+  if (formatOf(state) === 'roundRobin') {
+    // The schedule is fixed by the seeding at the freeze. Whoever would meet a withdrawn team gets a bye.
+    const scheduled = roundRobinSchedule(state.layout!.teamOrder)[round - 1] ?? [];
+    const pairings: Pairing[] = [];
+    for (const pairing of scheduled) {
+      const a = withdrawn.has(pairing.teamA) ? null : pairing.teamA;
+      const b = pairing.teamB === null || withdrawn.has(pairing.teamB) ? null : pairing.teamB;
+      if (a !== null && b !== null) pairings.push({ teamA: a, teamB: b });
+      else if (a !== null || b !== null) pairings.push({ teamA: (a ?? b) as TeamId, teamB: null });
+    }
+    return [...pairings.filter((p) => p.teamB !== null), ...pairings.filter((p) => p.teamB === null)];
+  }
+
+  const byes = new Map<TeamId, number>();
+  const played: Array<[TeamId, TeamId]> = [];
+  for (const encounter of allEncounters(state)) {
+    if (encounter.teamB === null) byes.set(encounter.teamA, (byes.get(encounter.teamA) ?? 0) + 1);
+    else played.push([encounter.teamA, encounter.teamB]);
+  }
+  const ranked = getStandings(state)
+    .filter((row) => !row.withdrawn)
+    .map((row) => ({ id: row.teamId, points: row.points, byes: byes.get(row.teamId) ?? 0 }));
+  return pairSwissRound({ ranked, played, rng: createRng(mixSeed(state.config.seed, round)) }).pairings;
+}
+
+/**
+ * Moves the tournament on if it can: pairs the next round when every encounter so far has a result, and the
+ * final (first v second of the standings) after the last round. Returns no events when there is nothing to do
+ * yet. Call it after every change; the pairings are stored in the event, so a round is never paired twice.
+ *
+ * A round after the first is scheduled one break after `ctx.now`.
+ */
+export function advance(state: TournamentState, ctx: CommandContext): CommandResult {
+  if (!isOrganiser(ctx)) return ORGANISER_ONLY;
+  if (getPhase(state) !== 'rounds') return NOTHING;
+  if (state.paused) return reject('paused', 'the tournament is paused');
+  if (openEncounters(state).length > 0) return NOTHING;
+  if (activeTeams(state).length < 2) return NOTHING;
+
+  const minute = 60_000;
+  if (state.rounds.length < totalRounds(state)) {
+    const round = state.rounds.length + 1;
+    const settings = currentSettings(state, { stage: 'main' });
+    const encounters: PairedEncounter[] = pairNextRound(state).map((pairing, index) => ({
+      id: `${state.config.id}:r${round}m${index + 1}`,
+      teamA: pairing.teamA,
+      teamB: pairing.teamB,
+      settings,
+    }));
+    const scheduledStart = round === 1 ? ctx.now : ctx.now + settings.breakMinutes * minute;
+    return emit(state, ctx, { type: 'roundPaired', round, encounters, scheduledStart });
+  }
+
+  const [first, second] = getStandings(state).filter((row) => !row.withdrawn);
+  const settings = currentSettings(state, { stage: 'final' });
+  return emit(state, ctx, {
+    type: 'finalPaired',
+    encounter: { id: `${state.config.id}:final`, teamA: first.teamId, teamB: second.teamId, settings },
+    scheduledStart: ctx.now + settings.breakMinutes * minute,
+  });
+}
+
+/**
+ * A game of an encounter starts (its match was created). Records the settings the game runs with. Optional:
+ * reportGame starts the game itself if this was not called. Repeating it changes nothing.
+ */
+export function startGame(
+  state: TournamentState,
+  input: { encounterId: EncounterId; gameNumber?: number; matchId?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isOrganiser(ctx)) return ORGANISER_ONLY;
+  const encounter = state.encounters[input.encounterId];
+  if (!encounter) return reject('unknownEncounter', `unknown encounter ${input.encounterId}`);
+  if (encounter.teamB === null) return reject('encounterIsBye', 'a bye has no games');
+  const next = nextGameNumber(encounter);
+  const gameNumber = input.gameNumber ?? next;
+  if (gameNumber === next && encounter.games[gameNumber - 1]) return NOTHING;
+  if (encounterOutcome(encounter).decided) return reject('encounterDecided', 'the encounter already has a result');
+  if (state.paused) return reject('paused', 'the tournament is paused');
+  if (gameNumber !== next) return reject('gameOutOfOrder', `game ${next} is next, not game ${gameNumber}`);
+  return emit(state, ctx, {
+    type: 'gameStarted',
+    encounterId: encounter.id,
+    gameNumber,
+    settings: gameSettings(state, encounter),
+    ...(input.matchId !== undefined ? { matchId: input.matchId } : {}),
+  });
+}
+
+export interface ReportGameInput {
+  encounterId: EncounterId;
+  /** 1-based game within the encounter. */
+  gameNumber: number;
+  /** May only be left out for a draw at the time limit under the 'higherSeed' rule. */
+  winner?: Side;
+  /** Caps of team A and team B. */
+  score?: GameScore;
+  /** The game was level at the time limit (and `winner` is who won the overtime, if one was played). */
+  drawAtTimeLimit?: boolean;
+}
+
+/**
+ * The result of one game. Reporting the same result again changes nothing; a different result for a game that
+ * already has one is rejected (the council uses overrideGame). Games must be reported in order, and not for an
+ * encounter that is decided.
+ */
+export function reportGame(state: TournamentState, input: ReportGameInput, ctx: CommandContext): CommandResult {
+  if (!isOrganiser(ctx)) return ORGANISER_ONLY;
+  const encounter = state.encounters[input.encounterId];
+  if (!encounter) return reject('unknownEncounter', `unknown encounter ${input.encounterId}`);
+  if (encounter.teamB === null) return reject('encounterIsBye', 'a bye has no games');
+  const { gameNumber } = input;
+  if (!Number.isInteger(gameNumber) || gameNumber < 1 || gameNumber > encounter.settings.bestOf) {
+    return reject('invalidGameNumber', `a best-of-${encounter.settings.bestOf} has no game ${gameNumber}`);
+  }
+  const started = encounter.games[gameNumber - 1];
+  const settings = started?.settings ?? gameSettings(state, encounter);
+
+  let winner = input.winner;
+  if (winner !== 'A' && winner !== 'B') {
+    if (winner !== undefined) return reject('invalidInput', "the winner must be 'A' or 'B'");
+    if (!input.drawAtTimeLimit || settings.drawRule !== 'higherSeed') {
+      return reject('winnerRequired', 'a report must name the winner (overtime is played outside)');
+    }
+    const seedOf = (id: TeamId): number => state.teams.find((team) => team.id === id)?.seed ?? 0;
+    winner = seedOf(encounter.teamA) < seedOf(encounter.teamB) ? 'A' : 'B';
+  }
+  const scoreError = checkScore(input.score, winner, input.drawAtTimeLimit === true);
+  if (scoreError) return scoreError;
+
+  if (started?.result) {
+    const same =
+      started.result.winner === winner && (input.score === undefined || sameScore(started.result.score, input.score));
+    return same ? NOTHING : reject('conflictingResult', `game ${gameNumber} already has a different result`);
+  }
+  if (encounterOutcome(encounter).decided) return reject('encounterDecided', 'the encounter already has a result');
+  const next = nextGameNumber(encounter);
+  if (gameNumber !== next) return reject('gameOutOfOrder', `game ${next} is next, not game ${gameNumber}`);
+
+  const reported: EventBody = {
+    type: 'gameReported',
+    encounterId: encounter.id,
+    gameNumber,
+    winner,
+    ...(input.score ? { score: { a: input.score.a, b: input.score.b } } : {}),
+    ...(input.drawAtTimeLimit ? { drawAtTimeLimit: true } : {}),
+  };
+  if (started) return emit(state, ctx, reported);
+  return emit(state, ctx, { type: 'gameStarted', encounterId: encounter.id, gameNumber, settings }, reported);
+}
+
+/** Records a no-show of a team or a player. For the record only: it has no effect on the tournament. */
+export function recordNoShow(
+  state: TournamentState,
+  input: { kind: NoShowKind; teamId?: TeamId; playerId?: PlayerId; encounterId?: EncounterId; note?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isOrganiser(ctx)) return ORGANISER_ONLY;
+  if (input.teamId === undefined && input.playerId === undefined) {
+    return reject('invalidInput', 'a no-show needs a team or a player');
+  }
+  if (!['missedCheckIn', 'missedReadyUp', 'midEventDrop', 'other'].includes(input.kind)) {
+    return reject('invalidInput', `unknown kind of no-show '${input.kind}'`);
+  }
+  if (input.teamId !== undefined && !state.teams.some((team) => team.id === input.teamId)) {
+    return reject('unknownTeam', `unknown team ${input.teamId}`);
+  }
+  if (input.encounterId !== undefined && !state.encounters[input.encounterId]) {
+    return reject('unknownEncounter', `unknown encounter ${input.encounterId}`);
+  }
+  return emit(state, ctx, {
+    type: 'noShowRecorded',
+    kind: input.kind,
+    ...(input.teamId !== undefined ? { teamId: input.teamId } : {}),
+    ...(input.playerId !== undefined ? { playerId: input.playerId } : {}),
+    ...(input.encounterId !== undefined ? { encounterId: input.encounterId } : {}),
+    ...(input.note !== undefined ? { note: input.note } : {}),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Players and council
+// ---------------------------------------------------------------------------------------------------------------
+
+const withReason = (reason: string | undefined): { reason?: string } => (reason !== undefined ? { reason } : {});
+
+/**
+ * Withdraws a team: by the council, or by one of its players. The team forfeits the encounter it is in and is
+ * not paired again.
+ */
+export function withdrawTeam(
+  state: TournamentState,
+  input: { teamId: TeamId; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  const team = state.teams.find((candidate) => candidate.id === input.teamId);
+  if (!team) return reject('unknownTeam', `unknown team ${input.teamId}`);
+  if (!isCouncil(ctx) && !(ctx.role === 'player' && team.players.includes(ctx.actor))) {
+    return reject('notAllowed', 'only the council or a player of the team can withdraw it');
+  }
+  if (team.withdrawn) return reject('alreadyWithdrawn', 'the team is already withdrawn');
+  return emit(state, ctx, { type: 'teamWithdrawn', teamId: team.id, ...withReason(input.reason) });
+}
+
+/**
+ * Brings a withdrawn team back from now on: it is paired again from the next round. What it forfeited stays
+ * forfeited (to undo a withdrawal that was a mistake, revert the withdrawal instead).
+ */
+export function reinstateTeam(
+  state: TournamentState,
+  input: { teamId: TeamId; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  const team = state.teams.find((candidate) => candidate.id === input.teamId);
+  if (!team) return reject('unknownTeam', `unknown team ${input.teamId}`);
+  if (!team.withdrawn) return reject('notWithdrawn', 'the team is not withdrawn');
+  if (state.layout?.plan.format === 'roundRobin' && !state.layout.teamOrder.includes(team.id)) {
+    return reject('notInSchedule', 'the team left before the round robin schedule was made and has no place in it');
+  }
+  return emit(state, ctx, { type: 'teamReinstated', teamId: team.id, ...withReason(input.reason) });
+}
+
+/** Removes a player from the team (or from standby): by the council, or by the player. The team plays on. */
+export function withdrawPlayer(
+  state: TournamentState,
+  input: { playerId: PlayerId; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx) && !(ctx.role === 'player' && ctx.actor === input.playerId)) {
+    return reject('notAllowed', 'only the council or the player can do this');
+  }
+  const known =
+    state.standby.includes(input.playerId) || state.teams.some((team) => team.players.includes(input.playerId));
+  if (!known) return reject('unknownPlayer', `player ${input.playerId} is not part of the tournament`);
+  return emit(state, ctx, { type: 'playerWithdrawn', playerId: input.playerId, ...withReason(input.reason) });
+}
+
+/** Replaces a player of a team by somebody who is not in a team (typically from standby). */
+export function substitutePlayer(
+  state: TournamentState,
+  input: { teamId: TeamId; out: PlayerId; in: PlayerId; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  const team = state.teams.find((candidate) => candidate.id === input.teamId);
+  if (!team) return reject('unknownTeam', `unknown team ${input.teamId}`);
+  if (!team.players.includes(input.out)) return reject('playerNotInTeam', `player ${input.out} is not in the team`);
+  if (state.teams.some((candidate) => candidate.players.includes(input.in))) {
+    return reject('playerAlreadyInTeam', `player ${input.in} already plays in a team`);
+  }
+  return emit(state, ctx, {
+    type: 'playerSubstituted',
+    teamId: team.id,
+    out: input.out,
+    in: input.in,
+    ...withReason(input.reason),
+  });
+}
+
+/** One team (or both) forfeits an encounter. Also possible after it was decided by games. */
+export function forfeitEncounter(
+  state: TournamentState,
+  input: { encounterId: EncounterId; by: Side | 'both'; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  const encounter = state.encounters[input.encounterId];
+  if (!encounter) return reject('unknownEncounter', `unknown encounter ${input.encounterId}`);
+  if (encounter.teamB === null) return reject('encounterIsBye', 'a bye cannot be forfeited');
+  if (input.by !== 'A' && input.by !== 'B' && input.by !== 'both') return reject('invalidInput', 'who forfeits?');
+  if (encounter.forfeit) return reject('alreadyForfeited', 'the encounter is already forfeited');
+  return emit(state, ctx, {
+    type: 'encounterForfeited',
+    encounterId: encounter.id,
+    by: input.by,
+    ...withReason(input.reason),
+  });
+}
+
+/** Corrects the result of a game that was reported, however long ago. Standings and later pairings follow. */
+export function overrideGame(
+  state: TournamentState,
+  input: { encounterId: EncounterId; gameNumber: number; winner: Side; score?: GameScore; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  const encounter = state.encounters[input.encounterId];
+  if (!encounter) return reject('unknownEncounter', `unknown encounter ${input.encounterId}`);
+  const current = encounter.games[input.gameNumber - 1]?.result;
+  if (!current) return reject('gameNotReported', `game ${input.gameNumber} has no result to override`);
+  if (input.winner !== 'A' && input.winner !== 'B') return reject('invalidInput', "the winner must be 'A' or 'B'");
+  const scoreError = checkScore(input.score, input.winner, false);
+  if (scoreError) return scoreError;
+  if (current.winner === input.winner && sameScore(current.score, input.score)) return NOTHING;
+  return emit(state, ctx, {
+    type: 'gameOverridden',
+    encounterId: encounter.id,
+    gameNumber: input.gameNumber,
+    winner: input.winner,
+    ...(input.score ? { score: { a: input.score.a, b: input.score.b } } : {}),
+    ...withReason(input.reason),
+  });
+}
+
+/**
+ * Changes settings of the tournament (`target` base), of a stage or of an encounter kind.
+ *
+ * Before the layout is frozen the change simply shows in previewLayout(). Afterwards it applies to what starts
+ * from then on: bestOf and the other encounter settings from the next round (or the final), game settings such
+ * as the map time limit from the next game. Encounters and games keep the settings they were started with. The
+ * number of rounds does not follow automatically after the freeze; use addSwissRound / dropSwissRound.
+ */
+export function changeSettings(
+  state: TournamentState,
+  input: { target?: SettingsTarget; patch: SettingsPatch; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  const target = input.target ?? { level: 'base' };
+  const issues = validateSettingsPatch(input.patch);
+  if (issues.length > 0) return reject('invalidSettings', issues.join('; '));
+  if (Object.values(input.patch).every((value) => value === undefined))
+    return reject('invalidInput', 'nothing to change');
+  if (input.patch.teamSize !== undefined && state.teams.length > 0) {
+    return reject('settingLocked', 'the team size cannot change once the teams are made');
+  }
+  const after = applySettingsPatch(state.settings, target, input.patch);
+  if (JSON.stringify(after) === JSON.stringify(state.settings)) return NOTHING;
+  return emit(state, ctx, { type: 'settingsChanged', target, patch: input.patch, ...withReason(input.reason) });
+}
+
+function checkSwissChange(state: TournamentState, ctx: CommandContext): CommandResult | null {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  if (getPhase(state) !== 'rounds') return reject('wrongPhase', 'rounds can only change while the rounds are played');
+  if (formatOf(state) !== 'swiss') return reject('notSwiss', 'only Swiss has a variable number of rounds');
+  return null;
+}
+
+/** One more Swiss round, up to the number of rounds of a full round robin. */
+export function addSwissRound(state: TournamentState, input: { reason?: string }, ctx: CommandContext): CommandResult {
+  const error = checkSwissChange(state, ctx);
+  if (error) return error;
+  if (totalRounds(state) + 1 > roundRobinRounds(state.layout!.plan.teamCount)) {
+    return reject('roundLimit', 'more rounds than a full round robin are not possible');
+  }
+  return emit(state, ctx, { type: 'swissRoundAdded', ...withReason(input.reason) });
+}
+
+/** One Swiss round less. A round that was already paired cannot be dropped. */
+export function dropSwissRound(state: TournamentState, input: { reason?: string }, ctx: CommandContext): CommandResult {
+  const error = checkSwissChange(state, ctx);
+  if (error) return error;
+  if (totalRounds(state) - 1 < Math.max(1, state.rounds.length)) {
+    return reject('roundLimit', 'the remaining rounds are already paired');
+  }
+  return emit(state, ctx, { type: 'swissRoundDropped', ...withReason(input.reason) });
+}
+
+/** Nothing new starts while paused (no round, no game); games that are running can still be reported. */
+export function pause(state: TournamentState, input: { reason?: string }, ctx: CommandContext): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  if (state.paused) return reject('paused', 'the tournament is already paused');
+  return emit(state, ctx, { type: 'paused', ...withReason(input.reason) });
+}
+
+export function resume(state: TournamentState, input: { reason?: string }, ctx: CommandContext): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  if (!state.paused) return reject('notPaused', 'the tournament is not paused');
+  return emit(state, ctx, { type: 'resumed', ...withReason(input.reason) });
+}
+
+/**
+ * Takes back a council action (or a withdrawal), whoever did it: the state becomes what it would be had the
+ * event never happened, except that nothing is unplayed. Reported games stay, pairings of rounds that were paired
+ * stay; standings and the pairings still to come follow from the new state. An encounter that was only decided
+ * by the reverted event (a forfeit, a withdrawal) is open again and has to be played.
+ *
+ * A revert is an event itself and can be reverted, which brings the original event back.
+ */
+export function revertEvent(
+  state: TournamentState,
+  input: { eventId: EventId; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  const target = state.events.find((event) => event.id === input.eventId);
+  if (!target) return reject('unknownEvent', `unknown event ${input.eventId}`);
+  if (!REVERTIBLE_EVENT_TYPES.includes(target.type)) {
+    return reject('notRevertible', `a ${target.type} event cannot be reverted`);
+  }
+  if (state.reverted.includes(target.id)) return reject('alreadyReverted', 'the event is already reverted');
+  return emit(state, ctx, { type: 'eventReverted', targetId: target.id, ...withReason(input.reason) });
+}

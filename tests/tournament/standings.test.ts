@@ -91,7 +91,7 @@ describe('computeStandings', () => {
   });
 
   it('orders a three-way tie by the wins among the tied teams when they differ', () => {
-    // T1, T2, T3 on 2 points. Among them: T3 beat both, T2 beat T1.
+    // T1, T2 and T3 have 2 points behind T5 (3). Among the three: T3 beat both, T2 beat T1.
     const rows = computeStandings({
       format: 'roundRobin',
       teams: teams(5),
@@ -105,13 +105,23 @@ describe('computeStandings', () => {
         win('T4', 'T3'),
         win('T5', 'T3'),
         win('T5', 'T2'),
-        win('T4', 'T5'),
+        win('T5', 'T4'),
       ],
     });
-    // Points: T1 2, T2 2, T3 2, T4 2, T5 2: all five are tied and all have met, wins among them equal the points.
-    expect(rows.every((row) => row.points === 2)).toBe(true);
-    expect(order(rows)).toEqual(['T1', 'T2', 'T3', 'T4', 'T5']);
-    expect(rows[1].decidedBy).toBe('seed');
+    expect(rows.map((row) => [row.teamId, row.points])).toEqual([
+      ['T5', 3],
+      ['T3', 2],
+      ['T2', 2],
+      ['T1', 2],
+      ['T4', 1],
+    ]);
+    expect(rows[2].decidedBy).toBe('headToHead');
+    expect(explainRanking(rows, 'T1', 'T3')).toMatchObject({
+      higher: 'T3',
+      criterion: 'headToHead',
+      higherValue: 2,
+      lowerValue: 0,
+    });
   });
 
   it('skips head-to-head in Swiss when the tied teams have not all met, and uses Buchholz', () => {
