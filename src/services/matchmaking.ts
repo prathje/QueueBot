@@ -5,6 +5,7 @@ import { RatingService } from './rating';
 import { shuffled, randomElement, generateCombinations } from '../utils';
 import { ordinal } from 'openskill';
 import { MatchResult } from '../models/MatchResult';
+import { resolveMapSelectionConfig, trimMapPool } from './map_selection';
 
 export enum MatchmakingAlgorithm {
   RANDOM_TEAMS = 'random teams',
@@ -39,7 +40,19 @@ export class MatchmakingService {
 
     const selectedPlayers = this.selectPlayersForMatch(playersInQueue, queue.playerCount);
     const teams = await this.createTeams(selectedPlayers, queue.matchmakingAlgorithm as MatchmakingAlgorithm);
-    const map = await this.selectMap(queue.mapPool, queue.id, selectedPlayers);
+    // 'random': the map is picked here, as ever. 'ban' / 'vote': the match gets the pool its players select from
+    // after the ready-up (see MatchHandler), and no map yet - unless there is nothing to select from.
+    const mapSelection = resolveMapSelectionConfig(queue.mapSelection);
+    let map: string | null;
+    let mapPool: string[] | undefined;
+    if (mapSelection.mode === 'random') {
+      map = await this.selectMap(queue.mapPool, queue.id, selectedPlayers);
+    } else {
+      mapPool = await this.selectMapPool(queue.mapPool, mapSelection.poolSize, queue.id, selectedPlayers);
+      // Like the random pick: a queue without maps cannot produce a match.
+      if (mapPool.length === 0) throw new Error('Cannot select a map from an empty map pool');
+      map = mapPool.length === 1 ? mapPool[0] : null;
+    }
 
     const match: IMatch = {
       id: uuidv4(),
@@ -48,6 +61,7 @@ export class MatchmakingService {
       players: selectedPlayers,
       teams,
       map,
+      ...(mapPool && map === null ? { mapPool } : {}),
       state: MatchState.INITIAL,
       discordChannelId: null,
       discordVoiceChannel1Id: null,
@@ -179,7 +193,29 @@ export class MatchmakingService {
       : { team1: selected.team1, team2: selected.team2 };
   }
 
-  private async selectMap(mapPool: string[], queueId: string, players: string[]): Promise<string> {
+  /**
+   * Which of the two teams is rated lower, going by the predicted outcome (the hint for the map selection's
+   * `firstBan: 'lowerRated'`). Null if that cannot be told: an empty team, even odds, or ratings that cannot be read.
+   */
+  async lowerRatedTeam(teams: { team1: string[]; team2: string[] }): Promise<1 | 2 | null> {
+    try {
+      if (teams.team1.length === 0 || teams.team2.length === 0) return null;
+      const ratings = async (players: string[]) =>
+        Promise.all(players.map((playerId) => this.ratingService.getPlayerRating(playerId)));
+      const [team1Wins, team2Wins] = await this.ratingService.predictWin([
+        await ratings(teams.team1),
+        await ratings(teams.team2),
+      ]);
+      if (!Number.isFinite(team1Wins) || !Number.isFinite(team2Wins) || team1Wins === team2Wins) return null;
+      return team1Wins < team2Wins ? 1 : 2;
+    } catch (error) {
+      console.error('Error comparing the team ratings, the first map ban is drawn at random:', error);
+      return null;
+    }
+  }
+
+  /** The maps that were the last map of one of these players in this queue. */
+  private async recentlyPlayedMaps(queueId: string, players: string[]): Promise<Set<string>> {
     // For each player, find their most recent completed match in this queue
     const lastMatches = await MatchResult.aggregate([
       { $match: { queueId, players: { $in: players } } },
@@ -189,9 +225,28 @@ export class MatchmakingService {
       { $group: { _id: '$players', map: { $first: '$map' } } },
     ]);
 
-    const playedMaps = new Set(lastMatches.map((r: { map: string }) => r.map));
+    return new Set(lastMatches.map((r: { map: string }) => r.map));
+  }
+
+  private async selectMap(mapPool: string[], queueId: string, players: string[]): Promise<string> {
+    const playedMaps = await this.recentlyPlayedMaps(queueId, players);
     const filteredPool = mapPool.filter((m) => !playedMaps.has(m));
 
     return randomElement(filteredPool.length > 0 ? filteredPool : mapPool);
+  }
+
+  /**
+   * The pool a match bans or votes its map from: the queue's pool, cut down at random to `size` maps if it is
+   * larger. Like selectMap it avoids what the players played last: those maps are only kept if the others do not
+   * fill the pool. If the last maps cannot be read, the pool is cut without that preference.
+   */
+  private async selectMapPool(mapPool: string[], size: number, queueId: string, players: string[]): Promise<string[]> {
+    let playedMaps = new Set<string>();
+    try {
+      playedMaps = await this.recentlyPlayedMaps(queueId, players);
+    } catch (error) {
+      console.error('Error reading the recently played maps, trimming the map pool without them:', error);
+    }
+    return trimMapPool(mapPool, size, playedMaps, Math.random);
   }
 }

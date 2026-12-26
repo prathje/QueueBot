@@ -8,6 +8,7 @@ import {
   findMatch,
   joinQueue,
   penaltyOf,
+  readyUp,
   startMatch,
   vote,
 } from './helpers';
@@ -34,6 +35,7 @@ describe('slash commands', () => {
       'queue_disable',
       'queue_enable',
       'queue_set_algorithm',
+      'queue_set_map_selection',
       'queue_map_add',
       'queue_map_remove',
       'queue_unban',
@@ -54,6 +56,7 @@ describe('slash commands', () => {
       await alice.slash('queue_disable', { in: queue, force: true }),
       await alice.slash('queue_enable', { in: queue, force: true }),
       await alice.slash('queue_set_algorithm', { in: queue, force: true, options: { algorithm: 'random teams' } }),
+      await alice.slash('queue_set_map_selection', { in: queue, force: true, options: { mode: 'ban' } }),
       await alice.slash('queue_map_add', { in: queue, force: true, options: { map: 'dm_new' } }),
       await alice.slash('queue_map_remove', { in: queue, force: true, options: { map: 'ctf_one' } }),
       await alice.slash('queue_unban', { in: queue, force: true, options: { user: alice.id } }),
@@ -71,6 +74,7 @@ describe('slash commands', () => {
     }
     expect(queue.history[0].findButton('Join Queue')?.disabled).toBe(false);
     expect(fields(queue.history[0])).toMatchObject({ Algorithm: 'fair teams' });
+    expect(fields(queue.history[0])).not.toHaveProperty('Map Selection');
     expect(queue.history[0].text).not.toContain('dm_new');
     expect(queue.history[0].text).toContain('ctf_one');
   });
@@ -673,6 +677,110 @@ describe('slash commands', () => {
           'fair top 3',
           'fair top 4',
         ]);
+      });
+    });
+
+    describe('queue_set_map_selection', () => {
+      const setMode = (mode: string, channel: EmulatedTextChannel = queue) =>
+        admin.slash('queue_set_map_selection', { in: channel, options: { mode } });
+
+      it('switches the queue to map bans and shows it', async () => {
+        const reply = await setMode('ban');
+        await world.advance(MESSAGE_UPDATE_MS);
+
+        expect(reply.content).toBe(
+          'Queue **Duel 2v2** map selection set to **Ban**: once everyone is ready, the teams take turns banning a ' +
+            'map until one is left. This applies to new matches and lasts until the bot restarts.',
+        );
+        expect(reply.ephemeral).toBe(true);
+        expect(fields(queue.history[0])).toEqual({
+          'Players in Queue': '0/4',
+          Algorithm: 'fair teams',
+          'Map Selection': 'Map bans',
+        });
+      });
+
+      it('switches the queue to a map vote, and back to a random map', async () => {
+        const vote = await setMode('vote');
+        await world.advance(MESSAGE_UPDATE_MS);
+        expect(vote.content).toContain('map selection set to **Vote**: once everyone is ready, the players vote');
+        expect(fields(queue.history[0])['Map Selection']).toBe('Map vote');
+
+        const random = await setMode('random');
+        await world.advance(MESSAGE_UPDATE_MS);
+        expect(random.content).toBe(
+          'Queue **Duel 2v2** map selection set to **Random**: the map is picked when a match is created. ' +
+            'This applies to new matches and lasts until the bot restarts.',
+        );
+        expect(fields(queue.history[0])).toEqual({ 'Players in Queue': '0/4', Algorithm: 'fair teams' });
+      });
+
+      it('only offers the known modes', () => {
+        expect(world.discord.command('queue_set_map_selection')?.options[0].choices.map((c: any) => c.value)).toEqual([
+          'random',
+          'ban',
+          'vote',
+        ]);
+      });
+
+      it('refuses a mode that is not one, should Discord ever deliver it', async () => {
+        const reply = await admin.slash('queue_set_map_selection', {
+          in: queue,
+          force: true,
+          options: { mode: 'coinflip' },
+        });
+        await world.advance(MESSAGE_UPDATE_MS);
+
+        expect(reply.content).toBe('`coinflip` is not a map selection mode.');
+        expect(fields(queue.history[0])).not.toHaveProperty('Map Selection');
+      });
+
+      it('only works in a queue channel, and only changes that queue', async () => {
+        const elsewhere = await setMode('ban', leaderboard);
+        await setMode('ban', world.channel('duel-1v1'));
+        await world.advance(MESSAGE_UPDATE_MS);
+
+        expect(elsewhere.content).toBe('This command can only be used in a queue channel.');
+        expect(fields(world.channel('duel-1v1').history[0])['Map Selection']).toBe('Map bans');
+        expect(fields(queue.history[0])).not.toHaveProperty('Map Selection');
+      });
+
+      it('the next match of the queue selects its map by ban; the other queue still gets a random map', async () => {
+        await setMode('ban');
+
+        const banned = await findMatch(world, 'duel-2v2', ['alice', 'bob', 'carol', 'dave']);
+        const random = await findMatch(world, 'duel-1v1', ['erin', 'frank']);
+
+        expect(banned.doc()).toMatchObject({
+          map: null,
+          mapPool: ['ctf_one', 'ctf_two', 'ctf_three'],
+          mapSelection: { mode: 'ban', bans: [], votes: [] },
+        });
+        expect(['dm_one', 'dm_two']).toContain(random.doc().map);
+        expect(random.doc()).not.toHaveProperty('mapPool');
+        expect(random.doc()).not.toHaveProperty('mapSelection');
+      });
+
+      it('a match that is already running keeps the mode it was created with', async () => {
+        const match = await findMatch(world, 'duel-2v2', ['alice', 'bob', 'carol', 'dave']);
+        const map = match.doc().map;
+        await setMode('ban');
+
+        await readyUp(world, match);
+
+        expect(match.doc()).toMatchObject({ state: 'in_progress', map });
+      });
+
+      it('is not stored: after a restart the queue is back on its configured mode', async () => {
+        await setMode('ban');
+
+        await world.restartBot();
+        await world.advance(MESSAGE_UPDATE_MS);
+
+        expect(fields(world.channel('duel-2v2').history[0])).toEqual({
+          'Players in Queue': '0/4',
+          Algorithm: 'fair teams',
+        });
       });
     });
 

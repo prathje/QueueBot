@@ -32,6 +32,22 @@ export const commands = [
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
   new SlashCommandBuilder()
+    .setName('queue_set_map_selection')
+    .setDescription('Set how the matches of this queue get their map (Admin only)')
+    .addStringOption((option) =>
+      option
+        .setName('mode')
+        .setDescription('Random map, map bans by the teams, or a map vote by the players')
+        .setRequired(true)
+        .addChoices(
+          { name: 'Random', value: 'random' },
+          { name: 'Ban', value: 'ban' },
+          { name: 'Vote', value: 'vote' },
+        ),
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
     .setName('queue_map_add')
     .setDescription('Add a map to the queue map pool (Admin only)')
     .addStringOption((option) => option.setName('map').setDescription('The map name to add').setRequired(true))

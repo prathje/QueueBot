@@ -11,6 +11,7 @@ import { ApplicationCommandOptionType, PermissionFlagsBits } from 'discord.js';
 import { commands } from '../src/commands';
 import { exportCommands } from '../src/commands/export';
 import { MatchmakingAlgorithm } from '../src/services/matchmaking';
+import { MAP_SELECTION_MODES } from '../src/services/map_selection';
 
 const definitions = commands.map((command) => command.toJSON());
 const definition = (name: string) => definitions.find((candidate) => candidate.name === name)!;
@@ -21,6 +22,7 @@ describe('slash command definitions', () => {
       'queue_disable',
       'queue_enable',
       'queue_set_algorithm',
+      'queue_set_map_selection',
       'queue_map_add',
       'queue_map_remove',
       'queue_unban',
@@ -134,6 +136,28 @@ describe('slash command definitions', () => {
 
       names.forEach((name: string) => expect(name.length).toBeGreaterThan(0));
       expect(new Set(names).size).toBe(names.length);
+    });
+  });
+
+  describe('queue_set_map_selection', () => {
+    const options = definition('queue_set_map_selection').options as any[];
+
+    test('takes one required string option "mode"', () => {
+      expect(options).toHaveLength(1);
+      expect(options[0]).toMatchObject({
+        name: 'mode',
+        type: ApplicationCommandOptionType.String,
+        required: true,
+      });
+    });
+
+    test('offers exactly the modes the map selection knows', () => {
+      expect(options[0].choices.map((choice: { name: string; value: string }) => [choice.name, choice.value])).toEqual([
+        ['Random', 'random'],
+        ['Ban', 'ban'],
+        ['Vote', 'vote'],
+      ]);
+      expect(options[0].choices.map((choice: { value: string }) => choice.value)).toEqual([...MAP_SELECTION_MODES]);
     });
   });
 

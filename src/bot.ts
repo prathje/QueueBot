@@ -22,6 +22,7 @@ import { Queue } from './services/queue';
 import { MatchState, getTeamName } from './types';
 import { normaliseMatchIdInput } from './utils';
 import { adminAlerts } from './services/admin_alerts';
+import { MAP_SELECTION_MODES, MapSelectionMode } from './services/map_selection';
 
 /** The part of a match id that the name of its channel shows (`match-<these characters>`). */
 const SHORT_MATCH_ID_LENGTH = 8;
@@ -162,6 +163,9 @@ export const DEFAULT_GAMEMODE_CONFIGS: GamemodeConfig[] = [
         mapPool: ['ctf_test'],
         playerCount: 2,
         matchmakingAlgorithm: MatchmakingAlgorithm.FAIR_TEAMS,
+        // The one queue that bans its map. With a single map there is nothing to ban: add maps with
+        // /queue_map_add to try the map selection out.
+        mapSelection: { mode: 'ban' },
       },
     ],
   },
@@ -394,6 +398,7 @@ export class QueueBot {
         commandName === 'queue_disable' ||
         commandName === 'queue_enable' ||
         commandName === 'queue_set_algorithm' ||
+        commandName === 'queue_set_map_selection' ||
         commandName === 'queue_map_add' ||
         commandName === 'queue_map_remove'
       ) {
@@ -442,6 +447,26 @@ export class QueueBot {
           await targetQueue.setAlgorithm(algorithm);
           await interaction.reply({
             content: `Queue **${targetQueue.getDisplayName()}** algorithm set to **${displayName}**.`,
+            ephemeral: true,
+          });
+        } else if (commandName === 'queue_set_map_selection') {
+          const modeChoice = interaction.options.getString('mode', true);
+          if (!MAP_SELECTION_MODES.includes(modeChoice as MapSelectionMode)) {
+            await interaction.reply({ content: `\`${modeChoice}\` is not a map selection mode.`, ephemeral: true });
+            return;
+          }
+          const mode = modeChoice as MapSelectionMode;
+          const modeDescriptions: Record<MapSelectionMode, string> = {
+            random: '**Random**: the map is picked when a match is created.',
+            ban: '**Ban**: once everyone is ready, the teams take turns banning a map until one is left.',
+            vote: '**Vote**: once everyone is ready, the players vote for the map.',
+          };
+
+          await targetQueue.setMapSelectionMode(mode);
+          await interaction.reply({
+            content:
+              `Queue **${targetQueue.getDisplayName()}** map selection set to ${modeDescriptions[mode]} ` +
+              'This applies to new matches and lasts until the bot restarts.',
             ephemeral: true,
           });
         } else if (commandName === 'queue_map_add') {

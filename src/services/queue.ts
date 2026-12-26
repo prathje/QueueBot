@@ -15,7 +15,8 @@ import {
 import { IQueue, IMatch, IMatchResult } from '../types';
 import { PlayerService } from './players';
 import { MatchmakingService, MatchmakingAlgorithm } from './matchmaking';
-import { MatchHandler, MatchEndEvent } from './match_handler';
+import { MatchHandler, MatchEndEvent, MatchMapSelectionOptions } from './match_handler';
+import { MapSelectionConfig, MapSelectionMode, resolveMapSelectionConfig } from './map_selection';
 import { QueueBlock, queueBlockAutojoinRefusal, queueBlockJoinRefusal } from './queue_penalties';
 import { Mutex } from '../utils/mutex';
 import { MessageUpdater } from '../utils/message_updater';
@@ -53,6 +54,8 @@ export class Queue {
   private readyPlayersToRequeue: Map<string, string[]> = new Map();
   /** The putting back of ready players that is still running, see requeueReadyPlayers. Never rejects. */
   private pendingRequeues: Promise<void> = Promise.resolve();
+  /** How the matches of this queue get their map: the configured `mapSelection`, validated, with the defaults. */
+  private mapSelection: MapSelectionConfig;
 
   constructor(
     client: Client,
@@ -68,6 +71,8 @@ export class Queue {
     this.guild = guild;
     this.category = category;
     this.config = config;
+    // Throws on an invalid configuration: better no queue than one that fails with every match.
+    this.mapSelection = resolveMapSelectionConfig(config.mapSelection);
     this.matchmakingMutex = matchmakingMutex;
     this.resultsChannel = resultsChannel;
     this.onMatchResult = onMatchResult || null;
@@ -183,6 +188,15 @@ export class Queue {
           { name: 'Algorithm', value: this.config.matchmakingAlgorithm, inline: true },
         )
         .setColor(0x00ae86); // Green color for enabled
+    }
+
+    // Only a queue whose players ban or vote the map says so; a random map is what queues always had.
+    if (this.mapSelection.mode !== 'random') {
+      embed.addFields({
+        name: 'Map Selection',
+        value: this.mapSelection.mode === 'ban' ? 'Map bans' : 'Map vote',
+        inline: true,
+      });
     }
 
     return embed;
@@ -796,6 +810,7 @@ export class Queue {
           players: this.playerService.getPlayersInQueue(this.config.id),
           discordChannelId: this.channel?.id,
           disabled: this.disabled,
+          mapSelection: this.mapSelection,
         };
 
         const match = await this.matchmakingService.processQueue(queueData);
@@ -817,6 +832,8 @@ export class Queue {
 
             // The players leave all their queues (which get notified) and are marked as being in this match.
             await this.playerService.onPlayersFoundMatch(match.players, match.id);
+
+            const mapSelection = await this.mapSelectionFor(match);
 
             matchHandler = new MatchHandler({
               client: this.client,
@@ -842,6 +859,7 @@ export class Queue {
               },
               onMatchResult: this.onMatchResult,
               onMatchEnd: (event: MatchEndEvent) => this.penalizeAfterMatch(match, event),
+              options: { mapSelection },
             });
             // The match gets saved in the db and its channels are created in here.
             await matchHandler.initialize();
@@ -994,6 +1012,38 @@ export class Queue {
     // Update the queue message to reflect the new algorithm
     await this.updateQueueMessage();
     console.log(`Queue ${this.config.displayName} algorithm updated to ${algorithm}`);
+  }
+
+  getMapSelectionMode(): MapSelectionMode {
+    return this.mapSelection.mode;
+  }
+
+  /**
+   * Changes how the next matches of this queue get their map. Like setAlgorithm it is not stored anywhere: after a
+   * restart the queue is back on its configured mode. Matches that are already running keep theirs.
+   */
+  async setMapSelectionMode(mode: MapSelectionMode): Promise<void> {
+    console.log(`Setting map selection for queue ${this.config.displayName} to: ${mode}`);
+    this.mapSelection = resolveMapSelectionConfig({ ...this.mapSelection, mode });
+    // Update the queue message to reflect the new mode
+    await this.updateQueueMessage();
+    console.log(`Queue ${this.config.displayName} map selection updated to ${mode}`);
+  }
+
+  /**
+   * The map selection options of one match: the queue's configuration as it is right now (a later change of the
+   * mode must not reach a running match), plus the lower rated team if the first ban depends on it.
+   */
+  private async mapSelectionFor(match: IMatch): Promise<MatchMapSelectionOptions> {
+    const selection: MatchMapSelectionOptions = { ...this.mapSelection };
+    if (selection.mode === 'ban' && selection.firstBan === 'lowerRated' && !match.map) {
+      try {
+        selection.lowerRatedTeam = await this.matchmakingService.lowerRatedTeam(match.teams);
+      } catch (error) {
+        console.error(`Error finding the lower rated team of match ${match.id}:`, error);
+      }
+    }
+    return selection;
   }
 
   async addMap(mapName: string): Promise<boolean> {

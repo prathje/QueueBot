@@ -26,7 +26,7 @@ import { MatchmakingAlgorithm, MatchmakingService } from '../src/services/matchm
 import { PlayerService } from '../src/services/players';
 import { RatingService } from '../src/services/rating';
 import { IMatch, IQueue, MatchState } from '../src/types';
-import { fakeDb, makeMatchResult, seededRandom } from './helpers/rating_fakes';
+import { fakeDb, fakeModels, makeMatchResult, seededRandom } from './helpers/rating_fakes';
 
 const GAMEMODE = 'ctf';
 const QUEUE = 'ctf-2v2';
@@ -673,6 +673,131 @@ describe('MatchmakingService.processQueue', () => {
     // Current behaviour, pinned so that a change is deliberate: a queue without maps cannot produce a match.
     test('rejects when the map pool is empty', async () => {
       await expect(service.processQueue(duel({ mapPool: [] }))).rejects.toThrow();
+    });
+  });
+
+  describe.each(['ban', 'vote'] as const)('map selection by %s', (mode) => {
+    const SEVEN = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm7'];
+    const duel = (overrides: Partial<IQueue> = {}) =>
+      makeQueue({ playerCount: 2, mapSelection: { mode }, ...overrides });
+
+    beforeEach(() => {
+      queued('a', 'b');
+    });
+
+    test('the match gets no map but the pool to select from', async () => {
+      const match = (await service.processQueue(duel()))!;
+
+      expect(match.map).toBeNull();
+      expect(match.mapPool).toEqual(['ctf_a', 'ctf_b', 'ctf_c']);
+      expect(match.mapSelection).toBeUndefined();
+    });
+
+    test('a single-map pool leaves nothing to select: the match has its map', async () => {
+      const match = (await service.processQueue(duel({ mapPool: ['only'] })))!;
+
+      expect(match.map).toBe('only');
+      expect(match).not.toHaveProperty('mapPool');
+    });
+
+    test('a pool that is larger than poolSize (5 by default) is cut down at random, in pool order', async () => {
+      const next = seededRandom(3);
+      random.mockImplementation(() => next());
+      const seen = new Set<string>();
+
+      for (let i = 0; i < 40; i++) {
+        const { mapPool } = (await service.processQueue(duel({ mapPool: SEVEN })))!;
+        expect(mapPool).toHaveLength(5);
+        expect(mapPool).toEqual(SEVEN.filter((map) => mapPool!.includes(map)));
+        mapPool!.forEach((map) => seen.add(map));
+      }
+      expect([...seen].sort()).toEqual(SEVEN);
+    });
+
+    test('uses the configured poolSize', async () => {
+      const match = (await service.processQueue(duel({ mapPool: SEVEN, mapSelection: { mode, poolSize: 3 } })))!;
+
+      expect(match.mapPool).toHaveLength(3);
+    });
+
+    test('poolSize 1 picks the map right away, like a random selection', async () => {
+      const match = (await service.processQueue(duel({ mapPool: SEVEN, mapSelection: { mode, poolSize: 1 } })))!;
+
+      expect(SEVEN).toContain(match.map);
+      expect(match).not.toHaveProperty('mapPool');
+    });
+
+    test('when the pool is cut, the maps the players played last are the first to go', async () => {
+      playedMap(['a', 'x'], 'm2', 10);
+      playedMap(['b', 'y'], 'm6', 20);
+      const next = seededRandom(5);
+      random.mockImplementation(() => next());
+
+      for (let i = 0; i < 20; i++) {
+        expect((await service.processQueue(duel({ mapPool: SEVEN })))!.mapPool).toEqual(['m1', 'm3', 'm4', 'm5', 'm7']);
+      }
+    });
+
+    test('a pool that is not cut keeps the maps that were played last: the players can ban them', async () => {
+      playedMap(['a', 'x'], 'ctf_a', 10);
+
+      expect((await service.processQueue(duel()))!.mapPool).toEqual(['ctf_a', 'ctf_b', 'ctf_c']);
+    });
+
+    test('the pool is still cut when the last maps cannot be read', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => undefined);
+      jest.spyOn(fakeModels.MatchResult, 'aggregate').mockRejectedValueOnce(new Error('database down'));
+
+      expect((await service.processQueue(duel({ mapPool: SEVEN })))!.mapPool).toHaveLength(5);
+    });
+
+    test('rejects when the map pool is empty, like a random selection', async () => {
+      await expect(service.processQueue(duel({ mapPool: [] }))).rejects.toThrow('empty map pool');
+    });
+
+    test('rejects an invalid map selection', async () => {
+      await expect(service.processQueue(duel({ mapSelection: { mode, poolSize: 0 } }))).rejects.toThrow(/poolSize/);
+    });
+  });
+
+  describe('map selection: random mode set explicitly', () => {
+    test('picks the map exactly like a queue without a map selection', async () => {
+      queued('a', 'b');
+      playedMap(['a', 'x'], 'ctf_c', 10);
+
+      const match = (await service.processQueue(makeQueue({ playerCount: 2, mapSelection: { mode: 'random' } })))!;
+
+      expect(match.map).toBe('ctf_b');
+      expect(match).not.toHaveProperty('mapPool');
+      expect(match).not.toHaveProperty('mapSelection');
+    });
+  });
+
+  describe('lowerRatedTeam', () => {
+    test('names the team that is predicted to lose', async () => {
+      seedRating('strong', 35);
+      seedRating('weak', 15);
+
+      await expect(service.lowerRatedTeam({ team1: ['strong'], team2: ['weak'] })).resolves.toBe(2);
+      await expect(service.lowerRatedTeam({ team1: ['weak'], team2: ['strong'] })).resolves.toBe(1);
+    });
+
+    test('goes by the whole team', async () => {
+      seedRating('a', 40);
+      seedRating('b', 10);
+      seedRating('c', 28);
+      seedRating('d', 28);
+
+      await expect(service.lowerRatedTeam({ team1: ['a', 'b'], team2: ['c', 'd'] })).resolves.toBe(1);
+    });
+
+    test('is null for even teams, for an empty team and when the ratings cannot be read', async () => {
+      jest.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      await expect(service.lowerRatedTeam({ team1: ['new1'], team2: ['new2'] })).resolves.toBeNull();
+      await expect(service.lowerRatedTeam({ team1: ['new1'], team2: [] })).resolves.toBeNull();
+      jest.spyOn(RatingService.prototype, 'getPlayerRating').mockRejectedValue(new Error('database down'));
+      await expect(service.lowerRatedTeam({ team1: ['new1'], team2: ['new2'] })).resolves.toBeNull();
     });
   });
 });
