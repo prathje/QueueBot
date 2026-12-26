@@ -817,9 +817,10 @@ export class MatchHandler {
       this.messageUpdater = null;
     }
 
+    // Only players who are still in THIS match are released; players the service does not know are skipped.
     for (const playerId of this.match.players) {
       try {
-        await this.playerService.setPlayerMatch(playerId, null);
+        await this.playerService.clearPlayerMatch(playerId, this.match.id);
       } catch (error) {
         console.error(`Error clearing match ${this.match.id} of player ${playerId}:`, error);
       }

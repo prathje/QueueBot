@@ -12,7 +12,7 @@ import {
   Message,
   MessageFlags,
 } from 'discord.js';
-import { IQueue, IMatchResult } from '../types';
+import { IQueue, IMatch, IMatchResult } from '../types';
 import { PlayerService } from './players';
 import { MatchmakingService, MatchmakingAlgorithm } from './matchmaking';
 import { MatchHandler } from './match_handler';
@@ -193,16 +193,21 @@ export class Queue {
       .setStyle(ButtonStyle.Secondary);
 
     const pingRoleAddButton = new ButtonBuilder()
-        .setCustomId(`ping_role_add_${this.config.id}`)
-        .setLabel('🔥 Enable LFG')
-        .setStyle(ButtonStyle.Secondary);
+      .setCustomId(`ping_role_add_${this.config.id}`)
+      .setLabel('🔥 Enable LFG')
+      .setStyle(ButtonStyle.Secondary);
 
     const pingRoleRemoveButton = new ButtonBuilder()
-        .setCustomId(`ping_role_remove_${this.config.id}`)
-        .setLabel('😴 Disable LFG')
-        .setStyle(ButtonStyle.Secondary);
+      .setCustomId(`ping_role_remove_${this.config.id}`)
+      .setLabel('😴 Disable LFG')
+      .setStyle(ButtonStyle.Secondary);
 
-    return new ActionRowBuilder<ButtonBuilder>().addComponents(joinButton, leaveButton, pingRoleAddButton, pingRoleRemoveButton /*, refreshButton */);
+    return new ActionRowBuilder<ButtonBuilder>().addComponents(
+      joinButton,
+      leaveButton,
+      pingRoleAddButton,
+      pingRoleRemoveButton /*, refreshButton */,
+    );
   }
 
   private setupInteractionHandlers(): void {
@@ -279,7 +284,6 @@ export class Queue {
 
       await this.updateQueueMessage();
       await this.checkForMatch();
-
     } catch (error) {
       console.error('Error handling join queue:', error);
       await interaction.reply({
@@ -334,7 +338,6 @@ export class Queue {
     }
   }
 
-
   private async handlePingRoleAdd(interaction: ButtonInteraction): Promise<void> {
     try {
       if (!this.pingRole) {
@@ -345,7 +348,7 @@ export class Queue {
         return;
       }
 
-      const role = this.guild.roles.cache.find(r => r.name === this.pingRole);
+      const role = this.guild.roles.cache.find((r) => r.name === this.pingRole);
 
       if (!role) {
         await interaction.reply({
@@ -381,7 +384,6 @@ export class Queue {
         content: '🚀 Notifications Enabled!',
         flags: MessageFlags.Ephemeral,
       });
-
     } catch (error) {
       console.error('Error handling ping role add:', error);
       // Check if we already replied to avoid Discord API error
@@ -409,7 +411,7 @@ export class Queue {
         return;
       }
 
-      const role = this.guild.roles.cache.find(r => r.name === this.pingRole);
+      const role = this.guild.roles.cache.find((r) => r.name === this.pingRole);
 
       if (!role) {
         await interaction.reply({
@@ -432,7 +434,7 @@ export class Queue {
       // Check if user doesn't have the role
       if (!interactionUser.roles.cache.has(role.id)) {
         await interaction.reply({
-          content: 'You don\'t have LFG notifications enabled!',
+          content: "You don't have LFG notifications enabled!",
           flags: MessageFlags.Ephemeral,
         });
         return;
@@ -445,7 +447,6 @@ export class Queue {
         content: '👀 Notifications Disabled!',
         flags: MessageFlags.Ephemeral,
       });
-
     } catch (error) {
       console.error('Error handling ping role remove:', error);
       // Check if we already replied to avoid Discord API error
@@ -509,7 +510,6 @@ export class Queue {
 
     // Update queue display and check for matches only once after all additions
     if (successful.length > 0) {
-
       console.log(
         `Successfully added ${successful.length} players to queue ${this.config.id}, ${failed.length} failed`,
       );
@@ -563,7 +563,12 @@ export class Queue {
             this.resultsChannel,
             this.onMatchResult,
           );
-          await matchHandler.initialize();
+          try {
+            await matchHandler.initialize();
+          } catch (error) {
+            await this.rollbackFailedMatch(matchHandler, match, error);
+            return;
+          }
           this.activeMatches.set(match.id, matchHandler);
 
           this.updateQueueMessage();
@@ -572,6 +577,36 @@ export class Queue {
       .catch((error) => {
         console.error('Error checking for match:', error);
       });
+  }
+
+  /**
+   * Undoes a match whose handler could not be initialised (e.g. Discord refused to create a channel), so that its
+   * players are not locked in a match that does not exist until the next restart.
+   *
+   * forceCancel does the work: it deletes whatever channels the handler managed to create, removes its interaction
+   * listener, marks the Match document as cancelled/closed and releases the players. The players are NOT put back
+   * into the queue: the same failure would most likely just repeat.
+   */
+  private async rollbackFailedMatch(matchHandler: MatchHandler, match: IMatch, error: unknown): Promise<void> {
+    console.error(`Could not set up match ${match.id}, rolling it back:`, error);
+
+    try {
+      await matchHandler.forceCancel('The match could not be set up');
+    } catch (cancelError) {
+      console.error(`Error cancelling match ${match.id} during rollback:`, cancelError);
+    }
+
+    // Belt and braces: whatever happened above, nobody may stay locked in this match.
+    for (const playerId of match.players) {
+      try {
+        await this.playerService.clearPlayerMatch(playerId, match.id);
+      } catch (clearError) {
+        console.error(`Error releasing player ${playerId} from match ${match.id}:`, clearError);
+      }
+    }
+
+    this.activeMatches.delete(match.id);
+    await this.updateQueueMessage();
   }
 
   getActiveMatches(): MatchHandler[] {
@@ -735,10 +770,7 @@ export class Queue {
       } catch (error) {
         // DMs may be disabled or the user unreachable — log and move on so
         // shutdown can still proceed for the rest of the queue.
-        console.error(
-          `Error DMing player ${playerId} about ${this.config.displayName} restart:`,
-          error,
-        );
+        console.error(`Error DMing player ${playerId} about ${this.config.displayName} restart:`, error);
       }
     }
 
@@ -746,10 +778,7 @@ export class Queue {
       try {
         await this.playerService.removePlayerFromQueue(playerId, this.config.id);
       } catch (error) {
-        console.error(
-          `Error removing player ${playerId} from queue ${this.config.id}:`,
-          error,
-        );
+        console.error(`Error removing player ${playerId} from queue ${this.config.id}:`, error);
       }
     }
   }

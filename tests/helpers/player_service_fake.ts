@@ -7,7 +7,7 @@
  *   players.seed('p1', { currentMatch: 'match-1' });
  *
  * It keeps players in memory and mirrors the real service where that matters to callers (setPlayerMatch and the
- * queue methods throw 'Player not found' for unknown players). Assert on `players.get(id)` rather than on calls
+ * queue methods throw 'Player not found' for unknown players, clearPlayerMatch does not). Assert on `players.get(id)` rather than on calls
  * where possible. If PlayerService grows a method, add it here.
  */
 import { IPlayer } from '../../src/types';
@@ -22,6 +22,7 @@ export interface FakePlayerService {
   removePlayerFromQueue: jest.Mock;
   onPlayersFoundMatch: jest.Mock;
   setPlayerMatch: jest.Mock;
+  clearPlayerMatch: jest.Mock;
   isPlayerInQueue: jest.Mock;
   isPlayerInMatch: jest.Mock;
   getPlayersInQueue: jest.Mock;
@@ -80,6 +81,12 @@ export function createFakePlayerService(): FakePlayerService {
     }),
     setPlayerMatch: jest.fn(async (discordId: string, matchId: string | null) => {
       require_(discordId).currentMatch = matchId;
+    }),
+    clearPlayerMatch: jest.fn(async (discordId: string, matchId: string) => {
+      const player = players.get(discordId);
+      if (!player || player.currentMatch !== matchId) return false;
+      player.currentMatch = null;
+      return true;
     }),
     isPlayerInQueue: jest.fn(
       (discordId: string, queueId: string) => players.get(discordId)?.currentQueues.includes(queueId) ?? false,

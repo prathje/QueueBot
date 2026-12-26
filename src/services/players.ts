@@ -146,6 +146,24 @@ export class PlayerService {
     await this.updatePlayer(player);
   }
 
+  /**
+   * Clears the current match of a player, but only if it still is `matchId`: a match that closes late must not
+   * release a player who has moved on to another match in the meantime.
+   *
+   * Unlike setPlayerMatch this does not throw for a player the service does not know (e.g. a tournament player who
+   * never used a queue): there is nothing to clear. Returns whether the player was cleared.
+   */
+  async clearPlayerMatch(discordId: string, matchId: string): Promise<boolean> {
+    const player = await this.getPlayer(discordId);
+    if (!player || player.currentMatch !== matchId) {
+      return false;
+    }
+
+    player.currentMatch = null;
+    await this.updatePlayer(player);
+    return true;
+  }
+
   isPlayerInQueue(discordId: string, queueId: string): boolean {
     const player = this.players.get(discordId);
     return player ? player.currentQueues.includes(queueId) : false;

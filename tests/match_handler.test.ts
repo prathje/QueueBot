@@ -999,7 +999,7 @@ describe('MatchHandler', () => {
     it('finishes closing the match when clearing one player fails', async () => {
       const unhandledRejections = captureTimerRejections();
       const t = await setup(2);
-      failOnce(playerService.setPlayerMatch, new Error('Player not found'));
+      failOnce(playerService.clearPlayerMatch, new Error('database unavailable'));
 
       await advanceTime(READY_TIMEOUT);
       await advanceTime(CLOSE_DELAY);
@@ -1106,6 +1106,58 @@ describe('MatchHandler', () => {
     });
   });
 
+  describe('player state', () => {
+    it('does not clear the match of a player who is already in a different match', async () => {
+      const t = await setup(2);
+      await advanceTime(READY_TIMEOUT);
+      playerService.seed('p1', { currentMatch: OTHER_MATCH_ID });
+
+      await advanceTime(CLOSE_DELAY);
+
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(playerService.get('p2')?.currentMatch).toBeNull();
+      expect(playerService.get('p1')?.currentMatch).toBe(OTHER_MATCH_ID);
+    });
+
+    // Tournament players may never have used a queue, so PlayerService has never heard of them.
+    it('runs and closes a match whose players are unknown to the player service', async () => {
+      const client = createFakeClient();
+      const guild = createFakeGuild();
+      const onMatchClose = jest.fn();
+      const onMatchResult = jest.fn(async () => undefined);
+      const handler = new MatchHandler(
+        client as any,
+        guild as any,
+        createFakeCategory() as any,
+        createMatch(2),
+        undefined,
+        onMatchClose,
+        null,
+        onMatchResult,
+      );
+      await handler.initialize();
+      const click = async (button: Button, userId: string) => {
+        client.emit('interactionCreate', createFakeButtonInteraction(`${button}_${MATCH_ID}`, userId));
+        await flushPromises();
+      };
+
+      await click('ready', 'p1');
+      await click('ready', 'p2');
+      expect(handler.getState()).toBe(MatchState.IN_PROGRESS);
+      await click('vote_team2', 'p1');
+      await click('vote_team2', 'p2');
+      expect(handler.getState()).toBe(MatchState.COMPLETED);
+      await advanceTime(CLOSE_DELAY);
+
+      expect(handler.getState()).toBe(MatchState.CLOSED);
+      expect(onMatchResult).toHaveBeenCalledTimes(1);
+      expect(onMatchClose).toHaveBeenCalledTimes(1);
+      expect(guild.createdChannels.every((channel) => channel.deleted)).toBe(true);
+      expect(playerService.setPlayerMatch).not.toHaveBeenCalled();
+      expect(playerService.get('p1')).toBeUndefined();
+    });
+  });
+
   describe('known bugs (desired behaviour, failing today)', () => {
     // BUG: a failed matchResult.save() is only logged; the queue is still handed the result (and updates ratings
     // from a match that was never stored).
@@ -1121,20 +1173,6 @@ describe('MatchHandler', () => {
 
       expect(MatchResultModel.fake.docs).toHaveLength(0);
       expect(t.onMatchResult).not.toHaveBeenCalled();
-    });
-
-    // BUG: closeMatch clears currentMatch of every player unconditionally, even when a player is already in a
-    // different match by then. (If the fix adds a PlayerService method, mirror it in player_service_fake.ts.)
-    it.failing('does not clear the match of a player who is already in a different match', async () => {
-      const t = await setup(2);
-      await advanceTime(READY_TIMEOUT);
-      playerService.seed('p1', { currentMatch: OTHER_MATCH_ID });
-
-      await advanceTime(CLOSE_DELAY);
-
-      expect(t.handler.getState()).toBe(MatchState.CLOSED);
-      expect(playerService.get('p2')?.currentMatch).toBeNull();
-      expect(playerService.get('p1')?.currentMatch).toBe(OTHER_MATCH_ID);
     });
   });
 });

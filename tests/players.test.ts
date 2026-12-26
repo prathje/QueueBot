@@ -275,8 +275,7 @@ describe('PlayerService', () => {
       expect(inDatabase('p1')).toMatchObject({ currentQueues: ['q1'], currentMatch: 'm1' });
     });
 
-    // Current behaviour, pinned but probably not wanted: MatchHandler.closeMatch calls this for every player of a
-    // match and does not expect it to throw (see the known bugs in match_handler.test.ts).
+    // MatchHandler.closeMatch uses clearPlayerMatch instead, which does not throw for unknown players.
     it('throws for an unknown player, also when clearing', async () => {
       await expect(service.setPlayerMatch('nobody', 'm1')).rejects.toThrow('Player not found');
       await expect(service.setPlayerMatch('nobody', null)).rejects.toThrow('Player not found');
@@ -307,6 +306,49 @@ describe('PlayerService', () => {
 
       expect(service.isPlayerInMatch('p1')).toBe(true);
       expect(inDatabase('p1')?.currentMatch).toBeNull();
+    });
+  });
+
+  describe('clearPlayerMatch', () => {
+    it('clears the match when the player is in exactly that match, in memory and in the database', async () => {
+      seedDatabase('p1', { currentQueues: ['q1'], currentMatch: 'm1' });
+
+      await expect(service.clearPlayerMatch('p1', 'm1')).resolves.toBe(true);
+
+      expect(service.isPlayerInMatch('p1')).toBe(false);
+      expect(inDatabase('p1')).toMatchObject({ currentQueues: ['q1'], currentMatch: null });
+    });
+
+    it('leaves a player who is in a different match alone', async () => {
+      seedDatabase('p1', { currentMatch: 'm2' });
+
+      await expect(service.clearPlayerMatch('p1', 'm1')).resolves.toBe(false);
+
+      expect(service.isPlayerInMatch('p1')).toBe(true);
+      expect(inDatabase('p1')?.currentMatch).toBe('m2');
+      expect(PlayerModel.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('does nothing for a player who is in no match', async () => {
+      seedDatabase('p1');
+
+      await expect(service.clearPlayerMatch('p1', 'm1')).resolves.toBe(false);
+
+      expect(PlayerModel.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('does nothing, and does not throw, for an unknown player', async () => {
+      await expect(service.clearPlayerMatch('nobody', 'm1')).resolves.toBe(false);
+
+      expect(PlayerModel.fake.docs).toHaveLength(0);
+    });
+
+    it('rejects when the write fails', async () => {
+      seedDatabase('p1', { currentMatch: 'm1' });
+      const error = new Error('database unavailable');
+      PlayerModel.updateOne.mockRejectedValueOnce(error);
+
+      await expect(service.clearPlayerMatch('p1', 'm1')).rejects.toBe(error);
     });
   });
 

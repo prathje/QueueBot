@@ -43,6 +43,8 @@ export interface FakeChannel {
   deleted: boolean;
   /** Messages sent to this channel, oldest first. */
   sentMessages: FakeMessage[];
+  /** messages.fetch() resolves to sentMessages (an array, which is enough for `.find`). */
+  messages: { fetch: jest.Mock };
   send: jest.Mock;
   delete: jest.Mock;
 }
@@ -50,7 +52,7 @@ export interface FakeChannel {
 export interface FakeGuild {
   id: string;
   roles: { everyone: { id: string } };
-  channels: { create: jest.Mock; fetch: jest.Mock };
+  channels: { create: jest.Mock; fetch: jest.Mock; cache: { find(predicate: (channel: any) => boolean): any } };
   /** Channels created through channels.create, in creation order (also contains deleted ones). */
   createdChannels: FakeChannel[];
   /** Registers a pre-existing channel so that channels.fetch(id) finds it. */
@@ -116,6 +118,7 @@ export function createFakeChannel(id: string = newId('channel'), options?: any):
     options,
     deleted: false,
     sentMessages: [],
+    messages: { fetch: jest.fn(async () => channel.sentMessages) },
     send: jest.fn(),
     delete: jest.fn(),
   };
@@ -146,7 +149,11 @@ export function createFakeGuild(id: string = 'guild-1'): FakeGuild {
   const guild: FakeGuild = {
     id,
     roles: { everyone: { id: `${id}-everyone` } },
-    channels: { create: jest.fn(), fetch: jest.fn() },
+    channels: {
+      create: jest.fn(),
+      fetch: jest.fn(),
+      cache: { find: (predicate) => [...channels.values()].find((channel) => !channel.deleted && predicate(channel)) },
+    },
     createdChannels: [],
     addChannel(channelId: string) {
       const channel = createFakeChannel(channelId);
