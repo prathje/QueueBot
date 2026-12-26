@@ -145,6 +145,154 @@ describe('Queue', () => {
     expect(playerService.get('p1')?.currentMatch).toBeNull();
   });
 
+  describe('after a ready timeout', () => {
+    const READY_TIMEOUT = 3 * 60 * 1000;
+    const CLOSE_DELAY = 10 * 1000;
+    const BACK = (queueName: string) =>
+      'Your match was cancelled because not everyone readied up in time. You were ready, so you are back in ' +
+      `the **${queueName}** queue, at the place you had.`;
+
+    /** p1..p4 join in that order and get a match; `ready` click Ready (in the given order). */
+    async function matchOfFour(ready: string[]) {
+      const t = await setup();
+      for (const id of ['p1', 'p2', 'p3']) await t.join(id);
+      const match = createMatch(['p4', 'p3', 'p2', 'p1']);
+      mockProcessQueue.mockResolvedValueOnce(match);
+      await t.join('p4');
+      for (const id of ready) {
+        t.client.emit('interactionCreate', createFakeButtonInteraction(`ready_${match.id}`, id));
+        await flushPromises();
+      }
+      /** The plain-text DMs a user got (the match notification has embeds and no such content). */
+      const dmsTo = (id: string): string[] =>
+        t.client
+          .getUser(id)
+          .send.mock.calls.map(([payload]: [any]) => payload.content)
+          .filter((content: unknown) => typeof content === 'string' && !content.includes('Match'));
+      return { ...t, match, dmsTo };
+    }
+
+    it('puts the ready players back in the order they had, ahead of whoever joined in the meantime', async () => {
+      const t = await matchOfFour(['p3', 'p2']);
+      await t.join('p5');
+
+      await advanceTime(READY_TIMEOUT);
+      expect(playerService.getPlayersInQueue(QUEUE_ID)).toEqual(['p5']);
+      await advanceTime(CLOSE_DELAY);
+
+      expect(playerService.getPlayersInQueue(QUEUE_ID)).toEqual(['p2', 'p3', 'p5']);
+      expect(playerService.penalizeReadyMiss.mock.calls.map(([id]) => id).sort()).toEqual(['p1', 'p4']);
+      expect(playerService.get('p1')?.currentQueues).toEqual([]);
+    });
+
+    it('tells the players it put back by DM, and nobody else', async () => {
+      const t = await matchOfFour(['p3', 'p2']);
+
+      await advanceTime(READY_TIMEOUT + CLOSE_DELAY);
+
+      expect(t.dmsTo('p2')).toEqual([BACK('Test Queue')]);
+      expect(t.dmsTo('p3')).toEqual([BACK('Test Queue')]);
+      expect(t.dmsTo('p1')).toEqual([]);
+      expect(t.dmsTo('p4')).toEqual([]);
+    });
+
+    it('still puts a player back who cannot be DMed', async () => {
+      const t = await matchOfFour(['p3', 'p2']);
+      failAlways(t.client.getUser('p2').send, new Error('Cannot send messages to this user'));
+
+      await advanceTime(READY_TIMEOUT + CLOSE_DELAY);
+
+      expect(playerService.getPlayersInQueue(QUEUE_ID)).toEqual(['p2', 'p3']);
+    });
+
+    it('looks for a match after every player it puts back', async () => {
+      const t = await matchOfFour(['p3', 'p2']);
+      await advanceTime(READY_TIMEOUT);
+      mockProcessQueue.mockClear();
+
+      await advanceTime(CLOSE_DELAY);
+
+      expect(mockProcessQueue).toHaveBeenCalledTimes(2);
+      expect(t.queue.getActiveMatches()).toEqual([]);
+    });
+
+    it('does not put back a player who is blocked from the queues, and tells them why', async () => {
+      const t = await matchOfFour(['p3', 'p2']);
+      await advanceTime(READY_TIMEOUT);
+      playerService.get('p2')!.queueBlockedUntil = new Date(Date.now() + 60 * 60 * 1000);
+      playerService.get('p2')!.queueBlockReason = 'ready_miss';
+
+      await advanceTime(CLOSE_DELAY);
+
+      expect(playerService.getPlayersInQueue(QUEUE_ID)).toEqual(['p3']);
+      expect(t.dmsTo('p2')).toEqual([
+        expect.stringMatching(/^You were not put back into the \*\*Test Queue\*\* queue/),
+      ]);
+      expect(t.dmsTo('p3')).toEqual([BACK('Test Queue')]);
+    });
+
+    it('does not put anybody back into a disabled queue', async () => {
+      const t = await matchOfFour(['p3', 'p2']);
+      await advanceTime(READY_TIMEOUT);
+      await t.queue.disable();
+
+      await advanceTime(CLOSE_DELAY);
+
+      expect(playerService.getPlayersInQueue(QUEUE_ID)).toEqual([]);
+      expect(t.dmsTo('p2')).toEqual([expect.stringContaining('queue is currently disabled')]);
+    });
+
+    it('does not put anybody back when the queue shuts down before the match is closed', async () => {
+      const t = await matchOfFour(['p3', 'p2']);
+      await advanceTime(READY_TIMEOUT);
+
+      await t.queue.shutdown();
+      await advanceTime(CLOSE_DELAY);
+
+      expect(playerService.getPlayersInQueue(QUEUE_ID)).toEqual([]);
+      expect(t.queue.getActiveMatches()).toEqual([]);
+    });
+
+    it('does not move a player who is in another match by then', async () => {
+      await matchOfFour(['p3', 'p2']);
+      await advanceTime(READY_TIMEOUT);
+      // p2 is released when the match closes; something else has put them into a match right then.
+      playerService.clearPlayerMatch.mockImplementation(async (id: string) => {
+        playerService.get(id)!.currentMatch = id === 'p2' ? 'another-match' : null;
+        return true;
+      });
+
+      await advanceTime(CLOSE_DELAY);
+
+      expect(playerService.getPlayersInQueue(QUEUE_ID)).toEqual(['p3']);
+      expect(playerService.get('p2')).toMatchObject({ currentQueues: [], currentMatch: 'another-match' });
+    });
+
+    it('puts nobody back after a match that everybody readied up for and that was then cancelled by vote', async () => {
+      const t = await matchOfFour(['p1', 'p2', 'p3', 'p4']);
+      for (const id of ['p1', 'p2', 'p3']) {
+        t.client.emit('interactionCreate', createFakeButtonInteraction(`vote_cancel_${t.match.id}`, id));
+        await flushPromises();
+      }
+
+      await advanceTime(CLOSE_DELAY);
+
+      expect(t.queue.getActiveMatches()).toEqual([]);
+      expect(playerService.getPlayersInQueue(QUEUE_ID)).toEqual([]);
+      expect(playerService.applyCancelCooldown).toHaveBeenCalledTimes(4);
+    });
+
+    it('still puts the others back when one of them cannot be stored', async () => {
+      await matchOfFour(['p3', 'p2']);
+      await advanceTime(READY_TIMEOUT);
+      failOnce(playerService.addPlayerToQueue, new Error('database unavailable'));
+
+      await advanceTime(CLOSE_DELAY);
+
+      expect(playerService.getPlayersInQueue(QUEUE_ID)).toEqual(['p3']);
+    });
+  });
+
   describe('when the match cannot be set up', () => {
     it('releases the players, removes the channels created so far and marks the match as closed', async () => {
       const t = await setup();

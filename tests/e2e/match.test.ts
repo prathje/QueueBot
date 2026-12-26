@@ -529,8 +529,16 @@ describe('2v2 match', () => {
   });
 
   describe('cancellation', () => {
-    /** `cooldown`: the players have to wait a minute (from the cancellation) before they can queue again. */
-    async function expectCancelled(match: RunningMatch, reason: string, cooldown: boolean = false): Promise<void> {
+    /**
+     * `cooldown`: the players have to wait a minute (from the cancellation) before they can queue again.
+     * `requeued`: the players who are put back into the queue when the match closes (ready at a ready timeout).
+     */
+    async function expectCancelled(
+      match: RunningMatch,
+      reason: string,
+      cooldown: boolean = false,
+      requeued: ScriptedPlayer[] = [],
+    ): Promise<void> {
       const cancelledAt = Date.now();
       expect(match.doc()).toMatchObject({ state: 'cancelled', outcome: 'cancelled', winningTeam: null });
       expect(match.channel.latest?.content).toBe(`❌ **Match cancelled:** ${reason}`);
@@ -546,14 +554,17 @@ describe('2v2 match', () => {
       expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'cancelled', discordChannelId: null });
       expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
       for (const player of match.players) {
-        expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
+        expect(world.playerDoc(player)).toMatchObject({
+          currentQueues: requeued.includes(player) ? ['duel_2v2'] : [],
+          currentMatch: null,
+        });
         expect(player.dms()[0].embed?.title).toBe('Match Cancelled ❌');
       }
       expect(results.history).toEqual([]);
       expect(world.results()).toEqual([]);
       expect(world.ratings()).toEqual([]);
       expect(fields(world.channel('duel-leaderboard').history[0])).toEqual({});
-      expect(fields(queue.history[0])['Players in Queue']).toBe('0/4');
+      expect(fields(queue.history[0])['Players in Queue']).toBe(`${requeued.length}/4`);
       if (cooldown) {
         // A minute from the cancellation, which (for the vote timeout) was at most two seconds before this check.
         const until = penaltyOf(world, match.players[0]).blockedUntil!;
@@ -564,7 +575,9 @@ describe('2v2 match', () => {
         }
         await world.advance(until - Date.now());
       }
-      expect((await match.players[0].clickIn(queue, 'Join Queue')).content).toBe('You joined the Duel 2v2 queue!');
+      expect((await match.players[0].clickIn(queue, 'Join Queue')).content).toBe(
+        requeued.includes(match.players[0]) ? 'You are already in this queue!' : 'You joined the Duel 2v2 queue!',
+      );
       expect(world.logs.error).toEqual([]);
     }
 
@@ -576,17 +589,20 @@ describe('2v2 match', () => {
       expect(match.doc().state).toBe('ready_up');
       await world.advance(1000);
 
-      await expectCancelled(match, 'Ready timeout exceeded');
+      await expectCancelled(match, 'Ready timeout exceeded', false, match.players.slice(0, 3));
     });
 
-    it('does not put the players who were ready back into the queue', async () => {
+    it('puts the players who were ready back into the queue when the match closes, and nobody else', async () => {
       const match = await findMatch(world, 'duel-2v2', FOUR);
       await match.players[0].clickIn(match.channel, 'Ready Up!');
 
-      await world.advance(READY_TIMEOUT_MS + CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
-
+      await world.advance(READY_TIMEOUT_MS + MESSAGE_UPDATE_MS);
       expect(world.playerDoc(match.players[0])?.currentQueues).toEqual([]);
-      expect(fields(queue.history[0])['Players in Queue']).toBe('0/4');
+      await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
+
+      expect(world.playerDoc(match.players[0])?.currentQueues).toEqual(['duel_2v2']);
+      for (const player of match.players.slice(1)) expect(world.playerDoc(player)?.currentQueues).toEqual([]);
+      expect(fields(queue.history[0])['Players in Queue']).toBe('1/4');
     });
 
     it('cancels when three of four vote to cancel', async () => {

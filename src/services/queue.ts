@@ -46,6 +46,12 @@ export class Queue {
   private pingRole: string | null = null;
   /** The penalties of ended matches that are still being stored, see penalizeAfterMatch. Never rejects. */
   private pendingPenalties: Promise<void> = Promise.resolve();
+  /** Per match that is being run: the place each of its players had in this queue when the match was made. */
+  private placesBeforeMatch: Map<string, Map<string, number>> = new Map();
+  /** Per match that ended in a ready timeout: the players who were ready, to be put back when it closes. */
+  private readyPlayersToRequeue: Map<string, string[]> = new Map();
+  /** The putting back of ready players that is still running, see requeueReadyPlayers. Never rejects. */
+  private pendingRequeues: Promise<void> = Promise.resolve();
 
   constructor(
     client: Client,
@@ -516,8 +522,10 @@ export class Queue {
 
     console.log(`Processing batch autojoin for ${playerIds.length} players in queue ${this.config.id}`);
 
-    // A penalty of the match these players come from must be in place before anybody is put back.
+    // A penalty of the match these players come from must be in place before anybody is put back, and the players
+    // who get their old place back (ready when the others were not) get it before anybody is added behind them.
     await this.pendingPenalties;
+    await this.pendingRequeues;
 
     // The players who are not put back because the queue is disabled (it can also get disabled part-way through).
     const refusedByDisabledQueue: string[] = [];
@@ -598,6 +606,98 @@ export class Queue {
   }
 
   /**
+   * Puts the players who were ready when the ready timeout cancelled their match back into this queue, at the place
+   * they had when the match was made: ahead of everybody who joined after them. Called when the match closes (the
+   * players are released by then). It is no way around anything: nobody is put back into a queue that is disabled
+   * or shutting down, and nobody who is blocked from the queues or in another match already. The players are told
+   * by DM, best effort. Never rejects.
+   */
+  private requeueReadyPlayers(matchId: string): Promise<void> {
+    const readyPlayers = this.readyPlayersToRequeue.get(matchId) ?? [];
+    const places = this.placesBeforeMatch.get(matchId) ?? new Map<string, number>();
+    this.readyPlayersToRequeue.delete(matchId);
+    this.placesBeforeMatch.delete(matchId);
+    if (readyPlayers.length === 0) return this.pendingRequeues;
+
+    const requeue = async (): Promise<void> => {
+      await this.pendingPenalties;
+      if (this.shuttingDown) {
+        console.log(`Queue ${this.config.id} is shutting down: the ready players of match ${matchId} are not put back`);
+        return;
+      }
+
+      // Who waited longest goes first; a player without a known place goes to the end like a new join.
+      const inOrder = [...readyPlayers].sort(
+        (a, b) => (places.get(a) ?? Number.MAX_SAFE_INTEGER) - (places.get(b) ?? Number.MAX_SAFE_INTEGER),
+      );
+      const requeued: string[] = [];
+      const refusedByDisabledQueue: string[] = [];
+      const refusedByBlock: Array<{ playerId: string; block: QueueBlock }> = [];
+      for (const playerId of inOrder) {
+        try {
+          if (this.shuttingDown) break;
+          if (this.disabled) {
+            refusedByDisabledQueue.push(playerId);
+            continue;
+          }
+          const block = this.playerService.getQueueBlock(playerId);
+          if (block) {
+            refusedByBlock.push({ playerId, block });
+            continue;
+          }
+          if (
+            this.playerService.isPlayerInMatch(playerId) ||
+            this.playerService.isPlayerInQueue(playerId, this.config.id)
+          ) {
+            continue;
+          }
+          await this.playerService.addPlayerToQueue(playerId, this.config.id, places.get(playerId));
+          requeued.push(playerId);
+          await this.updateQueueMessage();
+          await this.checkForMatch();
+        } catch (error) {
+          console.error(`Error putting player ${playerId} back into queue ${this.config.id}:`, error);
+        }
+      }
+
+      console.log(
+        `Match ${matchId} timed out in the ready-up: put ${requeued.length} of its ${readyPlayers.length} ready ` +
+          `players back into queue ${this.config.id}`,
+      );
+      await this.notifyPlayers(
+        requeued,
+        `Your match was cancelled because not everyone readied up in time. You were ready, so you are back in ` +
+          `the **${this.config.displayName}** queue, at the place you had.`,
+        'they are back in the queue',
+      );
+      if (refusedByDisabledQueue.length > 0) await this.notifyPlayersOfRefusedAutojoin(refusedByDisabledQueue);
+      if (refusedByBlock.length > 0) await this.notifyPlayersOfBlockedAutojoin(refusedByBlock);
+    };
+    this.pendingRequeues = this.pendingRequeues.then(requeue).catch((error) => {
+      console.error(`Error putting the ready players of match ${matchId} back into queue ${this.config.id}:`, error);
+    });
+    return this.pendingRequeues;
+  }
+
+  /** Best effort: sends every given player the same DM. Never throws. */
+  private async notifyPlayers(playerIds: string[], content: string, what: string): Promise<void> {
+    await Promise.all(
+      playerIds.map(async (playerId) => {
+        try {
+          const user = await this.client.users.fetch(playerId);
+          await user.send({ content });
+        } catch (dmError) {
+          // DMs may be disabled or the user unreachable.
+          console.error(
+            `Could not tell player ${playerId} of queue ${this.config.id} that ${what}:`,
+            dmError instanceof Error ? dmError.message : String(dmError),
+          );
+        }
+      }),
+    );
+  }
+
+  /**
    * The queue penalties that follow from how a match of this queue ended (called through onMatchEnd, while the
    * players are still held in the match):
    * - ready timeout: the players who had not readied up are banned from all queues (PlayerService.penalizeReadyMiss);
@@ -611,6 +711,14 @@ export class Queue {
    */
   private penalizeAfterMatch(match: IMatch, event: MatchEndEvent): Promise<void> {
     const endedAt = Date.now();
+    if (event.reason === 'ready_timeout' && match.tournamentId == null && match.encounterId == null) {
+      // Those who were ready did nothing wrong: they go back into the queue when the match closes.
+      const notReady = new Set(event.notReadyPlayers ?? []);
+      this.readyPlayersToRequeue.set(
+        match.id,
+        match.players.filter((playerId) => !notReady.has(playerId)),
+      );
+    }
     const apply = async (): Promise<void> => {
       // Belt and braces: a queue never runs a tournament match.
       if (match.tournamentId != null || match.encounterId != null) return;
@@ -698,6 +806,14 @@ export class Queue {
           // nobody stays marked as being in a match that has no handler.
           let matchHandler: MatchHandler | null = null;
           try {
+            // Remembered for the players who get their place back if the others do not ready up.
+            const places = new Map<string, number>();
+            for (const playerId of match.players) {
+              const place = this.playerService.getQueuePlace(playerId, this.config.id);
+              if (place !== null) places.set(playerId, place);
+            }
+            this.placesBeforeMatch.set(match.id, places);
+
             // The players leave all their queues (which get notified) and are marked as being in this match.
             await this.playerService.onPlayersFoundMatch(match.players, match.id);
 
@@ -720,6 +836,8 @@ export class Queue {
               onMatchClose: (matchId: string) => {
                 // Callback to handle match cleanup
                 this.removeMatch(matchId);
+                // Not awaited by the handler; the auto-join that follows waits for it (see addPlayersToQueue).
+                void this.requeueReadyPlayers(matchId);
               },
               onMatchResult: this.onMatchResult,
               onMatchEnd: (event: MatchEndEvent) => this.penalizeAfterMatch(match, event),
@@ -780,6 +898,8 @@ export class Queue {
     }
 
     this.activeMatches.delete(match.id);
+    this.placesBeforeMatch.delete(match.id);
+    this.readyPlayersToRequeue.delete(match.id);
 
     try {
       await this.notifyPlayersOfFailedMatch(match);

@@ -180,7 +180,11 @@ export class PlayerService {
     }
   }
 
-  async addPlayerToQueue(discordId: string, queueId: string): Promise<void> {
+  /**
+   * Puts a player into a queue, at the end. With `place` (from getQueuePlace, taken before the player left the
+   * queue) they get that place back instead: ahead of everybody who joined after them.
+   */
+  async addPlayerToQueue(discordId: string, queueId: string, place?: number): Promise<void> {
     const player = await this.getPlayer(discordId);
     if (!player) {
       throw new Error('Player not found');
@@ -190,9 +194,15 @@ export class PlayerService {
       if (cached.currentQueues.includes(queueId)) return false;
       cached.currentQueues.push(queueId);
       // Taken here, as part of the change: the place follows the order in which the joins are applied.
-      this.setQueuePlace(queueId, discordId, this.nextQueuePlace++);
+      this.setQueuePlace(queueId, discordId, place ?? this.nextQueuePlace++);
       return true;
     });
+  }
+
+  /** The place of a player who is waiting in a queue (smaller: joined earlier), null if they are not in it. */
+  getQueuePlace(discordId: string, queueId: string): number | null {
+    if (!this.isPlayerInQueue(discordId, queueId)) return null;
+    return this.queuePlaces.get(queueId)?.get(discordId) ?? 0;
   }
 
   private setQueuePlace(queueId: string, discordId: string, place: number): void {

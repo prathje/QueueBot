@@ -550,14 +550,13 @@ describe('dodging the ready-up', () => {
 
     expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'cancelled' });
     expect(world.results()).toEqual([]);
-    // The players who were ready are not put back into the queue, but they can queue again right away.
+    // The players who were ready are put back into the queue, where only the fourth player is missing again.
     for (const player of others) {
-      expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
+      expect(world.playerDoc(player)).toMatchObject({ currentQueues: ['duel_2v2'], currentMatch: null });
       expect(isBlocked(world, player)).toBe(false);
     }
     expect((await slacker.clickIn(queue, 'Join Queue')).content).toBe(readyMissRefusal(timedOutAt + MINUTE_MS));
-    expect((await others[0].clickIn(queue, 'Join Queue')).content).toBe('You joined the Duel 2v2 queue!');
-    expect(await fillState()).toBe('1/4');
+    expect(await fillState()).toBe('3/4');
   });
 
   it('a banned player who hammers the join buttons is refused every time and the ban does not change', async () => {
@@ -575,7 +574,8 @@ describe('dodging the ready-up', () => {
     expect(replies.every((reply) => reply.ephemeral)).toBe(true);
     expect(world.playerDoc(dodger)).toMatchObject({ currentQueues: [], currentMatch: null });
     expect(penaltyOf(world, dodger)).toEqual(before);
-    expect(await fillState(duel)).toBe('0/2');
+    // Only the victim, who was ready and is put back automatically, waits in the 1v1 queue.
+    expect(await fillState(duel)).toBe('1/2');
     expect(await fillState(queue)).toBe('0/4');
     expectNoErrors(...replies);
   });
@@ -665,9 +665,9 @@ describe('dodging the ready-up', () => {
       const { timedOutAt } = await dodge();
       await passCloseDelay();
 
-      // The victim is free at once, the griefer is not.
+      // The victim is back in the queue at once, the griefer is not.
       expect(penaltyOf(world, victim)).toEqual({ misses: 0, blockedUntil: null, reason: null, lastMissAt: null });
-      expect((await victim.clickIn(duel, 'Join Queue')).content).toBe('You joined the Duel 1v1 queue!');
+      expect(world.playerDoc(victim)).toMatchObject({ currentQueues: ['duel_1v1'], currentMatch: null });
       const until = penaltyOf(world, dodger).blockedUntil!;
       bans.push((until - timedOutAt) / MINUTE_MS);
       expect((await dodger.clickIn(duel, 'Join Queue')).content).toBe(readyMissRefusal(until));

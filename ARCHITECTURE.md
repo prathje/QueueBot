@@ -59,6 +59,7 @@ A player can be blocked from joining queues for a while. The state is part of th
 
 - Missed ready-up: when the ready timeout cancels a match, every player who had not readied up is banned for 1 minute, then 5, 30 and 60 minutes for every further miss in a row (`PlayerService.penalizeReadyMiss`, escalation in the pure `nextReadyMiss`). The count starts again 24 hours after the last miss. The players who were ready get nothing. The ban runs from the timeout, so its first seconds pass while the match channel is still open.
 
+  The players who were ready are put back into the queue of that match when it closes (`Queue.requeueReadyPlayers`), at the place they had when the match was made, i.e. ahead of everybody who joined after them, and are told by DM. Nobody is put back into a disabled or shutting-down queue, nor while blocked.
 - Cancel cooldown: after a match was cancelled by the players' cancel vote or by the vote timeout, every player of that match waits 1 minute (from the cancellation) before they can queue again (`PlayerService.applyCancelCooldown`). No escalation, and the count of missed ready-ups is not touched. It is what stops a cancel + auto-join loop: the auto-join of the cancelled match is skipped.
 
 A new block never shortens one that already runs longer.

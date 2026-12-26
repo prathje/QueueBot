@@ -106,7 +106,7 @@ describe('missing the ready-up', () => {
     expect(relativeTime(timedOutAt + MINUTE_MS)).toBe(`<t:${(timedOutAt + MINUTE_MS) / 1000}:R>`);
   });
 
-  it('does not touch the players who were ready: they can queue again as soon as the match is closed', async () => {
+  it('does not touch the players who were ready: they are back in the queue as soon as the match is closed', async () => {
     const match = await findMatch(world, 'duel-2v2', ['alice', 'bob', 'carol', 'dave']);
     const [ready1, ready2, late1, late2] = match.players;
 
@@ -115,7 +115,7 @@ describe('missing the ready-up', () => {
 
     for (const player of [ready1, ready2]) {
       expect(penaltyOf(world, player)).toEqual({ misses: 0, blockedUntil: null, reason: null, lastMissAt: null });
-      expect((await player.clickIn(queue, 'Join Queue')).content).toBe('You joined the Duel 2v2 queue!');
+      expect((await player.clickIn(queue, 'Join Queue')).content).toBe('You are already in this queue!');
     }
     for (const player of [late1, late2]) {
       expect(penaltyOf(world, player)).toEqual({
@@ -180,7 +180,10 @@ describe('missing the ready-up', () => {
       expect((await dodger.clickIn(world.channel(name), 'Join Queue')).content).toBe(
         readyMissRefusal(timedOutAt + MINUTE_MS),
       );
-      expect((await partner.clickIn(world.channel(name), 'Join Queue')).content).toMatch(/^You joined the /);
+      // The partner, who was ready, is already back in the queue the match came from.
+      expect((await partner.clickIn(world.channel(name), 'Join Queue')).content).toMatch(
+        name === 'alpha-1v1' ? /^You are already in this queue!$/ : /^You joined the /,
+      );
     }
     expect(world.playerDoc(dodger)?.currentQueues).toEqual([]);
     expect(world.playerDoc(partner)?.currentQueues).toHaveLength(4);
@@ -309,6 +312,152 @@ describe('missing the ready-up', () => {
       expect(penaltyOf(world, player)).toEqual({ misses: 0, blockedUntil: null, reason: null, lastMissAt: null });
     }
     expect((await dodger.clickIn(duel, 'Join Queue')).content).toBe(JOINED_DUEL);
+  });
+});
+
+describe('the players who were ready when the ready-up timed out', () => {
+  const FOUR = ['alice', 'bob', 'carol', 'dave'];
+  const BACK_2V2 =
+    'Your match was cancelled because not everyone readied up in time. You were ready, so you are back in ' +
+    'the **Duel 2v2** queue, at the place you had.';
+  const notices = (player: ScriptedPlayer) =>
+    player
+      .dms()
+      .map((message) => message.content)
+      // Without the match notification, whose content is the heading "**Match History**".
+      .filter((content) => content !== '' && content !== '**Match History**');
+  const queuesOf = (player: ScriptedPlayer) => world.playerDoc(player)?.currentQueues;
+
+  it('are put back into the queue of the match when it closes, and told so by DM', async () => {
+    const match = await findMatch(world, 'duel-2v2', FOUR);
+    const [ready1, ready2, late1, late2] = match.players;
+
+    await letReadyUpTimeOut(world, match, [ready1, ready2]);
+    // Not yet: until the match closes they are still held in it.
+    for (const player of match.players) expect(queuesOf(player)).toEqual([]);
+    await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
+
+    for (const player of [ready1, ready2]) {
+      expect(world.playerDoc(player)).toMatchObject({ currentQueues: ['duel_2v2'], currentMatch: null });
+      expect(notices(player)).toEqual([BACK_2V2]);
+    }
+    for (const player of [late1, late2]) {
+      expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
+      expect(notices(player)).toEqual([]);
+      expect(isBlocked(world, player)).toBe(true);
+    }
+    expect(fields(queue.history[0])['Players in Queue']).toBe('2/4');
+    expect(world.logs.error).toEqual([]);
+  });
+
+  it('get a new match right away when enough of them are back', async () => {
+    const match = await findMatch(world, 'duel-2v2', FOUR);
+    const [ready1, ready2] = match.players;
+    await letReadyUpTimeOut(world, match, [ready1, ready2]);
+    const [erin, frank] = world.players('erin', 'frank');
+    await joinQueue(queue, [erin, frank]);
+
+    await world.advance(CLOSE_DELAY_MS);
+
+    const next = matchOf(world, erin);
+    expect(next.players.map((player) => player.name).sort()).toEqual(
+      [ready1.name, ready2.name, 'erin', 'frank'].sort(),
+    );
+    expect(next.doc().state).toBe('ready_up');
+  });
+
+  // More players than a match needs only wait when making a match failed (here twice, in the database).
+  it('keep their place: they are matched before the players who joined while they were away', async () => {
+    const match = await findMatch(world, 'duel-2v2', FOUR);
+    const [ready1, ready2] = match.players;
+    await letReadyUpTimeOut(world, match, [ready1, ready2]);
+    const [x, y, z] = world.players('x', 'y', 'z');
+    await joinQueue(queue, [x, y, z]);
+    world.db.failNext('MatchResult.aggregate');
+
+    await world.advance(CLOSE_DELAY_MS);
+
+    // Waiting, in order: ready1, ready2, x, y, z - the first try (with four waiting) failed, the second took the
+    // first four of five.
+    const next = matchOf(world, x);
+    expect(next.players.map((player) => player.name).sort()).toEqual([ready1.name, ready2.name, 'x', 'y'].sort());
+    expect(queuesOf(z)).toEqual(['duel_2v2']);
+  });
+
+  it('are only put back into the queue the match came from, not into others they waited in', async () => {
+    await partner.clickIn(queue, 'Join Queue');
+    await dodgeOnce();
+
+    expect(queuesOf(partner)).toEqual(['duel_1v1']);
+  });
+
+  it('are in the queue once, at their old place, when they also asked for auto-join', async () => {
+    const match = await findMatch(world, 'duel-2v2', FOUR);
+    const [ready1, ready2] = match.players;
+    await letReadyUpTimeOut(world, match, [ready1, ready2]);
+    await world.advance(MESSAGE_UPDATE_MS);
+    await ready1.clickIn(match.channel, 'Auto-join');
+
+    await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
+
+    expect(queuesOf(ready1)).toEqual(['duel_2v2']);
+    expect(notices(ready1)).toEqual([BACK_2V2]);
+    expect(fields(queue.history[0])['Players in Queue']).toBe('2/4');
+    expect(world.logs.error).toEqual([]);
+  });
+
+  it('are not put back into a queue that was disabled in the meantime, and are told so', async () => {
+    const match = await findMatch(world, 'duel-2v2', FOUR);
+    const [ready1] = match.players;
+    await letReadyUpTimeOut(world, match, [ready1]);
+    await world.admin().slash('queue_disable', { in: queue });
+
+    await world.advance(CLOSE_DELAY_MS);
+
+    expect(queuesOf(ready1)).toEqual([]);
+    expect(notices(ready1)).toEqual([
+      'The **Duel 2v2** queue is currently disabled, so you were not put back into it automatically. ' +
+        'Please join again once it is enabled.',
+    ]);
+  });
+
+  it.each([
+    ['a graceful shutdown', false],
+    ['a crash', true],
+  ])('are not in any queue after %s during the close delay', async (_name, kill) => {
+    const match = await findMatch(world, 'duel-2v2', FOUR);
+    const [ready1, , late1] = match.players;
+    await letReadyUpTimeOut(world, match, [ready1, match.players[1]]);
+
+    await world.restartBot({ kill });
+    await world.advance(MESSAGE_UPDATE_MS);
+
+    expect(world.playerDoc(ready1)).toMatchObject({ currentQueues: [], currentMatch: null });
+    expect(fields(world.channel('duel-2v2').history[0])['Players in Queue']).toBe('0/4');
+    // The ban of those who were not ready is not lost with the match.
+    expect(isBlocked(world, late1)).toBe(true);
+    expect((await ready1.clickIn(world.channel('duel-2v2'), 'Join Queue')).content).toBe(
+      'You joined the Duel 2v2 queue!',
+    );
+  });
+
+  it('are put back even when they cannot be told', async () => {
+    const shy = world.player('shy', { dmsOpen: false });
+    await joinQueue(duel, [shy, dodger]);
+    await letReadyUpTimeOut(world, matchOf(world, shy), [shy]);
+
+    await world.advance(CLOSE_DELAY_MS);
+
+    expect(queuesOf(shy)).toEqual(['duel_1v1']);
+  });
+
+  it("are not put back after a cancel vote or a vote timeout: that is everybody's cooldown", async () => {
+    const match = await startMatch(world, 'duel-2v2', FOUR);
+    await vote(match, match.players.slice(0, 3), 'Cancel Match');
+
+    await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
+
+    for (const player of match.players) expect(queuesOf(player)).toEqual([]);
   });
 });
 

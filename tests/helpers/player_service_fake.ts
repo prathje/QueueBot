@@ -28,6 +28,7 @@ export interface FakePlayerService {
   isPlayerInQueue: jest.Mock;
   isPlayerInMatch: jest.Mock;
   getPlayersInQueue: jest.Mock;
+  getQueuePlace: jest.Mock;
   getQueueBlock: jest.Mock;
   penalizeReadyMiss: jest.Mock;
   applyCancelCooldown: jest.Mock;
@@ -72,11 +73,11 @@ export function createFakePlayerService(): FakePlayerService {
     updatePlayer: jest.fn(async (player: IPlayer) => {
       players.set(player.discordId, player);
     }),
-    addPlayerToQueue: jest.fn(async (discordId: string, queueId: string) => {
+    addPlayerToQueue: jest.fn(async (discordId: string, queueId: string, place?: number) => {
       const player = require_(discordId);
       if (!player.currentQueues.includes(queueId)) {
         player.currentQueues.push(queueId);
-        places.set(`${queueId}/${discordId}`, nextPlace++);
+        places.set(`${queueId}/${discordId}`, place ?? nextPlace++);
       }
     }),
     removePlayerFromQueue: jest.fn(async (discordId: string, queueId: string) => {
@@ -116,6 +117,9 @@ export function createFakePlayerService(): FakePlayerService {
         .filter((player) => player.currentQueues.includes(queueId))
         .map((p) => p.discordId)
         .sort((a, b) => placeOf(a, queueId) - placeOf(b, queueId)),
+    ),
+    getQueuePlace: jest.fn((discordId: string, queueId: string) =>
+      players.get(discordId)?.currentQueues.includes(queueId) ? placeOf(discordId, queueId) : null,
     ),
     getQueueBlock: jest.fn((discordId: string, now: number = Date.now()) => {
       const player = players.get(discordId);
