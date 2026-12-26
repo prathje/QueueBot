@@ -4,6 +4,11 @@ export interface StandingsTeam {
   id: TeamId;
   seed: number;
   withdrawn: boolean;
+  /**
+   * Round robin only: the team is withdrawn, but it left after it had played its whole schedule, so its results
+   * stay as they were played (it is still listed below the active teams).
+   */
+  resultsStand?: boolean;
 }
 
 /** A decided encounter of the main stage. */
@@ -99,7 +104,9 @@ export interface RankingExplanation {
  * Withdrawals in a round robin: every encounter between an active and a withdrawn team counts as a win without
  * play for the active team (`winsNeeded`-0, no score), whether it was played or not. So all active teams are
  * treated the same, no matter if they met the team before or after it left (those who would have met it later
- * get a bye, which counts the same), and whether they won or lost. In Swiss the results that were played stand
+ * get a bye, which counts the same), and whether they won or lost. The exception is a team that leaves after it
+ * has played its whole schedule (`resultsStand`): every active team has met it on the field, so the results
+ * stand, and leaving cannot change the order of the others any more. In Swiss the results that were played stand
  * as they are (teams have different opponents there anyway).
  */
 export function computeStandings(input: StandingsInput): StandingRow[] {
@@ -128,6 +135,8 @@ export function computeStandings(input: StandingsInput): StandingRow[] {
     });
   }
 
+  /** Round robin: the teams whose results are replaced because they left with encounters still to play. */
+  const voided = new Set(input.teams.filter((team) => team.withdrawn && !team.resultsStand).map((team) => team.id));
   const opponents = new Map<TeamId, TeamId[]>();
   /** Wins of the first team against the second. */
   const beat = new Map<string, number>();
@@ -152,8 +161,9 @@ export function computeStandings(input: StandingsInput): StandingRow[] {
     let winner = result.winner;
     let drawn = result.drawn === true && winner === null;
     let countGames = true;
-    if (input.format === 'roundRobin' && a.withdrawn !== b.withdrawn) {
-      winner = a.withdrawn ? 'B' : 'A';
+    const voidA = voided.has(a.teamId);
+    if (input.format === 'roundRobin' && voidA !== voided.has(b.teamId)) {
+      winner = voidA ? 'B' : 'A';
       drawn = false;
       countGames = false;
     }

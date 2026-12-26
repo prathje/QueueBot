@@ -147,6 +147,24 @@ function toResult(encounter: EncounterState): EncounterResult | null {
   };
 }
 
+/**
+ * Round robin: a withdrawn team played its whole schedule if every round is paired, it has a place in each of
+ * them (an encounter or its bye) and none of its encounters was forfeited by its leaving. Its results stand then.
+ */
+function playedWholeSchedule(state: TournamentState, teamId: TeamId): boolean {
+  if (!state.layout || state.layout.plan.format !== 'roundRobin') return false;
+  if (state.rounds.length < state.layout.plan.rounds) return false;
+  return state.rounds.every((round) =>
+    round.encounterIds.some((id) => {
+      const encounter = state.encounters[id];
+      const side = sideOf(encounter, teamId);
+      if (!side) return false;
+      const forfeit = encounter.forfeit;
+      return !(forfeit && forfeit.cause === 'withdrawal' && (forfeit.by === side || forfeit.by === 'both'));
+    }),
+  );
+}
+
 function standingsOf(state: TournamentState, treatAsActive: readonly TeamId[] = []): StandingRow[] {
   const results: EncounterResult[] = [];
   for (const encounter of allEncounters(state)) {
@@ -156,11 +174,15 @@ function standingsOf(state: TournamentState, treatAsActive: readonly TeamId[] = 
   }
   return computeStandings({
     format: formatOf(state),
-    teams: state.teams.map((team) => ({
-      id: team.id,
-      seed: team.seed,
-      withdrawn: team.withdrawn && !treatAsActive.includes(team.id),
-    })),
+    teams: state.teams.map((team) => {
+      const withdrawn = team.withdrawn && !treatAsActive.includes(team.id);
+      return {
+        id: team.id,
+        seed: team.seed,
+        withdrawn,
+        ...(withdrawn && playedWholeSchedule(state, team.id) ? { resultsStand: true } : {}),
+      };
+    }),
     results,
   });
 }

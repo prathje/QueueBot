@@ -282,6 +282,24 @@ describe('computeStandings', () => {
     expect(rows.map((r) => r.gameDiff)).toEqual([2, 2, 2, -4]);
   });
 
+  it('round robin: the results of a team that left after its whole schedule stand', () => {
+    const results = [win('T4', 'T1', [9, 0]), win('T2', 'T4', [9, 0]), win('T3', 'T4', [5, 4])];
+    const stand = teams(4).map((team) => (team.id === 'T4' ? { ...team, withdrawn: true, resultsStand: true } : team));
+    const rows = computeStandings({ format: 'roundRobin', teams: stand, results });
+    expect(rows.map((r) => [r.teamId, r.points, r.scoreDiff])).toEqual([
+      ['T2', 1, 9],
+      ['T3', 1, 1],
+      ['T1', 0, -9],
+      ['T4', 1, -1],
+    ]);
+    expect(rows[3].decidedBy).toBe('active');
+    // Two teams that left, one early and one late: the late one is treated like an active team against the other.
+    const both = stand.map((team) => (team.id === 'T1' ? { ...team, withdrawn: true } : team));
+    const mixed = computeStandings({ format: 'roundRobin', teams: both, results });
+    expect(mixed.find((r) => r.teamId === 'T4')).toMatchObject({ wins: 1, losses: 2, scoreDiff: -10 });
+    expect(mixed.find((r) => r.teamId === 'T1')).toMatchObject({ wins: 0, losses: 1, scoreDiff: 0 });
+  });
+
   it('Swiss: results against a withdrawn team stand', () => {
     const rows = computeStandings({
       format: 'swiss',

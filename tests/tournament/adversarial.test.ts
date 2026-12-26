@@ -482,7 +482,7 @@ describe('withdrawing for an advantage', () => {
   };
 
   // Was an attack: T5 beat T1, left after its last game, the loss of T1 became a win and T1 took the place of T3.
-  it.failing('cannot change the finalists by leaving after the last game (was an attack)', () => {
+  it('cannot change the finalists by leaving after the last game (was an attack)', () => {
     const state = allRoundsPlayed();
     expect(state.layout!.plan.format).toBe('roundRobin');
     const honest = finalists(adv(state));
@@ -498,7 +498,7 @@ describe('withdrawing for an advantage', () => {
   });
 
   // Was an attack: a player could still withdraw the team after the end, which reshuffled the final ranking.
-  it.failing('refuses a withdrawal by a player once the tournament is over (was an attack)', () => {
+  it('refuses a withdrawal by a player once the tournament is over (was an attack)', () => {
     const state = playToEnd(allRoundsPlayed(), byTable(table));
     expect(isComplete(state)).toBe(true);
     const ranking = getFinalRanking(state);
@@ -512,6 +512,40 @@ describe('withdrawing for an advantage', () => {
     expect(getFinalRanking(state)).toEqual(ranking);
     // The council still can (and can take it back).
     expect(withdrawTeam(state, { teamId: 'T4' }, council()).ok).toBe(true);
+  });
+
+  it('still replaces the results of a team that leaves a round robin before it has played everybody', () => {
+    // After four of five rounds T5 leaves: its win over T1 is gone for good, like every other result against it.
+    let state = started(5);
+    for (let round = 0; round < 4; round++) state = playOpen(adv(state), byTable(table));
+    const before = getStandings(state).find((row) => row.teamId === 'T1')!;
+    state = run(state, withdrawTeam(state, { teamId: 'T5' }, player('T5a')));
+    state = playOpen(adv(state), byTable(table));
+    const rows = getStandings(state);
+    const against = allEncounters(state).filter((encounter) => encounter.teamB !== null && sideOf(encounter, 'T5'));
+    expect(against).toHaveLength(3);
+    // T1 lost to T5 and now has a win for it (and one more from round 5). Whoever was still to meet T5 got a
+    // bye instead, so every active team has five results.
+    expect(rows.find((row) => row.teamId === 'T1')!.points).toBe(before.points + 1 + 1);
+    expect(rows.slice(0, 4).map((row) => row.played)).toEqual([5, 5, 5, 5]);
+    expect(rows[4]).toMatchObject({ teamId: 'T5', withdrawn: true, wins: 1 });
+    // A withdrawal during the last round, before the team's own encounter is decided, is early as well.
+    let late = started(4);
+    for (let round = 0; round < 2; round++) late = playOpen(adv(late));
+    late = adv(late);
+    late = run(late, withdrawTeam(late, { teamId: 'T1' }, player('T1a')));
+    late = playOpen(late);
+    expect(getStandings(late).map((row) => [row.teamId, row.points])).toEqual([
+      ['T2', 3],
+      ['T3', 2],
+      ['T4', 1],
+      ['T1', 0],
+    ]);
+    // The council reverts it: the forfeited encounter is open again, and T1's results count again.
+    late = playOpen(
+      run(late, revertEvent(late, { eventId: late.events.find((e) => e.type === 'teamWithdrawn')!.id }, council())),
+    );
+    expect(getStandings(late)[0]).toMatchObject({ teamId: 'T1', points: 3 });
   });
 
   it('gives the final to the opponent when a finalist leaves during it, and reopens it when that is reverted', () => {
@@ -606,7 +640,11 @@ describe('advance', () => {
   it('ends when teams leave until two, one or none are left', () => {
     for (const leave of [6, 7, 8]) {
       let state = playOpen(adv(started(8)));
-      for (let i = 1; i <= leave; i++) state = run(state, withdrawTeam(state, { teamId: `T${i}` }, player(`T${i}a`)));
+      for (let i = 1; i <= leave; i++) {
+        // The last team standing has won; from then on only the council can take a team out.
+        const ctx = isComplete(state) ? council() : player(`T${i}a`);
+        state = run(state, withdrawTeam(state, { teamId: `T${i}` }, ctx));
+      }
       state = playToEnd(state);
       expect(isComplete(state)).toBe(true);
       expect(getFinalRanking(state)).toHaveLength(8);

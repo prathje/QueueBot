@@ -378,9 +378,16 @@ export function recordNoShow(
 
 const withReason = (reason: string | undefined): { reason?: string } => (reason !== undefined ? { reason } : {});
 
+const OVER = 'the tournament is over; only the council can still change something';
+
 /**
  * Withdraws a team: by the council, or by one of its players. The team forfeits the encounter it is in and is
  * not paired again.
+ *
+ * A player can no longer do this once the tournament is complete (the ranking is final for the players; the
+ * council still can, e.g. to disqualify a team). In a round robin the results of a team that leaves early are
+ * replaced for everybody (see computeStandings); a team that leaves after its last game keeps its results, so
+ * leaving late cannot be used to change who is in the final.
  */
 export function withdrawTeam(
   state: TournamentState,
@@ -392,6 +399,7 @@ export function withdrawTeam(
   if (!isCouncil(ctx) && !(ctx.role === 'player' && team.players.includes(ctx.actor))) {
     return reject('notAllowed', 'only the council or a player of the team can withdraw it');
   }
+  if (ctx.role === 'player' && getPhase(state) === 'completed') return reject('wrongPhase', OVER);
   if (team.withdrawn) return reject('alreadyWithdrawn', 'the team is already withdrawn');
   return emit(state, ctx, { type: 'teamWithdrawn', teamId: team.id, ...withReason(input.reason) });
 }
@@ -437,6 +445,7 @@ export function withdrawPlayer(
   const known =
     state.standby.includes(input.playerId) || state.teams.some((team) => team.players.includes(input.playerId));
   if (!known) return reject('unknownPlayer', `player ${input.playerId} is not part of the tournament`);
+  if (ctx.role === 'player' && getPhase(state) === 'completed') return reject('wrongPhase', OVER);
   return emit(state, ctx, { type: 'playerWithdrawn', playerId: input.playerId, ...withReason(input.reason) });
 }
 
