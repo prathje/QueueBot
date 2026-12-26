@@ -198,6 +198,49 @@ afterEach(() => {
 });
 
 describe('MatchHandler', () => {
+  // The queue penalties (ban for a missed ready-up) are the queue's business: it applies them when its
+  // onMatchEnd is called. A handler that something else runs - a tournament - penalises nobody.
+  describe('without a queue behind it (as a tournament uses it)', () => {
+    const TOURNAMENT_OPTIONS = { withAutojoin: false } as const;
+    const expectNoPenalties = (players: string[]) => {
+      expect(playerService.penalizeReadyMiss).not.toHaveBeenCalled();
+      for (const id of players) {
+        expect(playerService.getQueueBlock(id)).toBeNull();
+        expect(playerService.get(id)).toEqual({
+          discordId: id,
+          username: `name-of-${id}`,
+          currentQueues: [],
+          currentMatch: null,
+        });
+      }
+    };
+
+    it('a ready timeout bans nobody from the queues, ready or not', async () => {
+      const t = await setup(4, TOURNAMENT_OPTIONS);
+      await t.click('ready', 'p1');
+
+      await advanceTime(READY_TIMEOUT + CLOSE_DELAY);
+
+      expect(t.onMatchEnd).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'ready_timeout', notReadyPlayers: ['p2', 'p3', 'p4'] }),
+      );
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expectNoPenalties(t.players);
+    });
+
+    it('a tournament match with tournament players the queues never saw penalises nobody either', async () => {
+      const t = await setup(2, { ...TOURNAMENT_OPTIONS, knownPlayers: false });
+      t.match.tournamentId = 'cup-1';
+      t.match.encounterId = 'encounter-1';
+
+      await advanceTime(READY_TIMEOUT + CLOSE_DELAY);
+
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(playerService.penalizeReadyMiss).not.toHaveBeenCalled();
+      expect(playerService.get('p1')).toBeUndefined();
+    });
+  });
+
   describe('initialize', () => {
     it('saves the match, creates one text and two voice channels and waits for players to ready up', async () => {
       const { handler, guild, match, client, textChannel, voiceChannel1, voiceChannel2 } = await setup(4);

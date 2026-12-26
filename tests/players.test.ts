@@ -27,6 +27,23 @@ const seedDatabase = (discordId: string, state: object = {}) =>
     ...state,
   });
 
+/** The queue penalty state of a player who has none (also of one stored before the penalties existed). */
+const NO_PENALTY = { queueBlockedUntil: null, queueBlockReason: null, readyMisses: 0, lastReadyMissAt: null };
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
+const NOW = Date.parse('2026-03-01T12:00:00.000Z');
+/** The stored penalty state with the dates in ms (the fake model stores dates the way JSON does). */
+const penaltyInDatabase = (discordId: string) => {
+  const doc = inDatabase(discordId);
+  const time = (value: unknown) => (value == null ? null : new Date(value as string).getTime());
+  return {
+    queueBlockedUntil: time(doc?.queueBlockedUntil),
+    queueBlockReason: doc?.queueBlockReason ?? null,
+    readyMisses: doc?.readyMisses ?? 0,
+    lastReadyMissAt: time(doc?.lastReadyMissAt),
+  };
+};
+
 describe('PlayerService', () => {
   let service: PlayerService;
 
@@ -48,7 +65,13 @@ describe('PlayerService', () => {
     it('creates and stores a player that is not known yet, without queues or match', async () => {
       const player = await service.getOrCreatePlayer('p1', 'alice');
 
-      expect(player).toEqual({ discordId: 'p1', username: 'alice', currentQueues: [], currentMatch: null });
+      expect(player).toEqual({
+        discordId: 'p1',
+        username: 'alice',
+        currentQueues: [],
+        currentMatch: null,
+        ...NO_PENALTY,
+      });
       expect(inDatabase('p1')).toMatchObject({ discordId: 'p1', username: 'alice', currentQueues: [] });
     });
 
@@ -57,7 +80,13 @@ describe('PlayerService', () => {
 
       const player = await service.getOrCreatePlayer('p1', 'alice');
 
-      expect(player).toEqual({ discordId: 'p1', username: 'alice', currentQueues: ['q1'], currentMatch: 'm1' });
+      expect(player).toEqual({
+        discordId: 'p1',
+        username: 'alice',
+        currentQueues: ['q1'],
+        currentMatch: 'm1',
+        ...NO_PENALTY,
+      });
       expect(PlayerModel.fake.docs).toHaveLength(1);
       expect(PlayerModel.fake.save).not.toHaveBeenCalled();
     });
@@ -526,6 +555,204 @@ describe('PlayerService', () => {
       PlayerModel.updateMany.mockRejectedValueOnce(new Error('database unavailable'));
 
       await expect(service.resetAllPlayers()).resolves.toBe(0);
+    });
+
+    it('keeps the queue penalties: a restart is no way out of a ban', async () => {
+      seedDatabase('p1', { currentQueues: ['q1'] });
+      await service.getPlayer('p1');
+      await service.penalizeReadyMiss('p1', NOW);
+      await service.penalizeReadyMiss('p1', NOW + HOUR);
+      const before = penaltyInDatabase('p1');
+
+      await service.resetAllPlayers();
+
+      expect(penaltyInDatabase('p1')).toEqual(before);
+      expect(before).toEqual({
+        queueBlockedUntil: NOW + HOUR + 5 * MINUTE,
+        queueBlockReason: 'ready_miss',
+        readyMisses: 2,
+        lastReadyMissAt: NOW + HOUR,
+      });
+      // The cache is empty after the reset; the block is back as soon as the player is loaded.
+      expect(service.getQueueBlock('p1', NOW + HOUR)).toBeNull();
+      await service.getOrCreatePlayer('p1', 'name-of-p1');
+      expect(service.getQueueBlock('p1', NOW + HOUR)).toEqual({
+        until: new Date(NOW + HOUR + 5 * MINUTE),
+        reason: 'ready_miss',
+      });
+    });
+  });
+
+  describe('queue penalties', () => {
+    describe('getQueueBlock', () => {
+      it('is null for an unknown player and for a player without a block', async () => {
+        seedDatabase('p1');
+        await service.getPlayer('p1');
+
+        expect(service.getQueueBlock('nobody', NOW)).toBeNull();
+        expect(service.getQueueBlock('p1', NOW)).toBeNull();
+      });
+
+      it('is the block until it has run out', async () => {
+        seedDatabase('p1');
+        await service.penalizeReadyMiss('p1', NOW);
+
+        expect(service.getQueueBlock('p1', NOW)).toEqual({ until: new Date(NOW + MINUTE), reason: 'ready_miss' });
+        expect(service.getQueueBlock('p1', NOW + MINUTE - 1)).not.toBeNull();
+        expect(service.getQueueBlock('p1', NOW + MINUTE)).toBeNull();
+      });
+
+      it('uses the current time by default', async () => {
+        seedDatabase('p1');
+        await service.penalizeReadyMiss('p1');
+
+        expect(service.getQueueBlock('p1')).not.toBeNull();
+        expect(service.getQueueBlock('p1', Date.now() + MINUTE + 1000)).toBeNull();
+      });
+
+      it.each([
+        ['getOrCreatePlayer', (id: string) => service.getOrCreatePlayer(id, `name-of-${id}`)],
+        ['getPlayer', (id: string) => service.getPlayer(id)],
+      ])('is found for a stored player once %s has loaded them', async (_name, load) => {
+        seedDatabase('p1', {
+          queueBlockedUntil: new Date(NOW + HOUR),
+          queueBlockReason: 'ready_miss',
+          readyMisses: 4,
+          lastReadyMissAt: new Date(NOW),
+        });
+        expect(service.getQueueBlock('p1', NOW)).toBeNull();
+
+        const player = await load('p1');
+
+        expect(service.getQueueBlock('p1', NOW)).toEqual({ until: new Date(NOW + HOUR), reason: 'ready_miss' });
+        expect(player).toMatchObject({
+          queueBlockedUntil: new Date(NOW + HOUR),
+          readyMisses: 4,
+          lastReadyMissAt: new Date(NOW),
+        });
+      });
+
+      it.each([
+        ['getOrCreatePlayer', (id: string) => service.getOrCreatePlayer(id, `name-of-${id}`)],
+        ['getPlayer', (id: string) => service.getPlayer(id)],
+      ])('%s gives a player stored before the penalties existed a clean record', async (_name, load) => {
+        seedDatabase('p1');
+
+        expect(await load('p1')).toMatchObject(NO_PENALTY);
+      });
+    });
+
+    describe('penalizeReadyMiss', () => {
+      it('counts the miss, bans the player and stores both', async () => {
+        seedDatabase('p1');
+
+        const block = await service.penalizeReadyMiss('p1', NOW);
+
+        expect(block).toEqual({ until: new Date(NOW + MINUTE), reason: 'ready_miss' });
+        expect(penaltyInDatabase('p1')).toEqual({
+          queueBlockedUntil: NOW + MINUTE,
+          queueBlockReason: 'ready_miss',
+          readyMisses: 1,
+          lastReadyMissAt: NOW,
+        });
+      });
+
+      it('bans longer with every miss in a row, and starts over after a day without one', async () => {
+        seedDatabase('p1');
+        const bans: number[] = [];
+        let at = NOW;
+        for (let miss = 0; miss < 5; miss++) {
+          at += 2 * HOUR;
+          const block = await service.penalizeReadyMiss('p1', at);
+          bans.push((block!.until.getTime() - at) / MINUTE);
+        }
+        at += 24 * HOUR;
+        const afterADay = await service.penalizeReadyMiss('p1', at);
+
+        expect(bans).toEqual([1, 5, 30, 60, 60]);
+        expect(afterADay!.until.getTime() - at).toBe(MINUTE);
+        expect(penaltyInDatabase('p1').readyMisses).toBe(1);
+      });
+
+      it('takes the player out of the queues they are in and tells those queues', async () => {
+        seedDatabase('p1', { currentQueues: ['q1', 'q2'] });
+        const updated: string[] = [];
+        service.registerQueueUpdateCallback('q1', async () => void updated.push('q1'));
+        service.registerQueueUpdateCallback('q2', async () => void updated.push('q2'));
+        service.registerQueueUpdateCallback('q3', async () => void updated.push('q3'));
+
+        await service.penalizeReadyMiss('p1', NOW);
+
+        expect(inDatabase('p1')?.currentQueues).toEqual([]);
+        expect(service.getPlayersInQueue('q1')).toEqual([]);
+        expect(updated).toEqual(['q1', 'q2']);
+      });
+
+      it('leaves the match of the player alone', async () => {
+        seedDatabase('p1', { currentMatch: 'm1' });
+
+        await service.penalizeReadyMiss('p1', NOW);
+
+        expect(inDatabase('p1')?.currentMatch).toBe('m1');
+        expect(service.isPlayerInMatch('p1')).toBe(true);
+      });
+
+      it('never shortens a block that already runs longer, but still counts the miss', async () => {
+        seedDatabase('p1', { queueBlockedUntil: new Date(NOW + 2 * HOUR), queueBlockReason: 'ready_miss' });
+
+        const block = await service.penalizeReadyMiss('p1', NOW);
+
+        expect(block?.until).toEqual(new Date(NOW + 2 * HOUR));
+        expect(penaltyInDatabase('p1')).toMatchObject({ queueBlockedUntil: NOW + 2 * HOUR, readyMisses: 1 });
+      });
+
+      it('returns null for a player nobody knows, and stores nothing', async () => {
+        await expect(service.penalizeReadyMiss('nobody', NOW)).resolves.toBeNull();
+
+        expect(PlayerModel.fake.docs).toEqual([]);
+        expect(PlayerModel.updateOne).not.toHaveBeenCalled();
+      });
+
+      it('is undone when it cannot be stored: no ban, no miss, still in the queue', async () => {
+        seedDatabase('p1', { currentQueues: ['q1'] });
+        await service.penalizeReadyMiss('p1', NOW);
+        await service.addPlayerToQueue('p1', 'q1');
+        const before = penaltyInDatabase('p1');
+        const error = new Error('database unavailable');
+        PlayerModel.updateOne.mockRejectedValueOnce(error);
+
+        await expect(service.penalizeReadyMiss('p1', NOW + HOUR)).rejects.toBe(error);
+
+        expect(penaltyInDatabase('p1')).toEqual(before);
+        expect(service.getQueueBlock('p1', NOW + HOUR)).toBeNull();
+        expect(await service.getPlayer('p1')).toMatchObject({ readyMisses: 1, currentQueues: ['q1'] });
+        // The next miss is the second one, not the third.
+        const block = await service.penalizeReadyMiss('p1', NOW + HOUR);
+        expect(block?.until).toEqual(new Date(NOW + HOUR + 5 * MINUTE));
+      });
+
+      it('counts two misses that are reported at the same time as two', async () => {
+        seedDatabase('p1');
+        await service.getPlayer('p1');
+
+        await Promise.all([service.penalizeReadyMiss('p1', NOW), service.penalizeReadyMiss('p1', NOW + 1)]);
+
+        expect(penaltyInDatabase('p1')).toMatchObject({ readyMisses: 2, queueBlockedUntil: NOW + 1 + 5 * MINUTE });
+      });
+    });
+
+    it('other changes of a player keep the penalties in memory and in the database', async () => {
+      seedDatabase('p1');
+      await service.penalizeReadyMiss('p1', NOW);
+      const before = penaltyInDatabase('p1');
+
+      await service.getOrCreatePlayer('p1', 'renamed');
+      await service.addPlayerToQueue('p1', 'q1');
+      await service.onPlayersFoundMatch(['p1'], 'm1');
+      await service.clearPlayerMatch('p1', 'm1');
+
+      expect(penaltyInDatabase('p1')).toEqual(before);
+      expect(service.getQueueBlock('p1', NOW)).toEqual({ until: new Date(NOW + MINUTE), reason: 'ready_miss' });
     });
   });
 });

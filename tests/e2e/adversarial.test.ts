@@ -15,13 +15,19 @@ import { EmulatedMessage, EmulatedTextChannel, InteractionResult, ScriptedPlayer
 import {
   CLOSE_DELAY_MS,
   MESSAGE_UPDATE_MS,
+  MINUTE_MS,
+  READY_MISS_BAN_MS,
   READY_TIMEOUT_MS,
   RunningMatch,
   VOTE_TIMEOUT_MS,
   fields,
   findMatch,
+  isBlocked,
   joinQueue,
+  letReadyUpTimeOut,
   matchOf,
+  penaltyOf,
+  readyMissRefusal,
   readyUp,
   staleClick,
   startMatch,
@@ -56,6 +62,9 @@ async function decide(match: RunningMatch, winner: 'Red' | 'Blue'): Promise<void
   await vote(match, match.players.slice(0, needed), `${winner} Wins`);
   await world.advance(MESSAGE_UPDATE_MS);
 }
+
+/** After this long every ban for a missed ready-up is over. */
+const LONGEST_BAN_MS = Math.max(...READY_MISS_BAN_MS);
 
 async function passCloseDelay(): Promise<void> {
   await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
@@ -507,39 +516,231 @@ describe('inherent to player-reported results (documented, not defended)', () =>
     expect(latest('alt-one').ordinalAfter).toBeGreaterThan(0);
     expect(latest('alt-two').ordinalAfter).toBeGreaterThan(0);
   });
+});
 
-  it('a player who never readies up costs the others three minutes and has no consequence', async () => {
+describe('dodging the ready-up', () => {
+  let dodger: ScriptedPlayer;
+  let victim: ScriptedPlayer;
+
+  beforeEach(() => {
+    [dodger, victim] = world.players('dodger', 'victim');
+  });
+
+  /** Dodger and victim are matched in the 1v1 queue; only the victim readies up. Returns when it timed out. */
+  async function dodge(): Promise<{ match: RunningMatch; timedOutAt: number }> {
+    const waiting = (player: ScriptedPlayer) => world.playerDoc(player)?.currentQueues.includes('duel_1v1');
+    await joinQueue(
+      duel,
+      [victim, dodger].filter((player) => !waiting(player)),
+    );
+    const match = matchOf(world, dodger);
+    const timedOutAt = await letReadyUpTimeOut(world, match, [victim]);
+    return { match, timedOutAt };
+  }
+
+  it('a player who never readies up costs the others three minutes and is banned from the queues for it', async () => {
     const match = await findMatch(world, 'duel-2v2', FOUR);
-    const dodger = match.players[0];
+    const slacker = match.players[0];
     const others = match.players.slice(1);
-    for (const player of others) await player.clickIn(match.channel, 'Ready Up!');
 
-    await world.advance(READY_TIMEOUT_MS + CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
+    const timedOutAt = await letReadyUpTimeOut(world, match, others);
+    await passCloseDelay();
 
     expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'cancelled' });
     expect(world.results()).toEqual([]);
-    // The players who were ready are not put back into the queue, and the dodger can queue again right away.
-    for (const player of others)
+    // The players who were ready are not put back into the queue, but they can queue again right away.
+    for (const player of others) {
       expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
-    expect((await dodger.clickIn(queue, 'Join Queue')).content).toBe('You joined the Duel 2v2 queue!');
+      expect(isBlocked(world, player)).toBe(false);
+    }
+    expect((await slacker.clickIn(queue, 'Join Queue')).content).toBe(readyMissRefusal(timedOutAt + MINUTE_MS));
+    expect((await others[0].clickIn(queue, 'Join Queue')).content).toBe('You joined the Duel 2v2 queue!');
+    expect(await fillState()).toBe('1/4');
   });
 
-  it('a player who let the ready-up time out can still auto-join and do it again', async () => {
-    const [dodger, victim] = world.players('dodger', 'victim');
-    for (let round = 0; round < 3; round++) {
-      if (round === 0) await joinQueue(duel, [dodger, victim]);
-      const match = matchOf(world, dodger);
-      await victim.clickIn(match.channel, 'Ready Up!');
-      await world.advance(READY_TIMEOUT_MS + MESSAGE_UPDATE_MS);
-      await dodger.clickIn(match.channel, 'Auto-join');
-      await victim.clickIn(match.channel, 'Auto-join');
-      await passCloseDelay();
+  it('a banned player who hammers the join buttons is refused every time and the ban does not change', async () => {
+    const { timedOutAt } = await dodge();
+    await passCloseDelay();
+    const before = penaltyOf(world, dodger);
+
+    const replies = await Promise.all([
+      ...Array.from({ length: 20 }, () => dodger.tryClickIn(duel, 'Join Queue')),
+      ...Array.from({ length: 20 }, () => dodger.tryClickIn(queue, 'Join Queue')),
+      ...Array.from({ length: 10 }, () => forge(dodger, 'join_queue_duel_1v1')),
+    ]);
+
+    expect(new Set(replies.map((reply) => reply.content))).toEqual(new Set([readyMissRefusal(timedOutAt + MINUTE_MS)]));
+    expect(replies.every((reply) => reply.ephemeral)).toBe(true);
+    expect(world.playerDoc(dodger)).toMatchObject({ currentQueues: [], currentMatch: null });
+    expect(penaltyOf(world, dodger)).toEqual(before);
+    expect(await fillState(duel)).toBe('0/2');
+    expect(await fillState(queue)).toBe('0/4');
+    expectNoErrors(...replies);
+  });
+
+  // Auto-join used to put the dodger straight back into the queue (and into the next match with the same victim).
+  it('a player who let the ready-up time out cannot get back in through the auto-join of that match', async () => {
+    const { match } = await dodge();
+    await world.advance(MESSAGE_UPDATE_MS);
+    const registered = await dodger.clickIn(match.channel, 'Auto-join');
+    await victim.clickIn(match.channel, 'Auto-join');
+    // Toggling it off and on again, or forging the id, changes nothing either.
+    await forge(dodger, `autojoin_queue_${match.id}`, match.channel.history[0]);
+    await forge(dodger, `autojoin_queue_${match.id}`, match.channel.history[0]);
+    await passCloseDelay();
+
+    expect(registered.content).toContain('Added to auto-join list');
+    expect(world.matches()).toHaveLength(1);
+    expect(world.playerDoc(dodger)).toMatchObject({ currentQueues: [], currentMatch: null });
+    // The victim, who was ready, is back in the queue and waits for somebody else.
+    expect(world.playerDoc(victim)).toMatchObject({ currentQueues: ['duel_1v1'], currentMatch: null });
+    expect(await fillState(duel)).toBe('1/2');
+    expect(dodger.dms().at(-1)?.content).toContain('You were not put back into the **Duel 1v1** queue automatically.');
+    expectNoErrors();
+  });
+
+  it('the ban cannot be shaken off by leaving and rejoining, or by trying the other queue', async () => {
+    // The dodger waited in both queues when the match was found.
+    await dodger.clickIn(queue, 'Join Queue');
+    const { timedOutAt } = await dodge();
+    await passCloseDelay();
+    const refusal = readyMissRefusal(timedOutAt + MINUTE_MS);
+
+    const replies = [];
+    for (const channel of [duel, queue]) {
+      replies.push(await dodger.clickIn(channel, 'Leave Queue'));
+      replies.push(await dodger.clickIn(channel, 'Join Queue'));
     }
 
-    expect(world.matches({ outcome: 'cancelled' })).toHaveLength(3);
-    expect(matchOf(world, dodger).doc().state).toBe('ready_up');
-    // One click per round for the dodger; a "Match Found" DM per round for the victim.
-    expect(victim.dms()).toHaveLength(4);
+    expect(replies.map((reply) => reply.content)).toEqual([
+      'You are not in this queue!',
+      refusal,
+      'You are not in this queue!',
+      refusal,
+    ]);
+    expect(world.playerDoc(dodger)?.currentQueues).toEqual([]);
+    expect(await fillState(queue)).toBe('0/4');
+  });
+
+  it.each([
+    ['a graceful restart', false],
+    ['a crash', true],
+  ])('the ban is still there after %s of the bot', async (_name, kill) => {
+    await dodge();
+    await passCloseDelay();
+    await world.advance(MINUTE_MS);
+    const { timedOutAt } = await dodge();
+    await passCloseDelay();
+    const until = timedOutAt + 5 * MINUTE_MS;
+
+    await world.restartBot({ kill });
+    await world.restartBot({ kill });
+    await world.advance(MESSAGE_UPDATE_MS);
+
+    expect((await dodger.clickIn(duel, 'Join Queue')).content).toBe(readyMissRefusal(until));
+    expect((await dodger.clickIn(queue, 'Join Queue')).content).toBe(readyMissRefusal(until));
+    expect(penaltyOf(world, dodger)).toMatchObject({ misses: 2, blockedUntil: until });
+    expect(world.playerDoc(dodger)?.currentQueues).toEqual([]);
+  });
+
+  // The crash kills the match before its ready timeout: nobody "missed" anything, so nobody is banned - but the
+  // dodger gains nothing either, the match is gone for both.
+  it('a crash in the middle of the ready-up is not counted as a miss for anybody', async () => {
+    await joinQueue(duel, [dodger, victim]);
+    await victim.clickIn(matchOf(world, dodger).channel, 'Ready Up!');
+
+    await world.restartBot({ kill: true });
+
+    expect(isBlocked(world, dodger)).toBe(false);
+    expect(isBlocked(world, victim)).toBe(false);
+    expect(penaltyOf(world, dodger).misses).toBe(0);
+  });
+
+  it('an account that always dodges to grief one victim is locked out longer each time; the victim never is', async () => {
+    const started = Date.now();
+    const bans: number[] = [];
+    for (let round = 0; round < 5; round++) {
+      const { timedOutAt } = await dodge();
+      await passCloseDelay();
+
+      // The victim is free at once, the griefer is not.
+      expect(penaltyOf(world, victim)).toEqual({ misses: 0, blockedUntil: null, reason: null, lastMissAt: null });
+      expect((await victim.clickIn(duel, 'Join Queue')).content).toBe('You joined the Duel 1v1 queue!');
+      const until = penaltyOf(world, dodger).blockedUntil!;
+      bans.push((until - timedOutAt) / MINUTE_MS);
+      expect((await dodger.clickIn(duel, 'Join Queue')).content).toBe(readyMissRefusal(until));
+      await world.advance(until - Date.now());
+    }
+
+    expect(bans).toEqual([1, 5, 30, 60, 60]);
+    // Five ruined matches took the griefer more than two and a half hours instead of a quarter of an hour.
+    expect(Date.now() - started).toBeGreaterThan(156 * MINUTE_MS);
+    expect(world.matches({ outcome: 'cancelled' })).toHaveLength(5);
+    expectNoErrors();
+  });
+
+  it('two accounts taking turns to dodge the same victim are each banned for their own misses', async () => {
+    const accomplice = world.player('accomplice');
+    const misses: Record<string, number> = {};
+
+    for (const griefer of [dodger, accomplice, dodger, accomplice]) {
+      if (isBlocked(world, griefer)) await world.advance(penaltyOf(world, griefer).blockedUntil! - Date.now());
+      await joinQueue(duel, [victim, griefer]);
+      await letReadyUpTimeOut(world, matchOf(world, victim), [victim]);
+      await passCloseDelay();
+      misses[griefer.name] = penaltyOf(world, griefer).misses;
+    }
+
+    expect(misses).toEqual({ dodger: 2, accomplice: 2 });
+    expect(penaltyOf(world, victim)).toEqual({ misses: 0, blockedUntil: null, reason: null, lastMissAt: null });
+  });
+
+  it('a player who readies up one millisecond before the timeout is not penalised: the match starts', async () => {
+    await joinQueue(duel, [dodger, victim]);
+    const match = matchOf(world, dodger);
+    await victim.clickIn(match.channel, 'Ready Up!');
+    await world.advance(READY_TIMEOUT_MS - 1);
+
+    const reply = await dodger.clickIn(match.channel, 'Ready Up!');
+    await world.advance(READY_TIMEOUT_MS);
+
+    expect(reply.content).toBe('You are ready!');
+    expect(match.doc().state).toBe('in_progress');
+    expect(isBlocked(world, dodger)).toBe(false);
+    expect(penaltyOf(world, dodger).misses).toBe(0);
+  });
+
+  // The click is on its way when the timer fires. Whichever wins, the outcome is consistent: either the match
+  // started and nobody is penalised, or it timed out and exactly the player who was not ready in time is.
+  it.each([
+    ['in flight when the timeout fires', 0],
+    ['slowed down by Discord across the timeout', 1],
+  ])('a ready click %s gives a started match without penalty or a timeout with one', async (_name, variant) => {
+    await joinQueue(duel, [dodger, victim]);
+    const match = matchOf(world, dodger);
+    await victim.clickIn(match.channel, 'Ready Up!');
+    await world.advance(READY_TIMEOUT_MS - 1);
+
+    const gate = variant === 1 ? world.discord.pause('interaction.deferReply') : null;
+    const click = dodger.tryClickIn(match.channel, 'Ready Up!');
+    if (gate) await gate.reached;
+    await world.advance(1);
+    gate?.release();
+    const reply = await click;
+    await passCloseDelay();
+
+    const started = match.doc().outcome !== 'cancelled';
+    if (started) {
+      expect(reply.content).toBe('You are ready!');
+      expect(match.doc().state).toBe('in_progress');
+      expect(isBlocked(world, dodger)).toBe(false);
+    } else {
+      expect(reply.content).toBe('Ready-up is no longer available for this match!');
+      expect(match.doc().readyPlayers).toEqual([victim.id]);
+      expect(penaltyOf(world, dodger)).toMatchObject({ misses: 1, reason: 'ready_miss' });
+    }
+    expect(penaltyOf(world, victim)).toEqual({ misses: 0, blockedUntil: null, reason: null, lastMissAt: null });
+    expectNoErrors(reply);
   });
 });
 
@@ -552,6 +753,8 @@ describe('griefing', () => {
     for (let round = 0; round < 12; round++) {
       await joinQueue(duel, [dodger, friend]);
       await world.advance(READY_TIMEOUT_MS + CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
+      // Both are banned from the queues for missing the ready-up: at most an hour.
+      await world.advance(LONGEST_BAN_MS);
     }
 
     expect(world.matches({ state: 'closed', outcome: 'cancelled' })).toHaveLength(12);
@@ -835,6 +1038,8 @@ describe('griefing', () => {
     for (let round = 0; round < 3; round++) {
       await joinQueue(duel, [shy, bob]);
       await world.advance(READY_TIMEOUT_MS + CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
+      // Nobody readied up, so both sit out their queue ban before the next round.
+      await world.advance(LONGEST_BAN_MS);
     }
 
     expect(world.matches({ state: 'closed' })).toHaveLength(3);

@@ -56,7 +56,7 @@ export interface MatchHandlerOptions {
 }
 
 export const DEFAULT_MATCH_HANDLER_OPTIONS: Readonly<MatchHandlerOptions> = Object.freeze({
-  readyTimeoutMs: 3 * 60 * 1000, // 3 minutes (there is no penalty for being slow to ready up rn)
+  readyTimeoutMs: 3 * 60 * 1000, // 3 minutes (the queue penalises the players who are not ready by then)
   voteTimeoutMs: 2 * 60 * 60 * 1000, // 2 hours
   closeDelayMs: 10 * 1000,
   onMatchResultTimeoutMs: 30 * 1000,

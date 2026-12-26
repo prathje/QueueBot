@@ -10,6 +10,10 @@ const PlayerSchema = new Schema<IPlayerDocument>(
     displayName: { type: String, required: false },
     currentQueues: [{ type: String, default: [] }],
     currentMatch: { type: String, required: false, default: null },
+    queueBlockedUntil: { type: Date, required: false, default: null },
+    queueBlockReason: { type: String, required: false, default: null, enum: ['ready_miss', null] },
+    readyMisses: { type: Number, required: false, default: 0 },
+    lastReadyMissAt: { type: Date, required: false, default: null },
   },
   {
     timestamps: true,

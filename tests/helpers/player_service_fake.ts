@@ -11,6 +11,7 @@
  * where possible. If PlayerService grows a method, add it here.
  */
 import { IPlayer } from '../../src/types';
+import { activeQueueBlock, nextReadyMiss } from '../../src/services/queue_penalties';
 
 export interface FakePlayerService {
   seed(discordId: string, state?: Partial<IPlayer>): IPlayer;
@@ -27,6 +28,8 @@ export interface FakePlayerService {
   isPlayerInQueue: jest.Mock;
   isPlayerInMatch: jest.Mock;
   getPlayersInQueue: jest.Mock;
+  getQueueBlock: jest.Mock;
+  penalizeReadyMiss: jest.Mock;
   registerQueueUpdateCallback: jest.Mock;
   unregisterQueueUpdateCallback: jest.Mock;
   resetAllPlayers: jest.Mock;
@@ -102,6 +105,21 @@ export function createFakePlayerService(): FakePlayerService {
     getPlayersInQueue: jest.fn((queueId: string) =>
       [...players.values()].filter((player) => player.currentQueues.includes(queueId)).map((p) => p.discordId),
     ),
+    getQueueBlock: jest.fn((discordId: string, now: number = Date.now()) => {
+      const player = players.get(discordId);
+      return player ? activeQueueBlock(player, now) : null;
+    }),
+    penalizeReadyMiss: jest.fn(async (discordId: string, now: number = Date.now()) => {
+      const player = players.get(discordId);
+      if (!player) return null;
+      const miss = nextReadyMiss(player, now);
+      player.readyMisses = miss.readyMisses;
+      player.lastReadyMissAt = new Date(now);
+      player.queueBlockedUntil = new Date(now + miss.banMs);
+      player.queueBlockReason = 'ready_miss';
+      player.currentQueues = [];
+      return activeQueueBlock(player, now);
+    }),
     registerQueueUpdateCallback: jest.fn(),
     unregisterQueueUpdateCallback: jest.fn(),
     resetAllPlayers: jest.fn(async () => {

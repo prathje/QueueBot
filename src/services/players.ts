@@ -1,5 +1,25 @@
 import { Player } from '../models/Player';
 import { IPlayer } from '../types';
+import { QueueBlock, activeQueueBlock, nextReadyMiss } from './queue_penalties';
+
+/** The penalty fields as they come out of the database (absent on old documents, dates possibly as strings). */
+type StoredPenaltyState = Pick<IPlayer, 'queueBlockedUntil' | 'queueBlockReason' | 'readyMisses' | 'lastReadyMissAt'>;
+
+function toDate(value: Date | string | number | null | undefined): Date | null {
+  if (value == null) return null;
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/** The queue penalty state of a stored player, with the defaults for a document that has none. */
+function penaltyState(stored: StoredPenaltyState): Required<StoredPenaltyState> {
+  return {
+    queueBlockedUntil: toDate(stored.queueBlockedUntil),
+    queueBlockReason: stored.queueBlockReason ?? null,
+    readyMisses: stored.readyMisses ?? 0,
+    lastReadyMissAt: toDate(stored.lastReadyMissAt),
+  };
+}
 
 export class PlayerService {
   private static instance: PlayerService;
@@ -29,6 +49,7 @@ export class PlayerService {
             username: dbPlayer.username,
             currentQueues: dbPlayer.currentQueues || [],
             currentMatch: dbPlayer.currentMatch || null,
+            ...penaltyState(dbPlayer),
           };
         } else {
           const newPlayer = new Player({
@@ -43,6 +64,7 @@ export class PlayerService {
             username,
             currentQueues: [],
             currentMatch: null,
+            ...penaltyState({}),
           };
         }
         this.players.set(discordId, player);
@@ -68,7 +90,8 @@ export class PlayerService {
       try {
         const dbPlayer = await Player.findOne({ discordId });
         if (dbPlayer) {
-          player = dbPlayer.toObject();
+          const stored: IPlayer = dbPlayer.toObject();
+          player = { ...stored, ...penaltyState(stored) };
           this.players.set(discordId, player);
         }
       } catch (error) {
@@ -109,6 +132,7 @@ export class PlayerService {
         username: player.username,
         currentQueues: [...player.currentQueues],
         currentMatch: player.currentMatch,
+        ...penaltyState(player),
       };
       if (!change(player)) return false;
 
@@ -118,6 +142,10 @@ export class PlayerService {
         player.username = before.username;
         player.currentQueues = before.currentQueues;
         player.currentMatch = before.currentMatch;
+        player.queueBlockedUntil = before.queueBlockedUntil;
+        player.queueBlockReason = before.queueBlockReason;
+        player.readyMisses = before.readyMisses;
+        player.lastReadyMissAt = before.lastReadyMissAt;
         throw error;
       }
       return true;
@@ -136,6 +164,7 @@ export class PlayerService {
           username: player.username,
           currentQueues: player.currentQueues,
           currentMatch: player.currentMatch,
+          ...penaltyState(player),
         },
       );
       this.players.set(player.discordId, player);
@@ -242,6 +271,63 @@ export class PlayerService {
     return true;
   }
 
+  /**
+   * The block that keeps a player out of all queues right now, or null. Synchronous, from the cache like
+   * isPlayerInMatch: a caller that may be the first to see the player after a restart has to load them first
+   * (getOrCreatePlayer / getPlayer). A block that has run out is simply no block; nothing has to clear it.
+   */
+  getQueueBlock(discordId: string, now: number = Date.now()): QueueBlock | null {
+    const player = this.players.get(discordId);
+    return player ? activeQueueBlock(player, now) : null;
+  }
+
+  /**
+   * Blocks a player from joining queues. `decide` runs as part of the change (so it sees the player as left by the
+   * changes before it), may update the player's penalty counters and returns the block to apply. A block that
+   * already runs longer is kept as it is, with its reason: this never shortens a block. The player is also taken
+   * out of the queues they are in. Returns the block that applies afterwards, or null for a player the service does
+   * not know.
+   */
+  private async blockPlayer(
+    discordId: string,
+    now: number,
+    decide: (player: IPlayer) => QueueBlock,
+  ): Promise<QueueBlock | null> {
+    const player = await this.getPlayer(discordId);
+    if (!player) return null;
+
+    const affectedQueues: string[] = [];
+    await this.changePlayer(player, (cached) => {
+      const block = decide(cached);
+      const running = activeQueueBlock(cached, now);
+      if (!running || running.until.getTime() < block.until.getTime()) {
+        cached.queueBlockedUntil = block.until;
+        cached.queueBlockReason = block.reason;
+      }
+      // A blocked player does not wait in a queue (they normally are in none: they come out of a match).
+      affectedQueues.push(...cached.currentQueues);
+      cached.currentQueues = [];
+      return true;
+    });
+    await this.notifyQueuesUpdate(affectedQueues);
+
+    return activeQueueBlock(player, now);
+  }
+
+  /**
+   * The penalty for not readying up in time: counts the miss and bans the player from all queues, longer with every
+   * miss in a row (see nextReadyMiss and QUEUE_PENALTY_CONFIG). Also takes the player out of the queues they are in.
+   * `now` is when the ready-up was missed. Returns the block, or null for a player the service does not know.
+   */
+  async penalizeReadyMiss(discordId: string, now: number = Date.now()): Promise<QueueBlock | null> {
+    return this.blockPlayer(discordId, now, (cached) => {
+      const miss = nextReadyMiss(cached, now);
+      cached.readyMisses = miss.readyMisses;
+      cached.lastReadyMissAt = new Date(now);
+      return { until: new Date(now + miss.banMs), reason: 'ready_miss' };
+    });
+  }
+
   isPlayerInQueue(discordId: string, queueId: string): boolean {
     const player = this.players.get(discordId);
     return player ? player.currentQueues.includes(queueId) : false;
@@ -290,7 +376,8 @@ export class PlayerService {
       // Clear in-memory cache first
       this.players.clear();
 
-      // Clear all player queues and matches in database
+      // Clear all player queues and matches in database. The queue penalties (a running block, the count of missed
+      // ready-ups) are deliberately left alone: restarting the bot must not be a way out of a ban.
       const result = await Player.updateMany(
         {},
         {

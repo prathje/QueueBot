@@ -92,3 +92,60 @@ export async function staleClick(
 ): Promise<InteractionResult> {
   return world.interact(new EmulatedButtonInteraction(world.discord, player.user, message, customId));
 }
+
+// --- queue penalties ---------------------------------------------------------------------------------------------
+
+export const MINUTE_MS = 60 * 1000;
+/** The queue ban for the first, second, third and fourth missed ready-up in a row; the last one for all further. */
+export const READY_MISS_BAN_MS = [1 * MINUTE_MS, 5 * MINUTE_MS, 30 * MINUTE_MS, 60 * MINUTE_MS];
+/** The count of missed ready-ups starts again after this long without one. */
+export const READY_MISS_RESET_MS = 24 * 60 * MINUTE_MS;
+
+/** How Discord is asked to show "in 5 minutes" for a point in time (ms). */
+export function relativeTime(at: number): string {
+  return `<t:${Math.ceil(at / 1000)}:R>`;
+}
+
+/** What a player who is banned (until `until`, in ms) for a missed ready-up is told when clicking "Join Queue". */
+export function readyMissRefusal(until: number): string {
+  return (
+    'You did not ready up in time for your last match, so you are temporarily banned from the queues. ' +
+    `You can join again ${relativeTime(until)}.`
+  );
+}
+
+/** The stored queue penalty state of a player, with the times in ms (null: none). */
+export function penaltyOf(
+  world: World,
+  player: ScriptedPlayer,
+): { misses: number; blockedUntil: number | null; reason: string | null; lastMissAt: number | null } {
+  const doc = world.playerDoc(player);
+  const time = (value: unknown) => (value == null ? null : new Date(value as string).getTime());
+  return {
+    misses: doc?.readyMisses ?? 0,
+    blockedUntil: time(doc?.queueBlockedUntil),
+    reason: doc?.queueBlockReason ?? null,
+    lastMissAt: time(doc?.lastReadyMissAt),
+  };
+}
+
+/** Whether the player is kept out of the queues right now, going by the database. */
+export function isBlocked(world: World, player: ScriptedPlayer): boolean {
+  const until = penaltyOf(world, player).blockedUntil;
+  return until !== null && until > Date.now();
+}
+
+/**
+ * The given players of a match that has just been created ready up, the others do not, and the ready timeout
+ * passes: the match is cancelled, its channels are still there (for CLOSE_DELAY_MS). Returns when it timed out (ms).
+ */
+export async function letReadyUpTimeOut(
+  world: World,
+  match: RunningMatch,
+  ready: ScriptedPlayer[] = [],
+): Promise<number> {
+  const timedOutAt = Date.now() + READY_TIMEOUT_MS;
+  for (const player of ready) await player.clickIn(match.channel, 'Ready Up!');
+  await world.advance(READY_TIMEOUT_MS);
+  return timedOutAt;
+}

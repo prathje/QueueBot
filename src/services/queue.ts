@@ -15,7 +15,8 @@ import {
 import { IQueue, IMatch, IMatchResult } from '../types';
 import { PlayerService } from './players';
 import { MatchmakingService, MatchmakingAlgorithm } from './matchmaking';
-import { MatchHandler } from './match_handler';
+import { MatchHandler, MatchEndEvent } from './match_handler';
+import { QueueBlock, queueBlockAutojoinRefusal, queueBlockJoinRefusal } from './queue_penalties';
 import { Mutex } from '../utils/mutex';
 import { MessageUpdater } from '../utils/message_updater';
 import { shuffled } from '../utils';
@@ -43,6 +44,8 @@ export class Queue {
   /** Per user: the LFG role updates of this queue that are running or waiting, see runRoleUpdate. */
   private roleUpdates: Map<string, Promise<void>> = new Map();
   private pingRole: string | null = null;
+  /** The penalties of ended matches that are still being stored, see penalizeAfterMatch. Never rejects. */
+  private pendingPenalties: Promise<void> = Promise.resolve();
 
   constructor(
     client: Client,
@@ -336,6 +339,14 @@ export class Queue {
         return;
       }
 
+      // A penalty keeps the player out of every queue of every gamemode (the player was loaded above).
+      const block = this.playerService.getQueueBlock(user.id);
+      if (block) {
+        console.log(`Player ${user.username} (${user.id}) tried to join queue ${this.config.id} but is blocked`);
+        await interaction.editReply({ content: queueBlockJoinRefusal(block) });
+        return;
+      }
+
       if (this.playerService.isPlayerInQueue(user.id, this.config.id)) {
         await interaction.editReply({ content: 'You are already in this queue!' });
         return;
@@ -505,13 +516,25 @@ export class Queue {
 
     console.log(`Processing batch autojoin for ${playerIds.length} players in queue ${this.config.id}`);
 
+    // A penalty of the match these players come from must be in place before anybody is put back.
+    await this.pendingPenalties;
+
     // The players who are not put back because the queue is disabled (it can also get disabled part-way through).
     const refusedByDisabledQueue: string[] = [];
+    // The players who are not put back because they are blocked from the queues: auto-join is no way around that.
+    const refusedByBlock: Array<{ playerId: string; block: QueueBlock }> = [];
 
     // Add players one by one in shuffled order
     for (const playerId of playerIds) {
       if (this.disabled) {
         refusedByDisabledQueue.push(playerId);
+        failed.push(playerId);
+        continue;
+      }
+
+      const block = this.playerService.getQueueBlock(playerId);
+      if (block) {
+        refusedByBlock.push({ playerId, block });
         failed.push(playerId);
         continue;
       }
@@ -542,7 +565,72 @@ export class Queue {
       await this.notifyPlayersOfRefusedAutojoin(refusedByDisabledQueue);
     }
 
+    if (refusedByBlock.length > 0) {
+      console.log(
+        `${refusedByBlock.length} players were not auto-joined into queue ${this.config.id} because they are ` +
+          `blocked from the queues (${refusedByBlock.map(({ playerId }) => playerId).join(', ')})`,
+      );
+      await this.notifyPlayersOfBlockedAutojoin(refusedByBlock);
+    }
+
     return { successful, failed };
+  }
+
+  /**
+   * Best effort: tells players who asked to be put back into this queue that it did not happen because they are
+   * blocked from the queues, and until when. Never throws.
+   */
+  private async notifyPlayersOfBlockedAutojoin(refused: Array<{ playerId: string; block: QueueBlock }>): Promise<void> {
+    await Promise.all(
+      refused.map(async ({ playerId, block }) => {
+        try {
+          const user = await this.client.users.fetch(playerId);
+          await user.send({ content: queueBlockAutojoinRefusal(block, this.config.displayName) });
+        } catch (dmError) {
+          // DMs may be disabled or the user unreachable.
+          console.error(
+            `Could not tell player ${playerId} that the auto-join into queue ${this.config.id} was skipped:`,
+            dmError instanceof Error ? dmError.message : String(dmError),
+          );
+        }
+      }),
+    );
+  }
+
+  /**
+   * The queue penalties that follow from how a match of this queue ended (called through onMatchEnd, while the
+   * players are still held in the match):
+   * - ready timeout: the players who had not readied up are banned from all queues (PlayerService.penalizeReadyMiss);
+   *   those who were ready get nothing.
+   * A match that was force-cancelled (admin, shutdown, failed setup) and a completed match carry no penalty.
+   *
+   * This lives here and not in MatchHandler on purpose: a match that is run by something else than a queue (a
+   * tournament) has no queue penalties. Never rejects; the returned promise is also what the auto-join waits for.
+   */
+  private penalizeAfterMatch(match: IMatch, event: MatchEndEvent): Promise<void> {
+    const endedAt = Date.now();
+    const apply = async (): Promise<void> => {
+      // Belt and braces: a queue never runs a tournament match.
+      if (match.tournamentId != null || match.encounterId != null) return;
+
+      if (event.reason === 'ready_timeout') {
+        for (const playerId of event.notReadyPlayers ?? []) {
+          try {
+            const block = await this.playerService.penalizeReadyMiss(playerId, endedAt);
+            console.log(
+              `Player ${playerId} did not ready up for match ${match.id}: ` +
+                `banned from the queues until ${block ? block.until.toISOString() : 'n/a (unknown player)'}`,
+            );
+          } catch (error) {
+            console.error(`Error penalizing player ${playerId} for missing the ready-up of match ${match.id}:`, error);
+          }
+        }
+      }
+    };
+    this.pendingPenalties = this.pendingPenalties.then(apply).catch((error) => {
+      console.error(`Error applying the queue penalties of match ${match.id}:`, error);
+    });
+    return this.pendingPenalties;
   }
 
   /**
@@ -623,6 +711,7 @@ export class Queue {
                 this.removeMatch(matchId);
               },
               onMatchResult: this.onMatchResult,
+              onMatchEnd: (event: MatchEndEvent) => this.penalizeAfterMatch(match, event),
             });
             // The match gets saved in the db and its channels are created in here.
             await matchHandler.initialize();

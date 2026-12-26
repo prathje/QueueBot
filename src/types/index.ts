@@ -4,7 +4,25 @@ export interface IPlayer {
   displayName?: string;
   currentQueues: string[];
   currentMatch: string | null;
+  /**
+   * Queue penalty state (see services/queue_penalties.ts). All optional: absent means "no block, no misses", which
+   * is what a player stored before these fields existed has.
+   */
+  /** Until when the player may not join any queue; null/absent or in the past: not blocked. */
+  queueBlockedUntil?: Date | null;
+  /** Why the player is blocked; only meaningful while queueBlockedUntil is in the future. */
+  queueBlockReason?: QueueBlockReason | null;
+  /** How many ready-ups the player missed in a row (the row ends after a day without a miss). */
+  readyMisses?: number;
+  /** When the player last missed a ready-up. */
+  lastReadyMissAt?: Date | null;
 }
+
+/**
+ * Why a player is kept out of the queues for a while.
+ * - 'ready_miss': they did not ready up in time (escalating ban)
+ */
+export type QueueBlockReason = 'ready_miss';
 
 export interface IGamemode {
   id: string;

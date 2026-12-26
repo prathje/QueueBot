@@ -9,6 +9,7 @@ For now, the main logic:
 - gamemode.ts: (instantiated by index.ts) handles discord interactions for the gamemode, e.g., creates the category
 - queue.ts: (instantiated by gamemode.ts) handles the discord interaction for the queue, e.g., creates the channel and the join/leave message with buttons. Creates new match handlers for each new match. Calls the matchmaking service when players join/leave the queue.
 - players.ts: (global service) handles the player state (e.g., which queue they are in, which match they are in), uses the discord id as identifier. Keeps the players in memory and stores them in the `Player` collection; no discord interactions. The changes of one player run one after the other; a change shows in memory right away and is undone if its write fails, so memory and database agree whenever a call has returned or thrown (the one exception is `forgetPlayerMatch`, the cache-only release of a player from a match that is gone when `clearPlayerMatch` failed).
+- queue_penalties.ts: the configuration (`QUEUE_PENALTY_CONFIG`) and the pure logic of the queue penalties, see below.
 - matchmaking.ts: (instantiated by queue.ts) Handles the matchmaking, i.e., creating matches from players in the queue, does not handle any discord or db interactions. Is simply called by queue.ts when players join/leave the queue.
 - match_handler.ts: (instantiated by queue.ts for EVERY ongoing match) Handles the match flow, i.e., ready up, voting, cancelling, directly handles discord and db interactions. Creates a text channel with the respective players and voice channels for the teams. Also handles the ready-up and vote timeouts. It does NOT recover matches after a restart, see below.
 - match_votes.ts: pure function that evaluates the votes of a match (team 1 wins, team 2 wins, cancel, or undecided).
@@ -16,7 +17,7 @@ For now, the main logic:
 - startup_reset.ts: (called once by index.ts on startup) cleans up what the previous run left behind.
 
 ## Restart
-Matches do not survive a restart: no `MatchHandler` is re-created from the database. On startup `StartupResetService.performStartupReset` clears every player's queues and current match, then goes through all matches that are still active or still have a channel id stored: their channels are deleted and active matches are set to `cancelled` (only the state is written, no `outcome`, and no callback is called since there is no handler).
+Matches do not survive a restart: no `MatchHandler` is re-created from the database. On startup `StartupResetService.performStartupReset` clears every player's queues and current match (but not their queue penalties, see below), then goes through all matches that are still active or still have a channel id stored: their channels are deleted and active matches are set to `cancelled` (only the state is written, no `outcome`, and no callback is called since there is no handler).
 
 A graceful shutdown (`Queue.shutdown`) first marks the queue as shutting down: from then on join clicks are answered with a restart notice, auto-join puts nobody back and `checkForMatch` creates no match. Only then are the queued players removed and told by DM, and the active matches cancelled until none is left (including one that was still being set up).
 
@@ -51,6 +52,15 @@ What is stored on the `Match` document when it ends, and kept when the state mov
 A completed match additionally gets a `MatchResult` document (the input of the ratings), which also carries the `resultSource`. If saving it fails, the match still counts as completed, but there is no rating update and no webhook call (`resultSaved: false` in `onMatchEnd`).
 
 When a match closes, its players are released with `PlayerService.clearPlayerMatch(playerId, matchId)`: it only clears a player whose current match still is that match, and it ignores players the service does not know.
+
+## Queue penalties
+A player can be blocked from joining queues for a while. The state is part of the `Player` document (`queueBlockedUntil`, `queueBlockReason`, `readyMisses`, `lastReadyMissAt`) and is changed through `PlayerService` like everything else of a player, so it survives a restart; `resetAllPlayers` does not touch it. A block keeps the player out of every queue of every gamemode: the Join button answers with the reason and the end of the block (a relative Discord timestamp), and auto-join skips the player and tells them by DM. Nothing else is restricted. A block simply runs out (`queueBlockedUntil` is compared with the clock); nothing has to clear it.
+
+- Missed ready-up: when the ready timeout cancels a match, every player who had not readied up is banned for 1 minute, then 5, 30 and 60 minutes for every further miss in a row (`PlayerService.penalizeReadyMiss`, escalation in the pure `nextReadyMiss`). The count starts again 24 hours after the last miss. The players who were ready get nothing. The ban runs from the timeout, so its first seconds pass while the match channel is still open.
+
+All durations are in `QUEUE_PENALTY_CONFIG` (queue_penalties.ts).
+
+The penalties are applied by the queue, in the `onMatchEnd` callback it gives its match handlers (`Queue.penalizeAfterMatch`), going by `event.reason`: a force-cancelled match (admin, shutdown, failed setup) and a match that the startup reset cancels carry none. `MatchHandler` itself knows nothing about them, so a match that is run by something else than a queue (a tournament) never penalises anybody.
 
 ## Tournament context
 A match can belong to a tournament encounter (team A vs team B, best of N, one match per game). `Match` and `MatchResult` then carry `tournamentId`, `encounterId` and `gameNumber` (1-based game within the encounter); the handler copies them from the match onto the result. Queue matches do not have these fields at all (no defaults), and both collections have partial indexes on them that only contain tournament documents.
