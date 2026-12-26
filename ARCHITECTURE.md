@@ -109,3 +109,52 @@ All rating writes of a gamemode go through one lock (`RatingLock` in rating.ts, 
 - `processMatchResult` (a live result) and `recomputeRatings` (full replay) are serialised, so they never interleave. `processMatchResult` skips a match that already has rating rows.
 - `recomputeRatings` rebuilds every rating of the gamemode from the stored `MatchResult`s, e.g. after a past result was changed or removed. The replay happens in memory; the rows are only replaced at the end, and reads wait during that swap, so a reader never sees an empty or half-written table.
 - `GamemodeService.recomputeRatings` does the same and then refreshes the leaderboard.
+
+## Tournaments
+Two layers:
+- `src/tournament/` is the pure core (no Discord, no database, no clock): settings in levels (`settings.ts`), capacity (`capacity.ts`), layout planning (`planning.ts`), draft, commands that turn a state and an input into events, `replay`, queries and formatting.
+- `src/tournament/service/` is the Discord-facing layer on top of it. It is built in stages; stage 1 (creation, registration, the transition into check-in, cancel) exists.
+
+Rules: one active tournament per gamemode. Kinds are `manual` (an administrator, free name) and `weekly` ("<short name> Weekly #N", the number from the store's counter; the automatic cycle is stage 4). `rated: false` marks a test.
+
+### Structure of the service layer
+- `manager.ts` `TournamentManager`: one per bot, created by `QueueBot.initializeTournaments()` after the gamemodes. It owns the ONE `interactionCreate` listener for tournament buttons, the tick timer (every 30 s plus once at startup) and the routing of `/tournament_create`, `/tournament_cancel`, `/tournament_info` (`QueueBot.handleSlashCommand` hands them over). If the layer fails to start, the bot runs without it and alerts (`TOURNAMENTS UNAVAILABLE`).
+- `service.ts` `TournamentService`: one per gamemode (channels, council and "one active tournament" are all per gamemode, so is the lock). Creation, cancel, sign-up, the tick, the status message, announcements, DMs.
+- `channels.ts`: the permanent channels, `isCouncilMember`, and the per-tournament match category (`createMatchCategory` / `removeMatchCategory`).
+- `enrolment.ts`: the sign-up list as a pure reducer (`applyEnrolment`) over the core's `computeCapacity`.
+- `meta.ts`: the typed, versioned shape of the store's `meta` (`ServiceMetaV1`, `parseMeta` with migrations).
+- `render.ts`: status embed, announcements and every text; `time.ts`: `YYYY-MM-DD HH:mm` in a time zone, Discord timestamps; `slash_commands.ts`: the command definitions; `limits.ts`.
+
+### Channels and the council
+Per gamemode, in its category, ensured at startup by name (and never looked up by name afterwards; the ids are in the meta): `<id>-weekly` (everyone reads, only the bot writes), `<id>-weekly-council` (hidden; the bot and whoever is given access), voice `Weekly Lounge` (everyone), voice `Weekly Council` (the overwrites of the council text channel, copied at startup and by every tick). A channel that is deleted is created again by the next tick (`TOURNAMENT CHANNEL RECREATED`). Startup repairs only the `@everyone` and bot overwrites of an existing council channel, so the access an administrator handed out survives restarts.
+
+The council is whoever can view the council text channel, plus administrators, at the moment of the action: `TournamentService.isCouncil(interaction | member | userId)` / `TournamentManager.isCouncil(who, gamemodeId)`. There is no list. Administrators add and remove members (or roles) in the channel's permissions.
+
+### Phases and the tick
+`registration` -> `checkin` -> `running` -> `completed` | `cancelled`. The phase and the absolute deadlines (`startAt`, `checkinOpensAt`) are stored; no timer is a source of truth. The tick (`TournamentService.tick`, serialised with every other change of the gamemode's tournament) reads the active tournament from the store and performs what is due, each step idempotent: repair channels -> finish a decided cancellation -> store changed channel ids -> advance the phase -> ensure the status message -> post missing announcements -> sync the store's cached phase -> send due DMs -> render. A step that fails is retried by the next tick (`TOURNAMENT TICK FAILED`). Whatever became due while the bot was down happens in the tick at startup, once.
+
+Sign-up (buttons `Enrol` / `Withdraw`) is open during `registration` and `checkin` until `startAt`; late sign-ups go to the end of the list. Capacity counts complete teams; who is beyond them waits in sign-up order and is promoted automatically; signing up again after a withdrawal goes to the back. `everEnrolled` on an enrolment stays true once the player had a place. Players sign up alone in stage 1; `Enrolment.teamId` and `signUpsOf()` are the seam for premade teams.
+
+Changes with an outside effect store the intent first and then finish idempotently: a cancellation writes `meta.phase = 'cancelled'`, then edits the status message, announces, DMs (at most once), removes the match category and at last closes the record (`tournamentCancelled` event, status `cancelled`); the record is not closed before the cancellation is announced. Announcements are tracked per kind and channel in `meta.announcements` (message id, `null` = skipped, absent = to do).
+
+### Buttons
+Custom ids are `t:<tournamentId>:<action>[:<arg>]` (`buttonId()`); the tournament id is the only routing authority. The listener defers ephemerally, works, answers with `editReply` and never throws. Everything is validated server-side at the click: the tournament exists and is active, the phase and the clock allow it, the user is allowed. Buttons of finished tournaments get a polite answer. New actions are added with `TournamentService.registerAction(name, { councilOnly?, run })`.
+
+### Where state lives
+Only in the `TournamentStore` (`src/tournament/storage`): `MongoTournamentStore` in production (`init()` at startup), `InMemoryTournamentStore` in tests and for an embedded bot without a store (`QueueBotOptions.tournamentStore`). The service imports no mongoose and has no models. Per tournament the store keeps
+- the record: identity, the core `config`, and the cached `status` / `phase` for lists;
+- the event log of the core: `replay(record.config, events)` is the tournament; it is also the audit log. Appends are atomic and conditional on the log length;
+- `meta`: what the Discord layer needs across restarts, opaque to the store, replaced as a whole under an optimistic `metaVersion`;
+- and per gamemode a counter for the weekly number.
+
+Only plain JSON crosses that boundary. The guarantees (atomic append, ordering, unique event ids, optimistic meta, uniqueness of ids / active slugs / weekly numbers, the counter, read-your-writes, isolation, fidelity) are listed in `storage/types.ts` and checked by `tests/tournament/storage_contract.ts`.
+
+Service data (phase, deadlines, enrolments, channel and message ids, announcements, cancellation) is in `meta` (`meta.v = 1`). It is changed only through `TournamentService.mutate(id, change)` (from outside the class: `change(id, change)`, which takes the lock): load, change a copy, `updateMeta`, and on a conflict load again and retry. In-process the per-service lock serialises clicks in arrival order; the optimistic version protects against any other writer. What the service keeps in memory (`active`) is a copy for rendering and routing, never read before a decision. A player is told "enrolled" only after the write resolved.
+
+`record.phase` is a cache of `meta.phase`: every `appendEvents` of the service layer must pass `phase: meta.phase`.
+
+### Seams for the next stages
+- Stage 2 (running the event): `TournamentService.onStartDue()` is called by every tick once `startAt` has passed in `checkin`; it is where check-in closes, the teams are drafted, the layout is frozen and `meta.phase` becomes `running`. Check-in buttons are `registerAction('checkin', ...)`; their state goes into the enrolments or a new optional meta key. Match channels go under `ensureMatchCategory(tournamentId)` (id in `meta.channels.matchCategoryId`, removed on cancel). A further tick step for the encounter runner belongs after `advancePhase` in `tickSteps()`. At the start, enrolled players may be in a queue or in a queue match (signing up does not touch the queues): take them out of the queues and decide what happens to those in a match.
+- Stage 3 (council): `registerAction(name, { councilOnly: true, run })` and `isCouncil`; `applyEnrolment` already has `remove` / `reinstate` for council decisions; the council voice channel exists.
+- Stage 4 (weekly cycle, votes, premade teams): `create({ kind: 'weekly', startAt, createdBy })`; "currently enrolled" is `status === 'enrolled'`, "was enrolled" is `everEnrolled`; premade teams set `Enrolment.teamId` and extend `signUpsOf()`.
+- Extending the meta: a new optional top-level key needs no version bump (`parseMeta` keeps unknown keys); a change of shape is `v + 1` with a migration in `MIGRATIONS` (`meta.ts`). A tournament whose meta is newer than the bot is left alone (`TOURNAMENT NOT LOADED`).
