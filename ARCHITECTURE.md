@@ -18,6 +18,8 @@ For now, the main logic:
 ## Restart
 Matches do not survive a restart: no `MatchHandler` is re-created from the database. On startup `StartupResetService.performStartupReset` clears every player's queues and current match, then goes through all matches that are still active or still have a channel id stored: their channels are deleted and active matches are set to `cancelled` (only the state is written, no `outcome`, and no callback is called since there is no handler).
 
+A graceful shutdown (`Queue.shutdown`) first marks the queue as shutting down: from then on join clicks are answered with a restart notice, auto-join puts nobody back and `checkForMatch` creates no match. Only then are the queued players removed and told by DM, and the active matches cancelled until none is left (including one that was still being set up).
+
 ## Match flow
 States: `initial` -> `created` -> `ready_up` -> `in_progress` -> `completed` | `cancelled` -> `closed`.
 

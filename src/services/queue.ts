@@ -38,6 +38,8 @@ export class Queue {
   private matchmakingMutex: Mutex;
   private interactionListener: ((interaction: any) => Promise<void>) | null = null;
   private disabled: boolean = false;
+  /** Set first thing in shutdown(): from then on nobody joins this queue and it creates no more matches. */
+  private shuttingDown: boolean = false;
   private pingRole: string | null = null;
 
   constructor(
@@ -288,6 +290,12 @@ export class Queue {
 
       const player = await this.playerService.getOrCreatePlayer(user.id, user.username);
 
+      // Checked after the await above, and again by everything that could still create a match (checkForMatch).
+      if (this.shuttingDown) {
+        await interaction.editReply({ content: 'The bot is restarting. Please join again once it is back up.' });
+        return;
+      }
+
       if (this.playerService.isPlayerInMatch(user.id)) {
         const player = await this.playerService.getPlayer(user.id);
         console.log(
@@ -419,6 +427,12 @@ export class Queue {
 
   private async addSinglePlayerProgrammatically(playerId: string): Promise<boolean> {
     try {
+      // The queued players have already been sent away; nobody is put back now.
+      if (this.shuttingDown) {
+        console.log(`Player ${playerId} tried to auto-join queue ${this.config.id} but it is shutting down`);
+        return false;
+      }
+
       // A disabled queue never produces a match, so nobody may end up waiting in it.
       if (this.disabled) {
         console.log(`Player ${playerId} tried to auto-join queue ${this.config.id} but it is disabled`);
@@ -451,6 +465,12 @@ export class Queue {
   private async addPlayersToQueue(playerIds: string[]): Promise<{ successful: string[]; failed: string[] }> {
     const successful: string[] = [];
     const failed: string[] = [];
+
+    // A match that is closed by the shutdown (or closes during it) must not put its players back into the queue.
+    if (this.shuttingDown) {
+      console.log(`Queue ${this.config.id} is shutting down: ${playerIds.length} players were not auto-joined`);
+      return { successful, failed: [...playerIds] };
+    }
 
     console.log(`Processing batch autojoin for ${playerIds.length} players in queue ${this.config.id}`);
 
@@ -520,13 +540,18 @@ export class Queue {
   }
 
   async checkForMatch(): Promise<void> {
-    // Don't process matches if the queue is disabled
-    if (this.disabled) {
+    // Don't process matches if the queue is disabled or shutting down
+    if (this.disabled || this.shuttingDown) {
       return;
     }
 
     await this.matchmakingMutex
       .runExclusive(async () => {
+        // The shutdown may have started while this call was waiting for the mutex.
+        if (this.shuttingDown) {
+          return;
+        }
+
         const queueData: IQueue = {
           ...this.config,
           players: this.playerService.getPlayersInQueue(this.config.id),
@@ -743,12 +768,16 @@ export class Queue {
 
   async shutdown(): Promise<void> {
     try {
+      // First of all: from here on no click joins the queue, no auto-join puts anyone back and no match is created.
+      // Otherwise a match could be created while the steps below wait for Discord, and outlive the bot.
+      this.shuttingDown = true;
+
       console.log(`Shutting down queue: ${this.config.displayName}`);
 
-      // Notify and clear any queued players first — startup_reset will wipe
-      // them on next boot, but doing it here gives them an explicit ping in
-      // the channel so they know to re-join once the bot is back.
-      await this.notifyAndRemoveQueuedPlayers();
+      // Remove and notify any queued players first — startup_reset will wipe
+      // them on next boot, but doing it here gives them an explicit DM
+      // so they know to re-join once the bot is back.
+      await this.removeAndNotifyQueuedPlayers();
 
       // Unregister from player service updates
       this.playerService.unregisterQueueUpdateCallback(this.config.id);
@@ -764,6 +793,9 @@ export class Queue {
 
       // Cancel all active matches in this queue
       await this.cancelActiveMatches();
+
+      // A join that was already past its checks when the shutdown started may have added its player meanwhile.
+      await this.removeAndNotifyQueuedPlayers();
 
       if (this.queueMessage) {
         const shutdownEmbed = new EmbedBuilder()
@@ -802,9 +834,21 @@ export class Queue {
     }
   }
 
-  private async notifyAndRemoveQueuedPlayers(): Promise<void> {
+  /**
+   * Takes everybody out of the queue and then tells them by DM. The players are removed before the (slow) DMs so
+   * that the queue is empty for whatever still happens during the shutdown.
+   */
+  private async removeAndNotifyQueuedPlayers(): Promise<void> {
     const playersInQueue = this.playerService.getPlayersInQueue(this.config.id);
     if (playersInQueue.length === 0) return;
+
+    for (const playerId of playersInQueue) {
+      try {
+        await this.playerService.removePlayerFromQueue(playerId, this.config.id);
+      } catch (error) {
+        console.error(`Error removing player ${playerId} from queue ${this.config.id}:`, error);
+      }
+    }
 
     const message =
       `The bot is restarting — you've been removed from the **${this.config.displayName}** queue. ` +
@@ -820,36 +864,38 @@ export class Queue {
         console.error(`Error DMing player ${playerId} about ${this.config.displayName} restart:`, error);
       }
     }
-
-    for (const playerId of playersInQueue) {
-      try {
-        await this.playerService.removePlayerFromQueue(playerId, this.config.id);
-      } catch (error) {
-        console.error(`Error removing player ${playerId} from queue ${this.config.id}:`, error);
-      }
-    }
   }
 
+  /**
+   * Cancels the matches of this queue until none is left: a match that was being set up when the shutdown started
+   * only shows up in activeMatches once its setup is through, so the matchmaking is waited for before every look.
+   */
   private async cancelActiveMatches(): Promise<void> {
     try {
-      if (this.activeMatches.size === 0) {
-        return;
-      }
+      let cancelled = 0;
+      for (;;) {
+        await this.matchmakingMutex.runExclusive(async () => {});
 
-      console.log(`Cancelling ${this.activeMatches.size} active matches in queue ${this.config.displayName}`);
+        const matchHandlers = Array.from(this.activeMatches.values());
+        if (matchHandlers.length === 0) break;
 
-      const matchHandlers = Array.from(this.activeMatches.values());
+        console.log(`Cancelling ${matchHandlers.length} active matches in queue ${this.config.displayName}`);
 
-      for (const matchHandler of matchHandlers) {
-        try {
-          await matchHandler.forceCancel('Queue shutdown - bot is restarting');
+        for (const matchHandler of matchHandlers) {
+          try {
+            await matchHandler.forceCancel('Queue shutdown - bot is restarting');
+            cancelled++;
+          } catch (error) {
+            console.error(`Error cancelling match ${matchHandler.getId()}:`, error);
+          }
+          // Also after a failure: every match is tried once, the loop must come to an end.
           this.removeMatch(matchHandler.getId());
-        } catch (error) {
-          console.error(`Error cancelling match ${matchHandler.getId()}:`, error);
         }
       }
 
-      console.log(`Cancelled all active matches in queue ${this.config.displayName}`);
+      if (cancelled > 0) {
+        console.log(`Cancelled all active matches in queue ${this.config.displayName}`);
+      }
     } catch (error) {
       console.error(`Error cancelling active matches in queue ${this.config.displayName}:`, error);
     }

@@ -692,7 +692,7 @@ describe('griefing', () => {
   });
 
   /** The queue is shutting down and telling `waiting` about it (a DM); meanwhile `late` clicks "Join Queue". */
-  async function joinDuringShutdown(waiting: ScriptedPlayer, late: ScriptedPlayer): Promise<void> {
+  async function joinDuringShutdown(waiting: ScriptedPlayer, late: ScriptedPlayer): Promise<InteractionResult> {
     await waiting.clickIn(duel, 'Join Queue');
     const gate = world.discord.pause('user.send');
     const shutdown = world.shutdownBot();
@@ -700,18 +700,26 @@ describe('griefing', () => {
     const click = late.tryClickIn(duel, 'Join Queue');
     await world.settle();
     gate.release();
-    await click;
+    const reply = await click;
     await shutdown;
+    return reply;
   }
 
-  // EXPLOIT (queue.ts shutdown): the queue still accepts clicks while it DMs the waiting players, and the waiting
-  // players are only removed afterwards. A join in that window fills the queue: a match is created that the shutdown
-  // does not cancel, so its channels (with dead buttons) and "Match Found" DMs stay until the bot is started again.
-  it.failing('a join click during a graceful shutdown does not start a match that outlives the bot', async () => {
-    await joinDuringShutdown(world.player('a'), world.player('b'));
+  // The queue refuses clicks from the moment its shutdown starts, and the waiting players are removed before they are
+  // told about it by DM: a join while those DMs go out must not fill the queue.
+  it('a join click during a graceful shutdown does not start a match that outlives the bot', async () => {
+    const [a, b] = world.players('a', 'b');
+    const reply = await joinDuringShutdown(a, b);
 
+    expect(reply.content).toBe('The bot is restarting. Please join again once it is back up.');
+    expect(world.matches()).toEqual([]);
     expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
-    expect(world.matches().filter((match) => !['closed', 'cancelled'].includes(match.state))).toEqual([]);
+    expect(world.playerDoc(a)?.currentQueues).toEqual([]);
+    expect(world.playerDoc(b)?.currentQueues).toEqual([]);
+    expect(a.dms().map((dm) => dm.text)).toEqual([
+      "The bot is restarting — you've been removed from the **Duel 1v1** queue. Please re-join once it's back up.",
+    ]);
+    expect(b.dms()).toEqual([]);
   });
 
   it('whatever a click during the shutdown left behind is cleaned up by the next boot', async () => {
@@ -729,10 +737,9 @@ describe('griefing', () => {
     }
   });
 
-  // EXPLOIT (queue.ts cancelActiveMatches -> match_handler.ts runClose): a match that is force-closed by the shutdown
-  // still runs its auto-join. The registered players are put back into a queue that has already been emptied and
-  // told "the bot is restarting"; if they fill it, a new match is created that nobody cancels.
-  it.failing('players who registered for auto-join are not matched again by a graceful shutdown', async () => {
+  // A match that is force-closed by the shutdown still runs its auto-join (match_handler.ts runClose), but the queue
+  // no longer takes anybody back once its shutdown has started.
+  it('players who registered for auto-join are not matched again by a graceful shutdown', async () => {
     const match = await startMatch(world, 'duel-1v1', ['alice', 'bob']);
     await decide(match, 'Red');
     for (const player of match.players) await player.clickIn(match.channel, 'Auto-join');
