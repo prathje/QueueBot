@@ -356,9 +356,10 @@ describe('Leaderboard', () => {
 
         const interaction = await press('show_rank_ctf', 'user-1');
 
-        expect(interaction.reply).toHaveBeenCalledTimes(1);
-        const reply = interaction.reply.mock.calls[0][0];
-        expect(reply.flags).toBe(MessageFlags.Ephemeral);
+        expect(interaction.editReply).toHaveBeenCalledTimes(1);
+        expect(interaction.reply).not.toHaveBeenCalled();
+        const reply = interaction.editReply.mock.calls[0][0];
+        expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
         expect(reply.embeds).toHaveLength(1);
         expect(fieldsOf(reply.embeds[0]).map((field) => field.value)).toEqual([
           '🥈',
@@ -378,8 +379,8 @@ describe('Leaderboard', () => {
 
         const interaction = await press('show_rank_ctf', 'user-1');
 
-        const reply = interaction.reply.mock.calls[0][0];
-        expect(reply.flags).toBe(MessageFlags.Ephemeral);
+        const reply = interaction.editReply.mock.calls[0][0];
+        expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
         expect(reply.embeds).toBeUndefined();
         expect(reply.content).toEqual(expect.any(String));
       });
@@ -400,8 +401,8 @@ describe('Leaderboard', () => {
       test('tells a user without matches so, privately and without an embed', async () => {
         const interaction = await press('show_history_ctf');
 
-        const reply = interaction.reply.mock.calls[0][0];
-        expect(reply.flags).toBe(MessageFlags.Ephemeral);
+        const reply = interaction.editReply.mock.calls[0][0];
+        expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
         expect(reply.embeds).toBeUndefined();
         expect(ratingService.getPlayerRating).not.toHaveBeenCalled();
       });
@@ -412,8 +413,8 @@ describe('Leaderboard', () => {
 
         const interaction = await press('show_history_ctf', 'user-1');
 
-        const reply = interaction.reply.mock.calls[0][0];
-        expect(reply.flags).toBe(MessageFlags.Ephemeral);
+        const reply = interaction.editReply.mock.calls[0][0];
+        expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
         expect(reply.embeds).toHaveLength(1);
         expect(reply.files).toEqual([]);
         expect(fieldsOf(reply.embeds[0])[0].value).toBe(displayed(15));
@@ -426,7 +427,7 @@ describe('Leaderboard', () => {
 
         const interaction = await press('show_history_ctf');
 
-        const reply = interaction.reply.mock.calls[0][0];
+        const reply = interaction.editReply.mock.calls[0][0];
         expect(reply.embeds).toHaveLength(1);
         expect(reply.files).toEqual([]);
       });
@@ -439,7 +440,7 @@ describe('Leaderboard', () => {
 
         const interaction = await press('show_history_ctf', 'user-1');
 
-        const reply = interaction.reply.mock.calls[0][0];
+        const reply = interaction.editReply.mock.calls[0][0];
         expect(reply.embeds).toHaveLength(2);
         expect(reply.files).toHaveLength(2);
         const fileNames = reply.files.map((file: any) => file.name);
@@ -469,8 +470,8 @@ describe('Leaderboard', () => {
       });
       const tierFields = async () => {
         const interaction = await press('show_tierlist_ctf');
-        const reply = interaction.reply.mock.calls[0][0];
-        expect(reply.flags).toBe(MessageFlags.Ephemeral);
+        const reply = interaction.editReply.mock.calls[0][0];
+        expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
         expect(reply.embeds).toHaveLength(1);
         return fieldsOf(reply.embeds[0]);
       };
@@ -558,8 +559,8 @@ describe('Leaderboard', () => {
 
         const interaction = await press('show_tierlist_ctf');
 
-        const reply = interaction.reply.mock.calls[0][0];
-        expect(reply.flags).toBe(MessageFlags.Ephemeral);
+        const reply = interaction.editReply.mock.calls[0][0];
+        expect(interaction.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
         expect(reply.embeds).toBeUndefined();
         expect(reply.content).toEqual(expect.any(String));
       });
@@ -569,13 +570,15 @@ describe('Leaderboard', () => {
       test('ignores the buttons of another gamemode', async () => {
         const interaction = await press('show_rank_dm');
 
-        expect(interaction.reply).not.toHaveBeenCalled();
+        expect(interaction.deferReply).not.toHaveBeenCalled();
+        expect(interaction.editReply).not.toHaveBeenCalled();
       });
 
       test('ignores a gamemode whose id merely starts with this one', async () => {
         const interaction = await press('show_rank_ctf2');
 
-        expect(interaction.reply).not.toHaveBeenCalled();
+        expect(interaction.deferReply).not.toHaveBeenCalled();
+        expect(interaction.editReply).not.toHaveBeenCalled();
       });
 
       test('ignores interactions that are not buttons', async () => {
@@ -585,7 +588,8 @@ describe('Leaderboard', () => {
         client.emit('interactionCreate', interaction);
         await flushPromises();
 
-        expect(interaction.reply).not.toHaveBeenCalled();
+        expect(interaction.deferReply).not.toHaveBeenCalled();
+        expect(interaction.editReply).not.toHaveBeenCalled();
       });
     });
   });
@@ -609,7 +613,8 @@ describe('Leaderboard', () => {
       await leaderboard.cleanup();
       const interaction = await press('show_rank_ctf');
 
-      expect(interaction.reply).not.toHaveBeenCalled();
+      expect(interaction.deferReply).not.toHaveBeenCalled();
+      expect(interaction.editReply).not.toHaveBeenCalled();
       expect(client.listenerCount('interactionCreate')).toBe(0);
     });
 

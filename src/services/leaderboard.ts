@@ -277,44 +277,70 @@ export class Leaderboard {
     this.interactionListener = async (interaction) => {
       if (!interaction.isButton()) return;
       const { customId } = interaction;
-      // note that this does NOT run exclusively rn
+
+      // Match the customId BEFORE acking so we don't defer on buttons that aren't ours.
+      let handler: (() => Promise<void>) | null = null;
       if (customId === `show_rank_${this.gamemodeId}`) {
-        await this.handleShowRank(interaction);
+        handler = () => this.handleShowRank(interaction);
       } else if (customId === `show_history_${this.gamemodeId}`) {
-        await this.handleShowHistory(interaction);
+        handler = () => this.handleShowHistory(interaction);
       } else if (customId === `show_tierlist_${this.gamemodeId}`) {
-        await this.handleShowTierlist(interaction);
+        handler = () => this.handleShowTierlist(interaction);
+      }
+      if (!handler) return;
+
+      // Every handler reads the ratings (and the history one renders charts) before it answers, so the click is
+      // acknowledged first: Discord only waits 3 seconds for that. Handlers use editReply.
+      try {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      } catch (error) {
+        console.error('Failed to ack interaction:', error);
+        return;
+      }
+
+      try {
+        // note that this does NOT run exclusively rn
+        await handler();
+      } catch (error) {
+        // The handlers catch their own errors; this only keeps a bug in one of them from becoming an unhandled
+        // rejection of the event listener.
+        console.error(`Error handling interaction ${customId}:`, error);
       }
     };
 
     this.client.on('interactionCreate', this.interactionListener);
   }
 
+  /** Fills in the deferred reply with an error text. Never throws. */
+  private async answerError(interaction: ButtonInteraction, content: string): Promise<void> {
+    try {
+      await interaction.editReply({ content });
+    } catch (replyError) {
+      console.error('Error answering a leaderboard interaction:', replyError);
+    }
+  }
+
+  // The button handlers below run behind the listener's deferReply (ephemeral), so they answer with editReply.
   private async handleShowRank(interaction: ButtonInteraction): Promise<void> {
     try {
       const userId = interaction.user.id;
       const userRank = await this.getUserRank(userId);
 
       if (!userRank) {
-        await interaction.reply({
+        await interaction.editReply({
           content: `You haven't played any matches in ${this.gamemodeDisplayName} yet. Play some matches to get ranked!`,
-          flags: MessageFlags.Ephemeral,
         });
         return;
       }
 
       const embed = this.createUserRankEmbed(userId, userRank.rank, userRank.entry);
 
-      await interaction.reply({
+      await interaction.editReply({
         embeds: [embed],
-        flags: MessageFlags.Ephemeral,
       });
     } catch (error) {
       console.error('Error handling show rank interaction:', error);
-      await interaction.reply({
-        content: 'Sorry, there was an error retrieving your rank. Please try again later.',
-        flags: MessageFlags.Ephemeral,
-      });
+      await this.answerError(interaction, 'Sorry, there was an error retrieving your rank. Please try again later.');
     }
   }
 
@@ -324,9 +350,8 @@ export class Leaderboard {
       const history = await this.ratingService.getPlayerRatingHistory(userId, 10);
 
       if (!history || history.length === 0) {
-        await interaction.reply({
+        await interaction.editReply({
           content: `You haven't played any matches in ${this.gamemodeDisplayName} yet. Play some matches to see your rating history!`,
-          flags: MessageFlags.Ephemeral,
         });
         return;
       }
@@ -366,17 +391,13 @@ export class Leaderboard {
         files.push(overallFile);
       }
 
-      await interaction.reply({
+      await interaction.editReply({
         embeds,
         files,
-        flags: MessageFlags.Ephemeral,
       });
     } catch (error) {
       console.error('Error handling show history interaction:', error);
-      await interaction.reply({
-        content: 'Sorry, there was an error retrieving your history. Please try again later.',
-        flags: MessageFlags.Ephemeral,
-      });
+      await this.answerError(interaction, 'Sorry, there was an error retrieving your history. Please try again later.');
     }
   }
 
@@ -384,16 +405,12 @@ export class Leaderboard {
     try {
       const entries = await this.ratingService.getTierlistEntries();
       const embed = this.buildTierlistEmbed(entries);
-      await interaction.reply({
+      await interaction.editReply({
         embeds: [embed],
-        flags: MessageFlags.Ephemeral,
       });
     } catch (error) {
       console.error('Error handling show tierlist interaction:', error);
-      await interaction.reply({
-        content: 'Sorry, there was an error building the tierlist. Please try again later.',
-        flags: MessageFlags.Ephemeral,
-      });
+      await this.answerError(interaction, 'Sorry, there was an error building the tierlist. Please try again later.');
     }
   }
 

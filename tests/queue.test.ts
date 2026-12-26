@@ -3,6 +3,7 @@
  * match cannot be set up. Matchmaking is replaced by a stub that returns the match the test asks for; Discord, the
  * models and PlayerService are the usual fakes.
  */
+import { MessageFlags } from 'discord.js';
 import { Queue } from '../src/services/queue';
 import { Match } from '../src/models/Match';
 import { PlayerService } from '../src/services/players';
@@ -201,9 +202,10 @@ describe('Queue', () => {
       expect(t.queue.getActiveMatches()).toEqual([]);
 
       const rejoin = await t.join('p1');
-      expect(rejoin.reply).toHaveBeenCalledWith(
-        expect.objectContaining({ content: 'You joined the Test Queue queue!' }),
-      );
+      // The listener defers (ephemeral) first, the handler then fills in the answer.
+      expect(rejoin.deferReply).toHaveBeenCalledWith({ flags: MessageFlags.Ephemeral });
+      expect(rejoin.editReply).toHaveBeenCalledWith({ content: 'You joined the Test Queue queue!' });
+      expect(rejoin.reply).not.toHaveBeenCalled();
       const secondMatch = createMatch(['p1', 'p2']);
       mockProcessQueue.mockResolvedValueOnce(secondMatch);
       await t.join('p2');

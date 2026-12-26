@@ -218,16 +218,36 @@ export class Queue {
 
       const { customId } = interaction;
 
+      // Map customId → handler. Match BEFORE acking so we don't defer on buttons that aren't ours.
+      let handler: (() => Promise<void>) | null = null;
       if (customId === `join_queue_${this.config.id}`) {
-        await m.runExclusive(() => this.handleJoinQueue(interaction));
+        handler = () => this.handleJoinQueue(interaction);
       } else if (customId === `leave_queue_${this.config.id}`) {
-        await m.runExclusive(() => this.handleLeaveQueue(interaction));
+        handler = () => this.handleLeaveQueue(interaction);
       } else if (customId === `refresh_queue_${this.config.id}`) {
-        await m.runExclusive(() => this.handleRefreshQueue(interaction));
+        handler = () => this.handleRefreshQueue(interaction);
       } else if (customId === `ping_role_add_${this.config.id}`) {
-        await m.runExclusive(() => this.handlePingRoleAdd(interaction));
+        handler = () => this.handlePingRoleAdd(interaction);
       } else if (customId === `ping_role_remove_${this.config.id}`) {
-        await m.runExclusive(() => this.handlePingRoleRemove(interaction));
+        handler = () => this.handlePingRoleRemove(interaction);
+      }
+      if (!handler) return;
+
+      // Ack within Discord's 3s window BEFORE the mutex: the mutex is held while a match is being set up for a
+      // previous click, and the handlers do database work before they answer. Handlers use editReply.
+      try {
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      } catch (error) {
+        console.error('Failed to ack interaction:', error);
+        return;
+      }
+
+      try {
+        await m.runExclusive(handler);
+      } catch (error) {
+        // The handlers catch their own errors; this only keeps a bug in one of them from becoming an unhandled
+        // rejection of the event listener.
+        console.error(`Error handling interaction ${customId}:`, error);
       }
     };
 
@@ -242,15 +262,26 @@ export class Queue {
     }
   }
 
+  /**
+   * Answers a click that the listener has already deferred. Never throws: used for the error texts of the catch
+   * blocks, and for confirmations of something that has already happened (the player is in the queue whether or not
+   * the confirmation can be delivered, so what follows it must still run).
+   */
+  private async answer(interaction: ButtonInteraction, content: string): Promise<void> {
+    try {
+      await interaction.editReply({ content });
+    } catch (error) {
+      console.error(`Error answering a click in queue ${this.config.id}:`, error);
+    }
+  }
+
+  // The button handlers below run behind the listener's deferReply (ephemeral), so they answer with editReply.
   private async handleJoinQueue(interaction: ButtonInteraction): Promise<void> {
     try {
       const { user } = interaction;
 
       if (this.disabled) {
-        await interaction.reply({
-          content: 'This queue is currently disabled.',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'This queue is currently disabled.' });
         return;
       }
 
@@ -261,35 +292,23 @@ export class Queue {
         console.log(
           `Player ${user.username} (${user.id}) tried to join queue but is in match: ${player?.currentMatch}`,
         );
-        await interaction.reply({
-          content: 'You are already in a match!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'You are already in a match!' });
         return;
       }
 
       if (this.playerService.isPlayerInQueue(user.id, this.config.id)) {
-        await interaction.reply({
-          content: 'You are already in this queue!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'You are already in this queue!' });
         return;
       }
 
       await this.playerService.addPlayerToQueue(user.id, this.config.id);
-      await interaction.reply({
-        content: `You joined the ${this.config.displayName} queue!`,
-        flags: MessageFlags.Ephemeral,
-      });
+      await this.answer(interaction, `You joined the ${this.config.displayName} queue!`);
 
       await this.updateQueueMessage();
       await this.checkForMatch();
     } catch (error) {
       console.error('Error handling join queue:', error);
-      await interaction.reply({
-        content: 'An error occurred while joining the queue.',
-        flags: MessageFlags.Ephemeral,
-      });
+      await this.answer(interaction, 'An error occurred while joining the queue.');
     }
   }
 
@@ -298,169 +317,102 @@ export class Queue {
       const { user } = interaction;
 
       if (!this.playerService.isPlayerInQueue(user.id, this.config.id)) {
-        await interaction.reply({
-          content: 'You are not in this queue!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'You are not in this queue!' });
         return;
       }
 
       await this.playerService.removePlayerFromQueue(user.id, this.config.id);
-      await interaction.reply({
-        content: `You left the ${this.config.displayName} queue!`,
-        flags: MessageFlags.Ephemeral,
-      });
+      await this.answer(interaction, `You left the ${this.config.displayName} queue!`);
 
       await this.updateQueueMessage();
     } catch (error) {
       console.error('Error handling leave queue:', error);
-      await interaction.reply({
-        content: 'An error occurred while leaving the queue.',
-        flags: MessageFlags.Ephemeral,
-      });
+      await this.answer(interaction, 'An error occurred while leaving the queue.');
     }
   }
 
   private async handleRefreshQueue(interaction: ButtonInteraction): Promise<void> {
     try {
-      await interaction.reply({
-        content: '🔄 Refreshed!',
-        flags: MessageFlags.Ephemeral,
-      });
+      await this.answer(interaction, '🔄 Refreshed!');
 
       await this.updateQueueMessage();
     } catch (error) {
       console.error('Error handling queue refresh:', error);
-      await interaction.reply({
-        content: 'An error occurred while refreshing the queue.',
-        flags: MessageFlags.Ephemeral,
-      });
+      await this.answer(interaction, 'An error occurred while refreshing the queue.');
     }
   }
 
   private async handlePingRoleAdd(interaction: ButtonInteraction): Promise<void> {
     try {
       if (!this.pingRole) {
-        await interaction.reply({
-          content: 'No role defined',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'No role defined' });
         return;
       }
 
       const role = this.guild.roles.cache.find((r) => r.name === this.pingRole);
 
       if (!role) {
-        await interaction.reply({
-          content: 'Role not found!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'Role not found!' });
         return;
       }
 
       const interactionUser = await this.guild.members.fetch(interaction.user.id);
 
       if (!interactionUser) {
-        await interaction.reply({
-          content: 'User not found!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'User not found!' });
         return;
       }
 
       // Check if user already has the role
       if (interactionUser.roles.cache.has(role.id)) {
-        await interaction.reply({
-          content: 'You already have LFG notifications enabled!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'You already have LFG notifications enabled!' });
         return;
       }
 
       // Add the role first, then reply on success
       await interactionUser.roles.add(role);
 
-      await interaction.reply({
-        content: '🚀 Notifications Enabled!',
-        flags: MessageFlags.Ephemeral,
-      });
+      await this.answer(interaction, '🚀 Notifications Enabled!');
     } catch (error) {
       console.error('Error handling ping role add:', error);
-      // Check if we already replied to avoid Discord API error
-      if (interaction.replied || interaction.deferred) {
-        await interaction.followUp({
-          content: 'An error occurred while adding the LFG role.',
-          flags: MessageFlags.Ephemeral,
-        });
-      } else {
-        await interaction.reply({
-          content: 'An error occurred while adding the LFG role.',
-          flags: MessageFlags.Ephemeral,
-        });
-      }
+      await this.answer(interaction, 'An error occurred while adding the LFG role.');
     }
   }
 
   private async handlePingRoleRemove(interaction: ButtonInteraction): Promise<void> {
     try {
       if (!this.pingRole) {
-        await interaction.reply({
-          content: 'No role defined',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'No role defined' });
         return;
       }
 
       const role = this.guild.roles.cache.find((r) => r.name === this.pingRole);
 
       if (!role) {
-        await interaction.reply({
-          content: 'Role not found!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'Role not found!' });
         return;
       }
 
       const interactionUser = await this.guild.members.fetch(interaction.user.id);
 
       if (!interactionUser) {
-        await interaction.reply({
-          content: 'User not found!',
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: 'User not found!' });
         return;
       }
 
       // Check if user doesn't have the role
       if (!interactionUser.roles.cache.has(role.id)) {
-        await interaction.reply({
-          content: "You don't have LFG notifications enabled!",
-          flags: MessageFlags.Ephemeral,
-        });
+        await interaction.editReply({ content: "You don't have LFG notifications enabled!" });
         return;
       }
 
       // Remove the role first, then reply on success
       await interactionUser.roles.remove(role);
 
-      await interaction.reply({
-        content: '👀 Notifications Disabled!',
-        flags: MessageFlags.Ephemeral,
-      });
+      await this.answer(interaction, '👀 Notifications Disabled!');
     } catch (error) {
       console.error('Error handling ping role remove:', error);
-      // Check if we already replied to avoid Discord API error
-      if (interaction.replied || interaction.deferred) {
-        await interaction.followUp({
-          content: 'An error occurred while removing the LFG role.',
-          flags: MessageFlags.Ephemeral,
-        });
-      } else {
-        await interaction.reply({
-          content: 'An error occurred while removing the LFG role.',
-          flags: MessageFlags.Ephemeral,
-        });
-      }
+      await this.answer(interaction, 'An error occurred while removing the LFG role.');
     }
   }
 

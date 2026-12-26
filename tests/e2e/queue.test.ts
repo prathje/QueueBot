@@ -210,7 +210,7 @@ describe('queue', () => {
 
       const reply = await alice.tryClickIn(queue, 'Join Queue');
 
-      // The handler replies in its catch block; nothing was replied before, so that works.
+      // The click was deferred before the database was touched; the catch block fills in the error text.
       expect(reply.errors).toEqual([]);
       expect(reply.content).toBe('An error occurred while joining the queue.');
       expect(await fillState()).toBe('0/4');
@@ -225,9 +225,9 @@ describe('queue', () => {
       expect(reply.acknowledged).toBe(false);
     });
 
-    // BUG (queue.ts handleJoinQueue): the reply comes after the database work and behind the queue's mutex, so a
-    // slow database (or a match being set up for the previous click) makes it miss Discord's 3 second window.
-    it.failing('acknowledges a join in time even when the database is slow', async () => {
+    // The click is deferred before any database work and before the queue's mutex, so neither a slow database nor a
+    // match being set up for the previous click can make it miss Discord's 3 second window.
+    it('acknowledges a join in time even when the database is slow', async () => {
       const gate = world.db.pause('Player.findOne');
       const click = alice.tryClickIn(queue, 'Join Queue');
       await gate.reached;
@@ -237,11 +237,14 @@ describe('queue', () => {
 
       expect(reply.errors).toEqual([]);
       expect(reply.acknowledged).toBe(true);
+      expect(reply.ephemeral).toBe(true);
+      expect(reply.content).toBe('You joined the Duel 2v2 queue!');
+      expect(world.playerDoc(alice)?.currentQueues).toEqual(['duel_2v2']);
     });
 
-    // BUG (queue.ts): while a match is being set up (channel creation holds the queue's mutex), every other click on
-    // the same queue waits and then fails with "Unknown interaction".
-    it.failing('acknowledges clicks in time while a match is being set up', async () => {
+    // While a match is being set up (channel creation holds the queue's mutex), every other click on the same queue
+    // waits for it - but is acknowledged first.
+    it('acknowledges clicks in time while a match is being set up', async () => {
       const duel = world.channel('duel-1v1');
       await alice.clickIn(duel, 'Join Queue');
       const gate = world.discord.pause('channels.create');
@@ -256,6 +259,56 @@ describe('queue', () => {
 
       expect(reply.errors).toEqual([]);
       expect(reply.acknowledged).toBe(true);
+      expect(reply.ephemeral).toBe(true);
+      expect(reply.content).toBe('You joined the Duel 1v1 queue!');
+      expect((await matchFound).content).toBe('You joined the Duel 1v1 queue!');
+    });
+
+    it('tells the player when the join fails after the click was acknowledged late', async () => {
+      const gate = world.db.pause('Player.findOne');
+      world.db.failNext('Player.save');
+      const click = alice.tryClickIn(queue, 'Join Queue');
+      await gate.reached;
+      await world.advance(4000);
+      gate.release();
+      const reply = await click;
+
+      expect(reply.errors).toEqual([]);
+      expect(reply.content).toBe('An error occurred while joining the queue.');
+      expect(reply.ephemeral).toBe(true);
+    });
+
+    it.each([
+      ['Leave Queue', 'You are not in this queue!'],
+      ['Enable LFG', '🚀 Notifications Enabled!'],
+      ['Disable LFG', "You don't have LFG notifications enabled!"],
+    ])('acknowledges "%s" in time while a match is being set up', async (button, answer) => {
+      const duel = world.channel('duel-1v1');
+      await alice.clickIn(duel, 'Join Queue');
+      const gate = world.discord.pause('channels.create');
+      const matchFound = bob.tryClickIn(duel, 'Join Queue');
+      await gate.reached;
+
+      const click = world.player('carol').tryClickIn(duel, button);
+      await world.advance(4000);
+      gate.release();
+      await matchFound;
+      const reply = await click;
+
+      expect(reply.errors).toEqual([]);
+      expect(reply.content).toBe(answer);
+      expect(reply.ephemeral).toBe(true);
+    });
+
+    it('does not let a click that cannot be answered any more reject the listener', async () => {
+      world.discord.failNext('interaction.deferReply');
+
+      const reply = await alice.tryClickIn(queue, 'Join Queue');
+
+      // Like the match buttons: without an acknowledgement nothing is done, so the player is not added silently.
+      expect(reply.errors).toEqual([]);
+      expect(reply.acknowledged).toBe(false);
+      expect(world.playerDoc(alice)).toBeUndefined();
     });
   });
 });

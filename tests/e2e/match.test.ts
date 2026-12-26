@@ -874,6 +874,53 @@ describe('leaderboard buttons', () => {
     expect(reply.message?.embed?.title).toBe('🏷️ Duel Arena Tierlist');
     expect(reply.message?.field('❓ Provisional (4)')).toBeDefined();
   });
+
+  describe('with a slow database', () => {
+    /** Clicks while the given database call hangs for longer than Discord waits for an acknowledgement. */
+    async function slowClick(player: ScriptedPlayer, button: string, op: string, fail: boolean = false) {
+      const gate = world.db.pause(op);
+      if (fail) world.db.failNext(op);
+      const click = player.tryClickIn(leaderboard, button);
+      await gate.reached;
+      await world.advance(4000);
+      gate.release();
+      return click;
+    }
+
+    it.each([
+      ['Show My Rank', 'Rating.aggregate', 'Your Rank in Duel Arena'],
+      ['Show My History', 'Rating.find', 'Your Rating History in Duel Arena'],
+      ['Show Tierlist', 'MatchResult.find', '🏷️ Duel Arena Tierlist'],
+    ])('acknowledges "%s" in time and still answers privately', async (button, op, title) => {
+      const reply = await slowClick(match.red[0], button, op);
+
+      expect(reply.errors).toEqual([]);
+      expect(reply.acknowledged).toBe(true);
+      expect(reply.thinking).toBe(false);
+      expect(reply.ephemeral).toBe(true);
+      expect(reply.message?.embed?.title).toBe(title);
+    });
+
+    it.each([
+      ['Show My History', 'Rating.find', 'Sorry, there was an error retrieving your history. Please try again later.'],
+      ['Show Tierlist', 'MatchResult.find', 'Sorry, there was an error building the tierlist. Please try again later.'],
+    ])('answers "%s" with the error text when the slow call then fails', async (button, op, text) => {
+      const reply = await slowClick(match.red[0], button, op, true);
+
+      expect(reply.errors).toEqual([]);
+      expect(reply.ephemeral).toBe(true);
+      expect(reply.content).toBe(text);
+    });
+
+    it('does not let a click that cannot be acknowledged reject the listener', async () => {
+      world.discord.failNext('interaction.deferReply');
+
+      const reply = await match.red[0].tryClickIn(leaderboard, 'Show My Rank');
+
+      expect(reply.errors).toEqual([]);
+      expect(reply.acknowledged).toBe(false);
+    });
+  });
 });
 
 describe('the one-player test queue of the production config', () => {
