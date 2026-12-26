@@ -1055,7 +1055,7 @@ export class MatchHandler {
       const webhookData = {
         ...cleanedData,
         ...(isTournamentMatch ? tournamentData : {}),
-        server: 'queue',
+        server: isTournamentMatch ? 'tournament' : 'queue',
       };
 
       console.log('Webhook payload:', JSON.stringify(webhookData, null, 2));

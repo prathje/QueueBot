@@ -251,7 +251,12 @@ describe('a tournament match (with context)', () => {
       'gameNumber',
       'server',
     ]);
-    expect(payload).toMatchObject({ ...context, resultSource: 'forced', queueId: 'tournament:tournament-1' });
+    expect(payload).toMatchObject({
+      ...context,
+      resultSource: 'forced',
+      queueId: 'tournament:tournament-1',
+      server: 'tournament',
+    });
   });
 
   it('never sends the audit trail to the webhook', async () => {
