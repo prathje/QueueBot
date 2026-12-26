@@ -17,6 +17,7 @@ export const DEFAULT_SETTINGS: TournamentSettings = {
   overheadMinutes: 4,
   bestOf: 1,
   maxDurationMinutes: 150,
+  swissRounds: 'auto',
   draftMethod: 'fair',
   mapSelection: { mode: 'random' },
   autoMoveVoice: true,
@@ -134,6 +135,11 @@ export function validateSettingsPatch(patch: SettingsPatch): string[] {
       case 'mapTimeLimitMinutes':
       case 'maxDurationMinutes':
         if (!isNumber(value) || value <= 0) issues.push(`${key} must be a positive number`);
+        break;
+      case 'swissRounds':
+        if (value !== 'auto' && (!isInt(value) || value < 1)) {
+          issues.push("swissRounds must be 'auto' or a whole number of at least 1");
+        }
         break;
       case 'breakMinutes':
       case 'overheadMinutes':

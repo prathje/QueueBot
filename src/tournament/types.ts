@@ -48,6 +48,12 @@ export interface TournamentSettings {
   overheadMinutes: number;
   bestOf: number;
   maxDurationMinutes: number;
+  /**
+   * Rounds of a Swiss main stage (a round robin has as many as it needs). 'auto': one more than the minimum,
+   * ceil(log2(teams)) + 1, reduced to the minimum if the time cap would be exceeded. A number is taken as it is,
+   * whatever the cap says (the plan is flagged `overCap` then), limited to one less than a full round robin.
+   */
+  swissRounds: 'auto' | number;
   draftMethod: DraftMethod;
   mapSelection: MapSelection;
   autoMoveVoice: boolean;

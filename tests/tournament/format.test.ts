@@ -100,8 +100,8 @@ describe('layout preview', () => {
 
   it('is one compact line', () => {
     expect(formatLayoutPreview(planLayout(4))).toBe('4 teams -> round robin, 3 rounds + final, about 1 h 31');
-    expect(formatLayoutPreview(planLayout(8))).toBe('8 teams -> Swiss, 6 rounds + final, about 2 h 28');
-    expect(formatLayoutPreview(planLayout(8).chosen!)).toBe('8 teams -> Swiss, 6 rounds + final, about 2 h 28');
+    expect(formatLayoutPreview(planLayout(8))).toBe('8 teams -> Swiss, 4 rounds + final, about 1 h 50');
+    expect(formatLayoutPreview(planLayout(8).chosen!)).toBe('8 teams -> Swiss, 4 rounds + final, about 1 h 50');
     expect(formatLayoutPreview(planLayout(16, { tournament: { base: { mapTimeLimitMinutes: 30 } } }))).toBe(
       '16 teams -> Swiss, 4 rounds + final, about 4 h 10 (over the cap of 2 h 30)',
     );
@@ -239,7 +239,7 @@ describe('tables', () => {
     let state = deepFreeze(createTournament(makeConfig()));
     state = run(state, finaliseTeams(state, { teams }, system()));
     state = run(state, freezeLayout(state, system()));
-    for (let round = 1; round <= 6; round++) {
+    for (let round = 1; round <= state.layout!.plan.rounds; round++) {
       state = adv(state);
       for (const id of state.rounds[round - 1].encounterIds) {
         if (state.encounters[id].teamB !== null) state = report(state, id, 1, 'A', [10, round]);

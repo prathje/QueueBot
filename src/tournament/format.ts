@@ -94,7 +94,7 @@ export function formatDuration(minutes: number): string {
 
 const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
 
-/** One line for the registration message, e.g. "8 teams -> Swiss, 6 rounds + final, about 2 h 28". */
+/** One line for the registration message, e.g. "8 teams -> Swiss, 4 rounds + final, about 1 h 50". */
 export function formatLayoutPreview(layout: LayoutPlan | LayoutResult, teamCount?: number): string {
   const plan = 'candidates' in layout ? layout.chosen : layout;
   if (!plan) {

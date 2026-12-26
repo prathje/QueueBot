@@ -12,6 +12,14 @@ export function minSwissRounds(teamCount: number): number {
   return teamCount < 2 ? 0 : Math.ceil(Math.log2(teamCount));
 }
 
+/**
+ * Swiss rounds of the 'auto' setting: one more than the minimum, which separates the top of the field more
+ * reliably, but always fewer than a full round robin.
+ */
+export function autoSwissRounds(teamCount: number): number {
+  return Math.max(1, Math.min(minSwissRounds(teamCount) + 1, roundRobinRounds(teamCount) - 1));
+}
+
 /** One encounter at its maximum length: every game of the best-of-N at the map time limit, plus the overhead. */
 export function encounterMinutes(settings: TournamentSettings): number {
   return settings.bestOf * settings.mapTimeLimitMinutes + settings.overheadMinutes;
@@ -64,9 +72,13 @@ export function estimateLayout(
 /**
  * Chooses the layout for a number of teams.
  *
- * A full round robin if its estimate fits the time cap. Otherwise Swiss with as many rounds as fit: at most one
- * less than the round robin would have, at least ceil(log2(teams)). If not even the minimum fits, the minimum is
- * returned anyway and flagged `overCap`. The estimate always includes the final.
+ * A full round robin if its estimate fits the time cap. Otherwise Swiss, with the number of rounds of the
+ * `swissRounds` setting:
+ * - 'auto': ceil(log2(teams)) + 1 rounds (always fewer than a round robin). If that exceeds the cap, the minimum
+ *   of ceil(log2(teams)) rounds; if not even that fits, the minimum is returned anyway and flagged `overCap`.
+ * - a number: that many rounds (at least 1, fewer than a round robin), flagged `overCap` if they exceed the cap.
+ *
+ * The estimate always includes the final.
  */
 export function planLayout(teamCount: number, levels: SettingsLevels = {}): LayoutResult {
   const main = resolveSettings(levels, { stage: 'main' });
@@ -100,7 +112,6 @@ export function planLayout(teamCount: number, levels: SettingsLevels = {}): Layo
   const rrRounds = roundRobinRounds(teamCount);
   const roundRobin = toPlan('roundRobin', rrRounds);
   const swissMax = rrRounds - 1;
-  const swissMin = Math.min(minSwissRounds(teamCount), swissMax);
 
   if (!roundRobin.overCap || swissMax < 1) {
     candidates.push({
@@ -125,48 +136,48 @@ export function planLayout(teamCount: number, levels: SettingsLevels = {}): Layo
     reason: `${roundRobin.estimatedMinutes} min exceed the cap of ${cap} min`,
   });
 
-  let chosen: LayoutPlan | null = null;
-  for (let rounds = swissMax; rounds >= swissMin; rounds--) {
+  const add = (plan: LayoutPlan, chosen: boolean, reason: string): void => {
+    candidates.push({
+      format: 'swiss',
+      rounds: plan.rounds,
+      estimatedMinutes: plan.estimatedMinutes,
+      fitsCap: !plan.overCap,
+      chosen,
+      reason,
+    });
+  };
+  const over = (plan: LayoutPlan): string => `${plan.estimatedMinutes} min exceed the cap of ${cap} min`;
+
+  if (main.swissRounds !== 'auto') {
+    const rounds = Math.max(1, Math.min(Math.floor(main.swissRounds), swissMax));
     const plan = toPlan('swiss', rounds);
-    const isMinimum = rounds === swissMin;
+    const limited =
+      rounds === main.swissRounds ? '' : ` (${main.swissRounds} asked for, a round robin has ${rrRounds})`;
+    add(plan, true, `${rounds} rounds are set${limited}${plan.overCap ? `, although ${over(plan)}` : ''}`);
+    return { chosen: plan, candidates };
+  }
+
+  const wanted = autoSwissRounds(teamCount);
+  const minimum = Math.min(minSwissRounds(teamCount), wanted);
+  let chosen: LayoutPlan | null = null;
+  for (let rounds = wanted; rounds >= minimum; rounds--) {
+    const plan = toPlan('swiss', rounds);
     if (chosen) {
-      candidates.push({
-        format: 'swiss',
-        rounds,
-        estimatedMinutes: plan.estimatedMinutes,
-        fitsCap: !plan.overCap,
-        chosen: false,
-        reason: `more rounds fit the cap`,
-      });
+      add(plan, false, 'more rounds fit the cap');
     } else if (!plan.overCap) {
       chosen = plan;
-      candidates.push({
-        format: 'swiss',
-        rounds,
-        estimatedMinutes: plan.estimatedMinutes,
-        fitsCap: true,
-        chosen: true,
-        reason: `most rounds that fit the cap of ${cap} min`,
-      });
-    } else if (isMinimum) {
+      add(
+        plan,
+        true,
+        rounds === wanted
+          ? `one round more than the minimum of ${minimum}, within the cap of ${cap} min`
+          : `the minimum of ${minimum} rounds, within the cap of ${cap} min`,
+      );
+    } else if (rounds === minimum) {
       chosen = plan;
-      candidates.push({
-        format: 'swiss',
-        rounds,
-        estimatedMinutes: plan.estimatedMinutes,
-        fitsCap: false,
-        chosen: true,
-        reason: `minimum of ${swissMin} rounds, although ${plan.estimatedMinutes} min exceed the cap of ${cap} min`,
-      });
+      add(plan, true, `the minimum of ${minimum} rounds, although ${over(plan)}`);
     } else {
-      candidates.push({
-        format: 'swiss',
-        rounds,
-        estimatedMinutes: plan.estimatedMinutes,
-        fitsCap: false,
-        chosen: false,
-        reason: `${plan.estimatedMinutes} min exceed the cap of ${cap} min`,
-      });
+      add(plan, false, over(plan));
     }
   }
   return { chosen, candidates };

@@ -369,7 +369,7 @@ describe('withdrawals', () => {
 
   it('are not paired in later Swiss rounds, and a reinstated team is paired again', () => {
     let state = adv(started(8));
-    expect(state.layout!.plan).toMatchObject({ format: 'swiss', rounds: 6 });
+    expect(state.layout!.plan).toMatchObject({ format: 'swiss', rounds: 4 });
     expect(pairs(state, 1).map((p) => p.split('-').sort().join('-'))).toEqual(['T1-T5', 'T2-T6', 'T3-T7', 'T4-T8']);
     state = run(state, withdrawTeam(state, { teamId: 'T8' }, council()));
     state = playRound(state, 1, ['A', 'A', 'A']);
@@ -596,8 +596,8 @@ describe('council actions and reverts', () => {
 
   it('adds and drops Swiss rounds within the limits', () => {
     let state = adv(started(8));
-    expect(totalRounds(state)).toBe(6);
-    state = run(state, addSwissRound(state, {}, council()));
+    expect(totalRounds(state)).toBe(4);
+    for (let i = 0; i < 3; i++) state = run(state, addSwissRound(state, {}, council()));
     expect(totalRounds(state)).toBe(7);
     expect(errorCode(addSwissRound(state, {}, council()))).toBe('roundLimit');
     for (let i = 0; i < 6; i++) state = run(state, dropSwissRound(state, {}, council()));
@@ -833,7 +833,7 @@ describe('getSchedule', () => {
     expect(getSchedule(state, T0)).toBeNull();
     state = run(state, finaliseTeams(state, { teams: makeTeams(8) }, system()));
     const schedule = getSchedule(state, T0)!;
-    expect(schedule).toMatchObject({ format: 'swiss', rounds: 6, estimatedEnd: T0 + 148 * MINUTE });
+    expect(schedule).toMatchObject({ format: 'swiss', rounds: 4, estimatedEnd: T0 + 110 * MINUTE });
   });
 });
 

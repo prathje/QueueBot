@@ -1,5 +1,11 @@
 import { computeCapacity, SignUp } from '../../src/tournament/capacity';
-import { estimateLayout, minSwissRounds, planLayout, roundRobinRounds } from '../../src/tournament/planning';
+import {
+  autoSwissRounds,
+  estimateLayout,
+  minSwissRounds,
+  planLayout,
+  roundRobinRounds,
+} from '../../src/tournament/planning';
 import {
   applySettingsPatch,
   DEFAULT_SETTINGS,
@@ -71,6 +77,11 @@ describe('settings', () => {
     expect(validateSettingsPatch({ teamSize: 0, breakMinutes: -1 })).toHaveLength(2);
     expect(validateSettingsPatch({ nonsense: 1 } as never)).toHaveLength(1);
     expect(validateSettingsPatch({ mapSelection: { mode: 'dice' } as never })).toHaveLength(1);
+    expect(validateSettingsPatch({ swissRounds: 'auto' })).toEqual([]);
+    expect(validateSettingsPatch({ swissRounds: 5 })).toEqual([]);
+    for (const swissRounds of [0, 2.5, -1, NaN, 'many']) {
+      expect(validateSettingsPatch({ swissRounds: swissRounds as never })).toHaveLength(1);
+    }
   });
 });
 
@@ -78,6 +89,10 @@ describe('planLayout', () => {
   it('counts rounds', () => {
     expect([4, 5, 6, 7, 8].map(roundRobinRounds)).toEqual([3, 5, 5, 7, 7]);
     expect([4, 5, 8, 9, 16].map(minSwissRounds)).toEqual([2, 3, 3, 4, 4]);
+    // One more than the minimum, but always fewer than a round robin.
+    expect([2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 32, 33, 64].map(autoSwissRounds)).toEqual([
+      1, 2, 2, 4, 4, 4, 4, 5, 5, 6, 6, 7, 7,
+    ]);
   });
 
   it('estimates rounds, breaks and the final at their maximum length', () => {
@@ -87,36 +102,40 @@ describe('planLayout', () => {
     expect(estimateLayout(4, 3, main, final).totalMinutes).toBe(3 * 14 + 3 * 5 + 34);
   });
 
-  it('plans the defaults: round robin while it fits, Swiss with as many rounds as fit otherwise', () => {
+  it('plans the defaults: round robin while it fits, Swiss with ceil(log2(teams)) + 1 rounds otherwise', () => {
     const table = [];
     for (let teams = 4; teams <= 16; teams++) {
       const plan = planLayout(teams).chosen!;
       table.push([teams, plan.format, plan.rounds, plan.estimatedMinutes, plan.overCap]);
     }
+    // round 14, break 5, final 34: r rounds take 19 r + 34.
     expect(table).toEqual([
       [4, 'roundRobin', 3, 91, false],
       [5, 'roundRobin', 5, 129, false],
       [6, 'roundRobin', 5, 129, false],
-      [7, 'swiss', 6, 148, false],
-      [8, 'swiss', 6, 148, false],
-      [9, 'swiss', 6, 148, false],
-      [10, 'swiss', 6, 148, false],
-      [11, 'swiss', 6, 148, false],
-      [12, 'swiss', 6, 148, false],
-      [13, 'swiss', 6, 148, false],
-      [14, 'swiss', 6, 148, false],
-      [15, 'swiss', 6, 148, false],
-      [16, 'swiss', 6, 148, false],
+      [7, 'swiss', 4, 110, false],
+      [8, 'swiss', 4, 110, false],
+      [9, 'swiss', 5, 129, false],
+      [10, 'swiss', 5, 129, false],
+      [11, 'swiss', 5, 129, false],
+      [12, 'swiss', 5, 129, false],
+      [13, 'swiss', 5, 129, false],
+      [14, 'swiss', 5, 129, false],
+      [15, 'swiss', 5, 129, false],
+      [16, 'swiss', 5, 129, false],
     ]);
+    expect(planLayout(32).chosen).toMatchObject({ format: 'swiss', rounds: 6, estimatedMinutes: 148, overCap: false });
+    // 7 rounds would take 167 minutes: 33 to 64 teams get the minimum of 6.
+    expect(planLayout(64).chosen).toMatchObject({ format: 'swiss', rounds: 6, estimatedMinutes: 148, overCap: false });
   });
 
-  it('plans a 15 minute map limit: 5 and 6 teams become Swiss', () => {
+  it('plans a 15 minute map limit: 5 and 6 teams become Swiss, and 9 to 16 teams drop to the minimum', () => {
     const table = [];
     for (let teams = 4; teams <= 16; teams++) {
       const plan = planLayout(teams, withMapLimit(15)).chosen!;
       table.push([teams, plan.format, plan.rounds, plan.estimatedMinutes, plan.overCap]);
     }
-    // round 19, break 5, final 49: r rounds take 24 r + 49.
+    // round 19, break 5, final 49: r rounds take 24 r + 49, so 4 rounds are 145 and 5 rounds 169 minutes.
     expect(table).toEqual([
       [4, 'roundRobin', 3, 121, false],
       [5, 'swiss', 4, 145, false],
@@ -138,12 +157,37 @@ describe('planLayout', () => {
     const result = planLayout(8);
     expect(result.candidates.map((c) => [c.format, c.rounds, c.estimatedMinutes, c.chosen])).toEqual([
       ['roundRobin', 7, 167, false],
-      ['swiss', 6, 148, true],
-      ['swiss', 5, 129, false],
-      ['swiss', 4, 110, false],
+      ['swiss', 4, 110, true],
       ['swiss', 3, 91, false],
     ]);
     expect(result.candidates[0].reason).toContain('167 min exceed the cap of 150 min');
+    expect(result.candidates[1].reason).toContain('one round more than the minimum of 3');
+    const reduced = planLayout(12, withMapLimit(15));
+    expect(reduced.candidates.map((c) => [c.format, c.rounds, c.estimatedMinutes, c.chosen])).toEqual([
+      ['roundRobin', 11, 313, false],
+      ['swiss', 5, 169, false],
+      ['swiss', 4, 145, true],
+    ]);
+    expect(reduced.candidates[2].reason).toContain('the minimum of 4 rounds');
+  });
+
+  it('takes a fixed number of Swiss rounds as it is, but still prefers a round robin that fits', () => {
+    const fixed = (teams: number, swissRounds: number | 'auto', extra: object = {}) =>
+      planLayout(teams, { tournament: { base: { swissRounds, ...extra } } });
+    expect(fixed(6, 3).chosen).toMatchObject({ format: 'roundRobin', rounds: 5 });
+    expect(fixed(8, 3).chosen).toMatchObject({ format: 'swiss', rounds: 3, estimatedMinutes: 91, overCap: false });
+    expect(fixed(8, 6).chosen).toMatchObject({ format: 'swiss', rounds: 6, estimatedMinutes: 148, overCap: false });
+    // More than the cap allows: taken anyway, and flagged.
+    expect(fixed(16, 7).chosen).toMatchObject({ format: 'swiss', rounds: 7, estimatedMinutes: 167, overCap: true });
+    expect(fixed(16, 7).candidates.filter((c) => c.chosen)).toHaveLength(1);
+    // Never as many rounds as a round robin: 8 teams have 7 of those.
+    expect(fixed(8, 20).chosen).toMatchObject({ format: 'swiss', rounds: 6 });
+    expect(fixed(8, 20).candidates[1].reason).toContain('20 asked for');
+    expect(fixed(8, 'auto').chosen).toMatchObject({ format: 'swiss', rounds: 4 });
+    // The setting can come from the gamemode and be overridden by the tournament.
+    const levels = { gamemode: { base: { swissRounds: 3 } }, tournament: { base: { swissRounds: 'auto' as const } } };
+    expect(planLayout(8, { gamemode: levels.gamemode }).chosen!.rounds).toBe(3);
+    expect(planLayout(8, levels).chosen!.rounds).toBe(4);
   });
 
   it('returns the minimum Swiss layout flagged as over the cap when nothing fits', () => {
@@ -159,7 +203,7 @@ describe('planLayout', () => {
     expect(plan.breakdown).toMatchObject({ encountersPerRound: 4, wavesPerRound: 2, roundMinutes: 28 });
     // r rounds take 33 r + 34 <= 150: 3 rounds.
     expect(plan).toMatchObject({ format: 'swiss', rounds: 3, estimatedMinutes: 133 });
-    expect(planLayout(8, { tournament: { base: { maxParallelEncounters: 4 } } }).chosen!.rounds).toBe(6);
+    expect(planLayout(8, { tournament: { base: { maxParallelEncounters: 4 } } }).chosen!.rounds).toBe(4);
   });
 
   it('refuses fewer teams than minTeams', () => {
@@ -171,7 +215,7 @@ describe('planLayout', () => {
     });
   });
 
-  it('never picks a plan over the cap when a candidate fits', () => {
+  it('never picks a plan over the cap when a candidate fits, and stays between the minimum and one more', () => {
     for (const mapLimit of [5, 10, 15, 20, 30]) {
       for (const parallel of [undefined, 1, 2, 3]) {
         for (let teams = 4; teams <= 20; teams++) {
@@ -183,6 +227,10 @@ describe('planLayout', () => {
           if (result.chosen!.format === 'swiss') {
             expect(result.chosen!.rounds).toBeLessThan(roundRobinRounds(teams));
             expect(result.chosen!.rounds).toBeGreaterThanOrEqual(minSwissRounds(teams));
+            expect(result.chosen!.rounds).toBeLessThanOrEqual(minSwissRounds(teams) + 1);
+            if (result.chosen!.rounds === minSwissRounds(teams) && teams > 4) {
+              expect(result.candidates.find((c) => c.rounds === minSwissRounds(teams) + 1)!.fitsCap).toBe(false);
+            }
           }
         }
       }
