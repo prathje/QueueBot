@@ -22,17 +22,43 @@ export const exportCommands = [
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 ];
 
-function csvEscape(value: string | number | undefined | null): string {
+/** A number that was formatted by the export itself (toFixed): written as it is, a leading minus included. */
+interface CsvNumber {
+  formatted: string;
+}
+
+type CsvCell = string | number | CsvNumber | undefined | null;
+
+function formatted(value: string): CsvNumber {
+  return { formatted: value };
+}
+
+/**
+ * Keeps a spreadsheet from evaluating a text as a formula (CSV injection): a text that starts with `=`, `+`, `-`,
+ * `@`, tab or carriage return gets a single quote in front. Players choose their names, so every text goes through
+ * this; numbers do not (a negative rating has to stay a number).
+ */
+function neutraliseFormula(text: string): string {
+  return /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+}
+
+function csvEscape(value: CsvCell): string {
   if (value == null) return '';
-  const s = String(value);
+  const s =
+    typeof value === 'string' ? neutraliseFormula(value) : typeof value === 'number' ? String(value) : value.formatted;
   if (/[",\n\r]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
   return s;
 }
 
-function csvRow(values: Array<string | number | undefined | null>): string {
+function csvRow(values: CsvCell[]): string {
   return values.map(csvEscape).join(',');
+}
+
+/** Several texts in one cell, separated by `;`: each one is neutralised, not only the first. */
+function csvList(values: string[]): string {
+  return values.map(neutraliseFormula).join(';');
 }
 
 // Resolves a Discord display name (server nickname → global name → username) for
@@ -58,13 +84,20 @@ async function resolveDisplayNames(
       result.set(id, c.displayName);
       continue;
     }
+    let name: string;
     try {
       const member = await guild.members.fetch(id);
-      const name = member.displayName;
-      result.set(id, name);
-      await Player.updateOne({ discordId: id }, { $set: { displayName: name } });
+      name = member.displayName;
     } catch {
       result.set(id, c?.username ?? id);
+      continue;
+    }
+    result.set(id, name);
+    try {
+      await Player.updateOne({ discordId: id }, { $set: { displayName: name } });
+    } catch (error) {
+      // Only the cache for the next export is lost; the fetched name is still used for this one.
+      console.error(`Error storing the display name of player ${id}:`, error);
     }
   }
 
@@ -109,10 +142,10 @@ function buildMatchesCsv(
       new Date(m.completedAt).toISOString(),
       t1.length,
       t2.length,
-      t1.join(';'),
-      t2.join(';'),
-      t1.map((p) => nameMap.get(p) ?? p).join(';'),
-      t2.map((p) => nameMap.get(p) ?? p).join(';'),
+      csvList(t1),
+      csvList(t2),
+      csvList(t1.map((p) => nameMap.get(p) ?? p)),
+      csvList(t2.map((p) => nameMap.get(p) ?? p)),
     ]);
   });
   return [header, ...rows].join('\n') + '\n';
@@ -191,11 +224,11 @@ function buildPlayersCsv(
       e.name,
       e.matchesPlayed,
       e.wins,
-      e.winrate.toFixed(1),
-      e.mu.toFixed(4),
-      e.sigma.toFixed(4),
-      e.ordinal.toFixed(4),
-      e.displayed.toFixed(0),
+      formatted(e.winrate.toFixed(1)),
+      formatted(e.mu.toFixed(4)),
+      formatted(e.sigma.toFixed(4)),
+      formatted(e.ordinal.toFixed(4)),
+      formatted(e.displayed.toFixed(0)),
     ]),
   );
   return [header, ...rows].join('\n') + '\n';
