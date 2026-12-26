@@ -27,6 +27,7 @@ A `MatchHandler` is created with one config object (`MatchHandlerConfig`): `clie
 - `readyTimeoutMs` (3 min): time to ready up; the match is cancelled otherwise (`onReadyTimeout: 'cancel'` is the only behaviour so far).
 - `voteTimeoutMs` (2 h): how long a started match may run without a result before it is cancelled.
 - `closeDelayMs` (10 s): time between the end of a match and its channels being deleted.
+- `onMatchResultTimeoutMs` (30 s): how long the end of a completed match waits for `onMatchResult`; after that the match is reported and closed without it (logged as an error).
 - `allowCancelVote` (true): whether the players can vote to cancel.
 - `createVoiceChannels` (true): whether a voice channel is created per team.
 
@@ -38,7 +39,7 @@ Callbacks, in the order they are called for one match:
 
 Besides the players' votes there are two ways to end a match from the outside:
 - `forceResult(winningTeam, reason?)`: sets the winner while the match is in `ready_up` or `in_progress` (returns false otherwise). From there on it is an ordinary completed match (result stored, ratings updated, closed after `closeDelayMs`).
-- `forceCancel(reason?)`: cancels the match and closes it right away. A match that is already decided keeps its outcome and is only closed early.
+- `forceCancel(reason?)`: cancels the match and closes it right away. A match that is already decided keeps its outcome and is only closed early. If the end of the match is still being reported (result being saved, `onMatchResult` running), that is finished first, in the callback order above; the returned promise resolves once the match is closed.
 
 What is stored on the `Match` document when it ends, and kept when the state moves on to `closed`:
 - `outcome`: `completed` | `cancelled` (null while undecided)

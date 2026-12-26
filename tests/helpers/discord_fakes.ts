@@ -253,6 +253,23 @@ export async function flushPromises(): Promise<void> {
   }
 }
 
+/** A promise that the test settles itself, to hold a fake call open: `send.mockImplementationOnce(() => gate.promise)`. */
+export interface Deferred<T> {
+  promise: Promise<T>;
+  resolve(value: T): void;
+  reject(error: unknown): void;
+}
+
+export function createDeferred<T = void>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 /** Fake timers for setTimeout/setInterval/Date, with setImmediate and nextTick left real for flushPromises. */
 export function useFakeTimersKeepingImmediate(): void {
   jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] });

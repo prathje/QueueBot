@@ -20,6 +20,7 @@ import {
   captureTimerRejections,
   createFakeButtonInteraction,
   createFakeCategory,
+  createDeferred,
   createFakeChannel,
   createFakeClient,
   createFakeGuild,
@@ -1197,6 +1198,7 @@ describe('MatchHandler', () => {
         readyTimeoutMs: READY_TIMEOUT,
         voteTimeoutMs: VOTE_TIMEOUT,
         closeDelayMs: CLOSE_DELAY,
+        onMatchResultTimeoutMs: 30 * 1000,
         allowCancelVote: true,
         createVoiceChannels: true,
         onReadyTimeout: 'cancel',
@@ -1835,6 +1837,301 @@ describe('MatchHandler', () => {
       expect(t.onMatchEnd).toHaveBeenCalledWith(
         expect.objectContaining({ outcome: 'completed', winningTeam: 2, resultSaved: false }),
       );
+    });
+  });
+
+  // The end of a match is reported over several awaits (database, Discord, the queue's callbacks). Whoever asks for
+  // the close in the meantime has to wait for that, or the queue sees the close before the result.
+  describe('forceCancel while the end of the match is still being reported', () => {
+    const resultsPost = (t: Awaited<ReturnType<typeof setup>>) => {
+      expect(t.resultsChannel.sentMessages).toHaveLength(1);
+      const embed = t.resultsChannel.sentMessages[0].payload.embeds[0].data;
+      return { title: embed.title, result: embed.fields.find((field: any) => field.name === 'Result').value };
+    };
+    /** Starts forceCancel and records when its promise resolves. */
+    const startForceCancel = (t: Awaited<ReturnType<typeof setup>>, reason?: string) => {
+      const call = { resolved: false, closedWhenResolved: false, promise: Promise.resolve() };
+      call.promise = t.handler.forceCancel(reason).then(() => {
+        call.resolved = true;
+        call.closedWhenResolved = t.onMatchClose.mock.calls.length === 1 && t.textChannel.deleted;
+      });
+      return call;
+    };
+
+    it('waits for the result to be saved and reported before it closes', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      const save = createDeferred();
+      const store = MatchResultModel.fake.save.getMockImplementation()!;
+      MatchResultModel.fake.save.mockImplementationOnce(async (instance: any) => {
+        await save.promise;
+        return store(instance);
+      });
+      await t.vote([
+        ['p1', 'team2'],
+        ['p2', 'team2'],
+      ]);
+      expect(t.handler.getState()).toBe(MatchState.COMPLETED);
+      expect(MatchResultModel.fake.docs).toHaveLength(0);
+
+      const cancel = startForceCancel(t, 'shutdown');
+      await flushPromises();
+
+      // Nothing is closed, and nobody is released, while the result is not stored yet.
+      expect(cancel.resolved).toBe(false);
+      expect(t.handler.getState()).toBe(MatchState.COMPLETED);
+      expect(t.onMatchClose).not.toHaveBeenCalled();
+      expect(t.textChannel.delete).not.toHaveBeenCalled();
+      expect(currentMatches(t.players)).toEqual([MATCH_ID, MATCH_ID]);
+
+      save.resolve();
+      await cancel.promise;
+
+      expect(cancel.closedWhenResolved).toBe(true);
+      expect(t.order).toEqual(['result', 'end', 'close']);
+      expect(MatchResultModel.fake.docs).toHaveLength(1);
+      expect(MatchResultModel.fake.instances).toHaveLength(1);
+      expect(t.onMatchEnd).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: 'completed', winningTeam: 2, resultSaved: true }),
+      );
+      expect(resultsPost(t)).toEqual({ title: 'Match Completed 🏆', result: 'Blue won' });
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(MatchModel.fake.docs[0]).toMatchObject({ state: MatchState.CLOSED, outcome: 'completed' });
+
+      // The close delay was skipped, and its timer does not close a second time.
+      await advanceTime(CLOSE_DELAY);
+      expect(t.onMatchClose).toHaveBeenCalledTimes(1);
+      expect(t.onMatchEnd).toHaveBeenCalledTimes(1);
+      expect(t.onMatchResult).toHaveBeenCalledTimes(1);
+      expect(t.textChannel.delete).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits for onMatchResult (the rating update) before it releases the players', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      const ratings = createDeferred();
+      t.onMatchResult.mockImplementationOnce(async () => {
+        await ratings.promise;
+        t.order.push('result');
+      });
+      await t.vote([
+        ['p1', 'team1'],
+        ['p2', 'team1'],
+      ]);
+      expect(t.onMatchResult).toHaveBeenCalledTimes(1);
+
+      const cancel = startForceCancel(t);
+      await flushPromises();
+
+      expect(cancel.resolved).toBe(false);
+      expect(t.order).toEqual([]);
+      expect(t.onMatchClose).not.toHaveBeenCalled();
+      expect(currentMatches(t.players)).toEqual([MATCH_ID, MATCH_ID]);
+      expect(t.resultsChannel.sentMessages).toHaveLength(0);
+
+      ratings.resolve();
+      await cancel.promise;
+
+      expect(cancel.closedWhenResolved).toBe(true);
+      expect(t.order).toEqual(['result', 'end', 'close']);
+      expect(resultsPost(t)).toEqual({ title: 'Match Completed 🏆', result: 'Red won' });
+      expect(MatchResultModel.fake.docs).toHaveLength(1);
+      expect(currentMatches(t.players)).toEqual([null, null]);
+    });
+
+    it('waits for a cancellation that is still being announced', async () => {
+      const t = await setup(2);
+      const announced = createDeferred<any>();
+      t.textChannel.send.mockImplementationOnce(() => announced.promise);
+      await advanceTime(READY_TIMEOUT);
+      expect(t.handler.getState()).toBe(MatchState.CANCELLED);
+      expect(t.onMatchEnd).not.toHaveBeenCalled();
+
+      const cancel = startForceCancel(t);
+      await flushPromises();
+
+      expect(cancel.resolved).toBe(false);
+      expect(t.handler.getState()).toBe(MatchState.CANCELLED);
+      expect(t.onMatchClose).not.toHaveBeenCalled();
+
+      announced.resolve({});
+      await cancel.promise;
+
+      expect(cancel.closedWhenResolved).toBe(true);
+      expect(t.order).toEqual(['end', 'close']);
+      expect(t.onMatchEnd).toHaveBeenCalledTimes(1);
+      expect(t.onMatchEnd).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'ready_timeout', notReadyPlayers: ['p1', 'p2'] }),
+      );
+      expect(resultsPost(t)).toEqual({ title: 'Match Cancelled ❌', result: 'Match cancelled' });
+      expect(MatchResultModel.fake.instances).toHaveLength(0);
+      expect(MatchModel.fake.docs[0]).toMatchObject({ state: MatchState.CLOSED, outcome: 'cancelled' });
+
+      await advanceTime(CLOSE_DELAY);
+      expect(t.onMatchClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not let a second forceCancel close the match before the first has reported it', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      const announced = createDeferred<any>();
+      t.textChannel.send.mockImplementationOnce(() => announced.promise);
+
+      const first = startForceCancel(t, 'first');
+      const second = startForceCancel(t, 'second');
+      await flushPromises();
+
+      expect(first.resolved).toBe(false);
+      expect(second.resolved).toBe(false);
+      expect(t.onMatchEnd).not.toHaveBeenCalled();
+      expect(t.onMatchClose).not.toHaveBeenCalled();
+      expect(currentMatches(t.players)).toEqual([MATCH_ID, MATCH_ID]);
+
+      announced.resolve({});
+      await Promise.all([first.promise, second.promise]);
+
+      expect(first.closedWhenResolved).toBe(true);
+      expect(second.closedWhenResolved).toBe(true);
+      expect(t.order).toEqual(['end', 'close']);
+      expect(t.onMatchEnd).toHaveBeenCalledTimes(1);
+      expect(t.onMatchEnd).toHaveBeenCalledWith(expect.objectContaining({ reason: 'force_cancel', detail: 'first' }));
+      expect(t.onMatchClose).toHaveBeenCalledTimes(1);
+      expect(t.textChannel.delete).toHaveBeenCalledTimes(1);
+    });
+
+    it('waits for a forced result that is still being reported', async () => {
+      const t = await setup(2);
+      const ratings = createDeferred();
+      t.onMatchResult.mockImplementationOnce(async () => {
+        await ratings.promise;
+        t.order.push('result');
+      });
+      const forced = t.handler.forceResult(2, 'council');
+      await flushPromises();
+
+      const cancel = startForceCancel(t);
+      await flushPromises();
+      expect(cancel.resolved).toBe(false);
+      expect(t.onMatchClose).not.toHaveBeenCalled();
+
+      ratings.resolve();
+      await cancel.promise;
+
+      expect(await forced).toBe(true);
+      expect(t.order).toEqual(['result', 'end', 'close']);
+      expect(resultsPost(t)).toEqual({ title: 'Match Completed 🏆', result: 'Blue won' });
+    });
+  });
+
+  describe('an onMatchResult that never settles', () => {
+    const TIMEOUT = 30 * 1000;
+    const timeoutLogs = () =>
+      (console.error as jest.Mock).mock.calls.filter(([message]) => /onMatchResult .*did not settle/.test(message));
+
+    const decideWithHangingCallback = async (handlerOptions?: Partial<MatchHandlerOptions>) => {
+      const t = await setup(2, { handlerOptions });
+      await t.readyAll();
+      t.onMatchResult.mockImplementation(() => new Promise<void>(() => undefined));
+      await t.vote([
+        ['p1', 'team1'],
+        ['p2', 'team1'],
+      ]);
+      expect(t.onMatchResult).toHaveBeenCalledTimes(1);
+      return t;
+    };
+
+    it('stops being waited for after 30 seconds: the match is reported and closed all the same', async () => {
+      const t = await decideWithHangingCallback();
+
+      await advanceTime(TIMEOUT - 1);
+      expect(t.onMatchEnd).not.toHaveBeenCalled();
+      expect(t.handler.getState()).toBe(MatchState.COMPLETED);
+      expect(timeoutLogs()).toHaveLength(0);
+
+      await advanceTime(1);
+      expect(timeoutLogs()).toHaveLength(1);
+      expect(t.onMatchEnd).toHaveBeenCalledTimes(1);
+      expect(t.onMatchEnd).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: 'completed', winningTeam: 1, resultSaved: true }),
+      );
+      expect(t.resultsChannel.sentMessages).toHaveLength(1);
+      expect(t.onMatchClose).not.toHaveBeenCalled();
+
+      await advanceTime(CLOSE_DELAY);
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(t.onMatchClose).toHaveBeenCalledTimes(1);
+      expect(currentMatches(t.players)).toEqual([null, null]);
+    });
+
+    it('honours the configured timeout', async () => {
+      const t = await decideWithHangingCallback({ onMatchResultTimeoutMs: 500 });
+
+      await advanceTime(499);
+      expect(t.onMatchEnd).not.toHaveBeenCalled();
+      await advanceTime(1);
+      expect(t.onMatchEnd).toHaveBeenCalledTimes(1);
+    });
+
+    it('holds a forceCancel back only until the timeout', async () => {
+      const t = await decideWithHangingCallback();
+      let resolved = false;
+      const cancel = t.handler.forceCancel('shutdown').then(() => {
+        resolved = true;
+      });
+
+      await advanceTime(TIMEOUT - 1);
+      expect(resolved).toBe(false);
+      expect(t.onMatchClose).not.toHaveBeenCalled();
+
+      await advanceTime(1);
+      await cancel;
+      expect(t.order).toEqual(['end', 'close']);
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+    });
+
+    it('does not complain about a callback that rejects after the timeout', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      const ratings = createDeferred();
+      t.onMatchResult.mockImplementation(() => ratings.promise);
+      await t.vote([
+        ['p1', 'team1'],
+        ['p2', 'team1'],
+      ]);
+      await advanceTime(TIMEOUT + CLOSE_DELAY);
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+
+      ratings.reject(new Error('late failure'));
+      await flushPromises(); // an unhandled rejection would fail the test here
+    });
+
+    it('leaves no timeout behind when the callback settles in time', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      await t.vote([
+        ['p1', 'team1'],
+        ['p2', 'team1'],
+      ]);
+
+      await advanceTime(TIMEOUT + CLOSE_DELAY);
+
+      expect(timeoutLogs()).toHaveLength(0);
+      expect(t.onMatchEnd).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses a timeout that is not a positive number of milliseconds', () => {
+      for (const onMatchResultTimeoutMs of [0, -1, NaN, Infinity]) {
+        expect(
+          () =>
+            new MatchHandler({
+              client: createFakeClient() as any,
+              guild: createFakeGuild() as any,
+              category: createFakeCategory() as any,
+              match: createMatch(2),
+              options: { onMatchResultTimeoutMs },
+            }),
+        ).toThrow(/onMatchResultTimeoutMs/);
+      }
     });
   });
 

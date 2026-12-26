@@ -41,6 +41,11 @@ export interface MatchHandlerOptions {
   voteTimeoutMs: number;
   /** Time between the end of a match (completed or cancelled) and its channels being deleted. */
   closeDelayMs: number;
+  /**
+   * How long the end of a completed match waits for onMatchResult (the rating update) to settle. After that the
+   * match is reported and closed without it, so that a callback that hangs cannot keep the players in the match.
+   */
+  onMatchResultTimeoutMs: number;
   /** Whether the players can vote to cancel the match. If not, the button is hidden and the vote is rejected. */
   allowCancelVote: boolean;
   /** Whether a voice channel is created per team. */
@@ -53,6 +58,7 @@ export const DEFAULT_MATCH_HANDLER_OPTIONS: Readonly<MatchHandlerOptions> = Obje
   readyTimeoutMs: 3 * 60 * 1000, // 3 minutes (there is no penalty for being slow to ready up rn)
   voteTimeoutMs: 2 * 60 * 60 * 1000, // 2 hours
   closeDelayMs: 10 * 1000,
+  onMatchResultTimeoutMs: 30 * 1000,
   allowCancelVote: true,
   createVoiceChannels: true,
   onReadyTimeout: 'cancel',
@@ -118,8 +124,10 @@ export interface MatchHandlerConfig {
    *
    * Order of the callbacks of one match: onMatchResult (completed and stored only) -> onMatchEnd -> onMatchClose
    * -> onPlayersJoinQueue. onMatchEnd comes after the outcome is persisted and announced and, for a completed
-   * match, after onMatchResult has settled; the close (and onMatchClose) follows `closeDelayMs` later, or right
-   * away for forceCancel. The players are still marked as being in this match until onMatchClose.
+   * match, after onMatchResult has settled (or was given up on after `onMatchResultTimeoutMs`); the close (and
+   * onMatchClose) follows `closeDelayMs` later, or right away for forceCancel. This order holds whoever asks for
+   * the close: a forceCancel that arrives while the end of the match is still being reported waits for onMatchEnd
+   * first. The players are still marked as being in this match until onMatchClose.
    *
    * It is not awaited: a returned promise is only watched for a rejection (which is logged), so a slow or hanging
    * callback cannot delay the close.
@@ -137,7 +145,7 @@ function resolveOptions(overrides: Partial<MatchHandlerOptions> = {}): MatchHand
   const given = Object.fromEntries(Object.entries(overrides).filter(([, value]) => value !== undefined));
   const options: MatchHandlerOptions = { ...DEFAULT_MATCH_HANDLER_OPTIONS, ...given };
 
-  for (const key of ['readyTimeoutMs', 'voteTimeoutMs', 'closeDelayMs'] as const) {
+  for (const key of ['readyTimeoutMs', 'voteTimeoutMs', 'closeDelayMs', 'onMatchResultTimeoutMs'] as const) {
     const value = options[key];
     const min = key === 'closeDelayMs' ? 0 : 1;
     if (!Number.isFinite(value) || value < min || value > MAX_TIMER_MS) {
@@ -165,7 +173,13 @@ export class MatchHandler {
   private readyTimeout: NodeJS.Timeout | null = null;
   private voteTimeout: NodeJS.Timeout | null = null;
   private closeTimeout: NodeJS.Timeout | null = null;
-  /** Set as soon as closeMatch starts, so that the match is closed exactly once. */
+  /**
+   * The end-of-match reporting (outcome persisted and announced, result saved, onMatchResult, results channel,
+   * onMatchEnd), set in the same tick in which the match becomes COMPLETED or CANCELLED. It never rejects. The
+   * close waits for it, so that nothing is closed while the result is still being written.
+   */
+  private endPromise: Promise<void> | null = null;
+  /** Set as soon as the close is asked for, so that the match is closed exactly once. */
   private closePromise: Promise<void> | null = null;
   private queueAutojoin: Set<string> = new Set();
   private onPlayersJoinQueue: ((playerIds: string[], queueId: string) => Promise<boolean>) | null = null;
@@ -781,9 +795,12 @@ export class MatchHandler {
   /**
    * The one way a match gets a winner: the players' votes ('votes') or forceResult ('forced'). Stores winner and
    * source on the match, saves the MatchResult, reports it and schedules the close.
+   *
+   * The match is COMPLETED when this returns (nothing is awaited before that); the returned promise is the
+   * reporting and never rejects.
    */
-  private async finalizeResult(winningTeam: 1 | 2, source: MatchResultSource, detail?: string): Promise<void> {
-    if (this.isTerminal()) return;
+  private finalizeResult(winningTeam: 1 | 2, source: MatchResultSource, detail?: string): Promise<void> {
+    if (this.isTerminal()) return Promise.resolve();
     this.clearTimers();
 
     // The state changes before anything is awaited: from here on no other transition can get in between.
@@ -792,13 +809,14 @@ export class MatchHandler {
     this.match.winningTeam = winningTeam;
     this.match.resultSource = source;
 
-    let resultSaved = false;
-    try {
-      resultSaved = await this.reportCompletedMatch(winningTeam, source, detail);
-    } catch (error) {
-      console.error(`Error completing match ${this.match.id}:`, error);
-    } finally {
-      this.reportMatchEnd({
+    this.endPromise = this.reportEnd(async () => {
+      let resultSaved = false;
+      try {
+        resultSaved = await this.reportCompletedMatch(winningTeam, source, detail);
+      } catch (error) {
+        console.error(`Error completing match ${this.match.id}:`, error);
+      }
+      return {
         matchId: this.match.id,
         outcome: 'completed',
         reason: source === 'forced' ? 'forced_result' : 'votes',
@@ -806,7 +824,25 @@ export class MatchHandler {
         winningTeam,
         resultSource: source,
         resultSaved,
-      });
+      };
+    });
+    return this.endPromise;
+  }
+
+  /**
+   * Runs the reporting of a match that has just ended, then calls onMatchEnd and schedules the close - in that
+   * order, whatever `report` does. Never rejects. `report` returns the event for onMatchEnd.
+   */
+  private async reportEnd(report: () => Promise<MatchEndEvent>, fallback?: MatchEndEvent): Promise<void> {
+    let event = fallback;
+    try {
+      event = await report();
+    } catch (error) {
+      console.error(`Error reporting the end of match ${this.match.id}:`, error);
+    }
+    try {
+      if (event) this.reportMatchEnd(event);
+    } finally {
       this.scheduleClose();
     }
   }
@@ -886,20 +922,54 @@ export class MatchHandler {
       await this.postMatchResultToWebhook(matchResult);
 
       // Call the onMatchResult callback with the result (only for completed matches)
-      if (this.onMatchResult) {
-        try {
-          await this.onMatchResult(matchResult); // TODO: not sure if we want to await this or not
-          console.log('onMatchResult callback received for completed match');
-        } catch (error) {
-          console.error('Error calling onMatchResult callback:', error);
-        }
-      }
+      await this.callOnMatchResult(matchResult);
     }
 
     // Post to results channel
     await this.postToResultsChannel();
 
     return resultSaved;
+  }
+
+  /**
+   * Calls onMatchResult and waits for it, but only for `onMatchResultTimeoutMs`: everything after it (results
+   * channel, onMatchEnd, the close that releases the players) would otherwise wait forever for a callback that
+   * never settles. Never throws.
+   */
+  private async callOnMatchResult(matchResult: IMatchResult): Promise<void> {
+    if (!this.onMatchResult) return;
+
+    const timeoutMs = this.options.onMatchResultTimeoutMs;
+    let timer: NodeJS.Timeout | null = null;
+    let timedOut = false;
+    try {
+      const pending = Promise.resolve(this.onMatchResult(matchResult));
+      // Whatever happens to the callback after the timeout is only logged.
+      pending.catch((error) => {
+        if (timedOut) console.error(`Error in the late onMatchResult callback of match ${this.match.id}:`, error);
+      });
+      await Promise.race([
+        pending,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, timeoutMs);
+        }),
+      ]);
+      if (timedOut) {
+        console.error(
+          `onMatchResult callback of match ${this.match.id} did not settle within ${timeoutMs} ms. ` +
+            'The match is reported and closed without waiting for it any longer; its ratings may be missing or late.',
+        );
+      } else {
+        console.log('onMatchResult callback received for completed match');
+      }
+    } catch (error) {
+      console.error('Error calling onMatchResult callback:', error);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   /** Calls onMatchEnd, at most once per match. Never throws and never waits for the callback. */
@@ -983,8 +1053,12 @@ export class MatchHandler {
     }
   }
 
-  private async cancelMatch(reason: string, endReason: MatchEndReason): Promise<void> {
-    if (this.isTerminal()) return;
+  /**
+   * Cancels an undecided match. The match is CANCELLED when this returns (nothing is awaited before that); the
+   * returned promise is the reporting and never rejects.
+   */
+  private cancelMatch(reason: string, endReason: MatchEndReason): Promise<void> {
+    if (this.isTerminal()) return Promise.resolve();
     this.clearTimers();
 
     const event: MatchEndEvent = { matchId: this.match.id, outcome: 'cancelled', reason: endReason };
@@ -995,7 +1069,8 @@ export class MatchHandler {
     // The state changes before anything is awaited: from here on no other transition can get in between.
     this.match.state = MatchState.CANCELLED;
     this.match.outcome = 'cancelled';
-    try {
+
+    this.endPromise = this.reportEnd(async () => {
       await this.updateMatch();
       await this.updateMatchMessage();
 
@@ -1014,25 +1089,30 @@ export class MatchHandler {
 
       // Post to results channel for cancelled matches
       await this.postToResultsChannel();
-    } catch (error) {
-      console.error(`Error cancelling match ${this.match.id}:`, error);
-    } finally {
-      this.reportMatchEnd(event);
-      this.scheduleClose();
-    }
+      return event;
+    }, event);
+    return this.endPromise;
   }
 
   /**
-   * Releases the players, deletes the channels and tells the queue. Runs at most once per match; every step is
-   * guarded on its own so that one failing Discord or database call cannot keep the others from happening.
+   * Closes the match, at most once: every caller gets the same promise, which resolves when the close is done.
+   *
+   * The close never overtakes the end-of-match reporting. If that is still running (a forceCancel right after the
+   * deciding vote, say), the close is claimed now - so that the close timer is not armed any more - and runs as
+   * soon as onMatchEnd has been called.
    */
   private closeMatch(): Promise<void> {
     if (!this.closePromise) {
-      this.closePromise = this.runClose();
+      const reported = this.endPromise ?? Promise.resolve();
+      this.closePromise = reported.then(() => this.runClose());
     }
     return this.closePromise;
   }
 
+  /**
+   * Releases the players, deletes the channels and tells the queue. Every step is guarded on its own so that one
+   * failing Discord or database call cannot keep the others from happening.
+   */
   private async runClose(): Promise<void> {
     this.clearTimers();
 
@@ -1175,27 +1255,40 @@ export class MatchHandler {
   /**
    * Cancels the match and closes it right away, without the usual delay. A match that is already decided
    * (COMPLETED or CANCELLED) keeps its outcome and is only closed early; a closed match is left alone.
+   *
+   * If the end of the match is still being reported (the result is being saved, onMatchResult is running, another
+   * forceCancel is in flight), that is finished first, in the usual callback order, and the match is closed right
+   * after it. The returned promise resolves once the match is closed, so a shutdown can wait for it.
    */
   async forceCancel(reason: string = 'Force cancelled by administrator'): Promise<void> {
     console.log(`Force cancelling match ${this.match.id}: ${reason}`);
 
     if (!this.isTerminal()) {
       this.clearTimers();
+      // The state changes before anything is awaited: from here on no other transition can get in between.
       this.match.state = MatchState.CANCELLED;
       this.match.outcome = 'cancelled';
-      await this.updateMatch();
 
-      await this.sendToChannel({
-        content: `❌ **Match force cancelled:** ${reason}`,
-        embeds: [
-          {
-            description: 'This match was cancelled by an administrator. You can join queues once this match closes.',
-            color: 0xff0000,
-          },
-        ],
-      });
+      const event: MatchEndEvent = {
+        matchId: this.match.id,
+        outcome: 'cancelled',
+        reason: 'force_cancel',
+        detail: reason,
+      };
+      this.endPromise = this.reportEnd(async () => {
+        await this.updateMatch();
 
-      this.reportMatchEnd({ matchId: this.match.id, outcome: 'cancelled', reason: 'force_cancel', detail: reason });
+        await this.sendToChannel({
+          content: `❌ **Match force cancelled:** ${reason}`,
+          embeds: [
+            {
+              description: 'This match was cancelled by an administrator. You can join queues once this match closes.',
+              color: 0xff0000,
+            },
+          ],
+        });
+        return event;
+      }, event);
     }
 
     await this.closeMatch();
