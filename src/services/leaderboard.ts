@@ -12,6 +12,7 @@ import {
   ButtonStyle,
   ButtonInteraction,
   MessageFlags,
+  OverwriteType,
 } from 'discord.js';
 import {
   RatingService,
@@ -122,6 +123,7 @@ export class Leaderboard {
           permissionOverwrites: [
             {
               id: this.guild.roles.everyone.id,
+              type: OverwriteType.Role,
               allow: [PermissionFlagsBits.ViewChannel],
               deny: [
                 PermissionFlagsBits.SendMessages,
@@ -131,6 +133,7 @@ export class Leaderboard {
             },
             {
               id: this.client.user!.id,
+              type: OverwriteType.Member,
               allow: [
                 PermissionFlagsBits.ViewChannel,
                 PermissionFlagsBits.SendMessages,
@@ -146,6 +149,7 @@ export class Leaderboard {
         await leaderboardChannel.permissionOverwrites.set([
           {
             id: this.guild.roles.everyone.id,
+            type: OverwriteType.Role,
             allow: [PermissionFlagsBits.ViewChannel],
             deny: [
               PermissionFlagsBits.SendMessages,
@@ -155,6 +159,7 @@ export class Leaderboard {
           },
           {
             id: this.client.user!.id,
+            type: OverwriteType.Member,
             allow: [
               PermissionFlagsBits.ViewChannel,
               PermissionFlagsBits.SendMessages,

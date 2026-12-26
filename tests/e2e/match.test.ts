@@ -1,4 +1,4 @@
-import { ChannelType } from 'discord.js';
+import { ChannelType, OverwriteType } from 'discord.js';
 import { EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
 import {
   CLOSE_DELAY_MS,
@@ -920,6 +920,87 @@ describe('leaderboard buttons', () => {
       expect(reply.errors).toEqual([]);
       expect(reply.acknowledged).toBe(false);
     });
+  });
+});
+
+describe('a match for players who are not in the client cache', () => {
+  // discord.js resolves a permission overwrite that is a bare id through its role and user caches, and throws
+  // "Supplied parameter is not a cached User or Role" for a user it has not seen. Queue players have usually just
+  // clicked, but the cache is not a given (it is empty after a restart, and can be swept): tournament matches will be
+  // created for players who have not interacted at all. The overwrites carry their type, so no cache is needed.
+  let world: World;
+  let match: RunningMatch;
+  let waiting: ScriptedPlayer[];
+
+  beforeEach(async () => {
+    world = await World.start();
+    waiting = world.players('alice', 'bob', 'carol');
+    await joinQueue(world.channel('duel-2v2'), waiting);
+    // The bot forgets the waiting players, as after a cache sweep; only dave, whose click fills the queue, is known.
+    const cache = world.discord.session!.users.cache;
+    for (const player of waiting) cache.delete(player.id);
+    expect(waiting.some((player) => cache.has(player.id))).toBe(false);
+
+    await world.player('dave').clickIn(world.channel('duel-2v2'), 'Join Queue');
+    match = matchOf(world, waiting[0]);
+  });
+
+  afterEach(() => world.dispose());
+
+  it('creates the match with its channels instead of rolling it back', () => {
+    expect(match.doc()).toMatchObject({ state: 'ready_up' });
+    expect(match.channel.history[0].findButton('Ready Up!')).toBeDefined();
+    expect(world.voiceChannels(/^Match /)).toHaveLength(2);
+    expect(world.logs.error).toEqual([]);
+    for (const player of match.players) {
+      expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: match.id });
+    }
+  });
+
+  it('lets exactly the players into the text channel and each team into its voice channel', () => {
+    const [redVoice, blueVoice] = world.voiceChannels(/^Match /);
+    const outsider = world.player('eve');
+
+    expect(match.players).toHaveLength(4);
+    for (const player of match.players) {
+      expect(player.canSee(match.channel)).toBe(true);
+      expect(world.discord.canSend(player.id, match.channel)).toBe(true);
+    }
+    for (const player of match.red)
+      expect([redVoice, blueVoice].map((v) => v.connectableBy(player))).toEqual([true, false]);
+    for (const player of match.blue)
+      expect([redVoice, blueVoice].map((v) => v.connectableBy(player))).toEqual([false, true]);
+    expect(outsider.canSee(match.channel)).toBe(false);
+    expect(redVoice.connectableBy(outsider)).toBe(false);
+  });
+
+  it('marks every overwrite as a member or a role overwrite', () => {
+    const everyone = world.discord.guild.roles.everyone.id;
+
+    for (const channel of [match.channel, ...world.voiceChannels(/^Match /)]) {
+      const overwrites = [...channel.permissionOverwrites.cache.values()];
+      expect(overwrites.filter((overwrite) => overwrite.type === OverwriteType.Role).map((o) => o.id)).toEqual([
+        everyone,
+      ]);
+      expect(overwrites.filter((overwrite) => overwrite.type === OverwriteType.Member).map((o) => o.id)).toEqual(
+        expect.arrayContaining([world.discord.botUser.id]),
+      );
+    }
+    expect(
+      [...match.channel.permissionOverwrites.cache.values()]
+        .filter((overwrite) => overwrite.type === OverwriteType.Member)
+        .map((overwrite) => overwrite.id)
+        .sort(),
+    ).toEqual([world.discord.botUser.id, ...match.players.map((player) => player.id)].sort());
+  });
+
+  it('can be played to the end', async () => {
+    await readyUp(world, match);
+    await vote(match, [match.red[0], match.red[1], match.blue[0]], 'Red Wins');
+    await world.advance(CLOSE_DELAY_MS);
+
+    expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'completed', winningTeam: 1 });
+    expect(world.logs.error).toEqual([]);
   });
 });
 

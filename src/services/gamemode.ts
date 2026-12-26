@@ -6,6 +6,7 @@ import {
   TextChannel,
   PermissionFlagsBits,
   MessageFlags,
+  OverwriteType,
 } from 'discord.js';
 import { IGamemode, GamemodeConfig, IMatchResult } from '../types';
 import { Queue } from './queue';
@@ -84,6 +85,7 @@ export class Gamemode {
           permissionOverwrites: [
             {
               id: this.guild.roles.everyone.id,
+              type: OverwriteType.Role,
               allow: [PermissionFlagsBits.ViewChannel],
               deny: [
                 PermissionFlagsBits.SendMessages,
@@ -93,6 +95,7 @@ export class Gamemode {
             },
             {
               id: this.client.user!.id,
+              type: OverwriteType.Member,
               allow: [
                 PermissionFlagsBits.ViewChannel,
                 PermissionFlagsBits.SendMessages,
@@ -108,6 +111,7 @@ export class Gamemode {
         await resultsChannel.permissionOverwrites.set([
           {
             id: this.guild.roles.everyone.id,
+            type: OverwriteType.Role,
             allow: [PermissionFlagsBits.ViewChannel],
             deny: [
               PermissionFlagsBits.SendMessages,
@@ -117,6 +121,7 @@ export class Gamemode {
           },
           {
             id: this.client.user!.id,
+            type: OverwriteType.Member,
             allow: [
               PermissionFlagsBits.ViewChannel,
               PermissionFlagsBits.SendMessages,
@@ -165,6 +170,7 @@ export class Gamemode {
       const permissionOverwrites = [
         {
           id: this.guild.roles.everyone.id,
+          type: OverwriteType.Role,
           allow: [PermissionFlagsBits.ViewChannel],
           deny: [
             PermissionFlagsBits.SendMessages,
@@ -174,10 +180,12 @@ export class Gamemode {
         },
         {
           id: role.id,
+          type: OverwriteType.Role,
           allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
         },
         {
           id: this.client.user!.id,
+          type: OverwriteType.Member,
           allow: [
             PermissionFlagsBits.ViewChannel,
             PermissionFlagsBits.SendMessages,

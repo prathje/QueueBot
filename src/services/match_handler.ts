@@ -13,6 +13,7 @@ import {
   Message,
   PermissionFlagsBits,
   MessageFlags,
+  OverwriteType,
 } from 'discord.js';
 import {
   IMatch,
@@ -324,10 +325,12 @@ export class MatchHandler {
         permissionOverwrites: [
           {
             id: this.guild.roles.everyone.id,
+            type: OverwriteType.Role,
             deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
           },
           {
             id: this.client.user!.id,
+            type: OverwriteType.Member,
             allow: [
               PermissionFlagsBits.ViewChannel,
               PermissionFlagsBits.SendMessages,
@@ -336,6 +339,7 @@ export class MatchHandler {
           },
           ...this.match.players.map((playerId) => ({
             id: playerId,
+            type: OverwriteType.Member,
             allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
           })),
         ],
@@ -363,14 +367,17 @@ export class MatchHandler {
         permissionOverwrites: [
           {
             id: this.guild.roles.everyone.id,
+            type: OverwriteType.Role,
             deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
           },
           {
             id: this.client.user!.id,
+            type: OverwriteType.Member,
             allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.ManageChannels],
           },
           ...this.match.teams.team1.map((playerId) => ({
             id: playerId,
+            type: OverwriteType.Member,
             allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
           })),
         ],
@@ -383,14 +390,17 @@ export class MatchHandler {
         permissionOverwrites: [
           {
             id: this.guild.roles.everyone.id,
+            type: OverwriteType.Role,
             deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
           },
           {
             id: this.client.user!.id,
+            type: OverwriteType.Member,
             allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.ManageChannels],
           },
           ...this.match.teams.team2.map((playerId) => ({
             id: playerId,
+            type: OverwriteType.Member,
             allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
           })),
         ],
