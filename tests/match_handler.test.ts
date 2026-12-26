@@ -1118,6 +1118,8 @@ describe('MatchHandler', () => {
       expect(t.onMatchClose).toHaveBeenCalledTimes(1);
       expect(t.textChannel.delete).toHaveBeenCalledTimes(1);
       expect(playerService.get('p2')?.currentMatch).toBeNull();
+      // The player whose release could not be stored is not kept locked in the closed match either.
+      expect(playerService.get('p1')?.currentMatch).toBeNull();
     });
 
     it('closes the match when the channel cannot be written to as the vote timeout fires', async () => {

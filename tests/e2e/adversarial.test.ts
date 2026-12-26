@@ -944,7 +944,7 @@ describe('auto-join', () => {
 describe('state corruption when the database misbehaves', () => {
   // EXPLOIT (players.ts addPlayerToQueue): the queue is added in memory before the database write. When the write
   // fails the player is told that joining failed, but the bot has them in the queue and matches them.
-  it.failing('a join that fails in the database does not leave the player in the queue behind their back', async () => {
+  it('a join that fails in the database does not leave the player in the queue behind their back', async () => {
     const [alice, bob] = world.players('alice', 'bob');
     await alice.clickIn(duel, 'Join Queue');
     await alice.clickIn(duel, 'Leave Queue');
@@ -962,23 +962,20 @@ describe('state corruption when the database misbehaves', () => {
   // EXPLOIT (players.ts removePlayerFromQueue): the queue is removed in memory before the database write. When the
   // write fails the player is told that leaving failed, yet they are out of the queue while the database (and what a
   // restart-safe reader would see) still has them in it.
-  it.failing(
-    'a leave that fails in the database does not leave the player out of the queue behind their back',
-    async () => {
-      const [alice, bob] = world.players('alice', 'bob');
-      await alice.clickIn(duel, 'Join Queue');
-      world.db.failNext('Player.updateOne');
+  it('a leave that fails in the database does not leave the player out of the queue behind their back', async () => {
+    const [alice, bob] = world.players('alice', 'bob');
+    await alice.clickIn(duel, 'Join Queue');
+    world.db.failNext('Player.updateOne');
 
-      const reply = await alice.tryClickIn(duel, 'Leave Queue');
+    const reply = await alice.tryClickIn(duel, 'Leave Queue');
 
-      expect(reply.content).toBe('An error occurred while leaving the queue.');
-      // alice was told that leaving failed: what the bot shows and does must match what is stored.
-      expect(world.playerDoc(alice)?.currentQueues).toEqual(['duel_1v1']);
-      expect(await fillState(duel)).toBe('1/2');
-      await bob.clickIn(duel, 'Join Queue');
-      expect(world.matches()).toHaveLength(1);
-    },
-  );
+    expect(reply.content).toBe('An error occurred while leaving the queue.');
+    // alice was told that leaving failed: what the bot shows and does must match what is stored.
+    expect(world.playerDoc(alice)?.currentQueues).toEqual(['duel_1v1']);
+    expect(await fillState(duel)).toBe('1/2');
+    await bob.clickIn(duel, 'Join Queue');
+    expect(world.matches()).toHaveLength(1);
+  });
 
   it('a database failure while a match closes does not keep its players locked', async () => {
     const match = await startMatch(world, 'duel-1v1', ['alice', 'bob']);

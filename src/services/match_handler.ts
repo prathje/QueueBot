@@ -1203,6 +1203,8 @@ export class MatchHandler {
         await this.playerService.clearPlayerMatch(playerId, this.match.id);
       } catch (error) {
         console.error(`Error clearing match ${this.match.id} of player ${playerId}:`, error);
+        // The match is over whatever the database says: do not keep the player locked in it.
+        this.playerService.forgetPlayerMatch(playerId, this.match.id);
       }
     }
 

@@ -23,6 +23,7 @@ export interface FakePlayerService {
   onPlayersFoundMatch: jest.Mock;
   setPlayerMatch: jest.Mock;
   clearPlayerMatch: jest.Mock;
+  forgetPlayerMatch: jest.Mock;
   isPlayerInQueue: jest.Mock;
   isPlayerInMatch: jest.Mock;
   getPlayersInQueue: jest.Mock;
@@ -83,6 +84,12 @@ export function createFakePlayerService(): FakePlayerService {
       require_(discordId).currentMatch = matchId;
     }),
     clearPlayerMatch: jest.fn(async (discordId: string, matchId: string) => {
+      const player = players.get(discordId);
+      if (!player || player.currentMatch !== matchId) return false;
+      player.currentMatch = null;
+      return true;
+    }),
+    forgetPlayerMatch: jest.fn((discordId: string, matchId: string) => {
       const player = players.get(discordId);
       if (!player || player.currentMatch !== matchId) return false;
       player.currentMatch = null;

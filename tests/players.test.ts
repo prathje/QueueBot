@@ -82,6 +82,17 @@ describe('PlayerService', () => {
       expect(inDatabase('p1')?.username).toBe('alice2');
     });
 
+    it('keeps the old username, in memory and in the database, when storing the new one fails', async () => {
+      seedDatabase('p1', { username: 'alice' });
+      const error = new Error('database unavailable');
+      PlayerModel.updateOne.mockRejectedValueOnce(error);
+
+      await expect(service.getOrCreatePlayer('p1', 'alice2')).rejects.toBe(error);
+
+      expect((await service.getPlayer('p1'))?.username).toBe('alice');
+      expect(inDatabase('p1')?.username).toBe('alice');
+    });
+
     it('rejects when the database fails, and does not cache anything', async () => {
       const error = new Error('database unavailable');
       PlayerModel.findOne.mockRejectedValueOnce(error);
@@ -154,6 +165,82 @@ describe('PlayerService', () => {
       await expect(service.removePlayerFromQueue('p1', 'q1')).resolves.toBeUndefined();
 
       expect(inDatabase('p1')?.currentQueues).toEqual(['q2']);
+      expect(PlayerModel.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('does not write when adding a player to a queue they are already in', async () => {
+      seedDatabase('p1', { currentQueues: ['q1'] });
+
+      await service.addPlayerToQueue('p1', 'q1');
+
+      expect(PlayerModel.updateOne).not.toHaveBeenCalled();
+    });
+
+    it('leaves the player out of the queue, in memory and in the database, when the write of a join fails', async () => {
+      seedDatabase('p1', { currentQueues: ['q2'] });
+      const error = new Error('database unavailable');
+      PlayerModel.updateOne.mockRejectedValueOnce(error);
+
+      await expect(service.addPlayerToQueue('p1', 'q1')).rejects.toBe(error);
+
+      expect(service.isPlayerInQueue('p1', 'q1')).toBe(false);
+      expect(service.getPlayersInQueue('q1')).toEqual([]);
+      expect(service.isPlayerInQueue('p1', 'q2')).toBe(true);
+      expect(inDatabase('p1')?.currentQueues).toEqual(['q2']);
+    });
+
+    it('leaves the player in the queue, in memory and in the database, when the write of a leave fails', async () => {
+      seedDatabase('p1', { currentQueues: ['q1', 'q2'] });
+      const error = new Error('database unavailable');
+      PlayerModel.updateOne.mockRejectedValueOnce(error);
+
+      await expect(service.removePlayerFromQueue('p1', 'q1')).rejects.toBe(error);
+
+      expect(service.getPlayersInQueue('q1')).toEqual(['p1']);
+      expect(inDatabase('p1')?.currentQueues).toEqual(['q1', 'q2']);
+    });
+
+    it('shows a join in the cache while its write is still on the way', async () => {
+      await service.getOrCreatePlayer('p1', 'alice');
+
+      const joining = service.addPlayerToQueue('p1', 'q1');
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(service.isPlayerInQueue('p1', 'q1')).toBe(true);
+      await joining;
+    });
+
+    it('loses no update when several changes of one player run at the same time', async () => {
+      await service.getOrCreatePlayer('p1', 'alice');
+
+      await Promise.all([
+        service.addPlayerToQueue('p1', 'q1'),
+        service.addPlayerToQueue('p1', 'q2'),
+        service.addPlayerToQueue('p1', 'q3'),
+        service.removePlayerFromQueue('p1', 'q1'),
+      ]);
+
+      expect(service.getPlayersInQueue('q1')).toEqual([]);
+      expect((await service.getPlayer('p1'))?.currentQueues).toEqual(['q2', 'q3']);
+      expect(inDatabase('p1')?.currentQueues).toEqual(['q2', 'q3']);
+    });
+
+    it('keeps memory and database in step when one of several concurrent changes fails', async () => {
+      await service.getOrCreatePlayer('p1', 'alice');
+      PlayerModel.updateOne.mockClear();
+      const error = new Error('database unavailable');
+      PlayerModel.updateOne.mockRejectedValueOnce(error);
+
+      const results = await Promise.allSettled([
+        service.addPlayerToQueue('p1', 'q1'),
+        service.addPlayerToQueue('p1', 'q2'),
+        service.addPlayerToQueue('p1', 'q3'),
+      ]);
+
+      expect(results.map((result) => result.status)).toEqual(['rejected', 'fulfilled', 'fulfilled']);
+      expect((await service.getPlayer('p1'))?.currentQueues).toEqual(['q2', 'q3']);
+      expect(inDatabase('p1')?.currentQueues).toEqual(['q2', 'q3']);
     });
 
     it('throws for an unknown player', async () => {
@@ -243,6 +330,20 @@ describe('PlayerService', () => {
       expect(q2).not.toHaveBeenCalled();
       expect(inDatabase('p1')?.currentMatch).toBe('m1');
     });
+
+    it('rejects when a write fails and leaves that player as they were, in memory and in the database', async () => {
+      seedDatabase('p1', { currentQueues: ['q1'] });
+      seedDatabase('p2', { currentQueues: ['q1', 'q2'] });
+      const error = new Error('database unavailable');
+      PlayerModel.updateOne.mockResolvedValueOnce({}).mockRejectedValueOnce(error);
+
+      await expect(service.onPlayersFoundMatch(['p1', 'p2'], 'm1')).rejects.toBe(error);
+
+      // p2, whose write failed, is still waiting in both queues and in no match.
+      expect(service.isPlayerInMatch('p2')).toBe(false);
+      expect(service.getPlayersInQueue('q2')).toEqual(['p2']);
+      expect(inDatabase('p2')).toMatchObject({ currentQueues: ['q1', 'q2'], currentMatch: null });
+    });
   });
 
   describe('setPlayerMatch / isPlayerInMatch', () => {
@@ -296,15 +397,14 @@ describe('PlayerService', () => {
       expect(service.isPlayerInMatch('p1')).toBe(true);
     });
 
-    // Current behaviour: the cached player is changed before the write, so a failed write leaves the two apart.
-    it('rejects when the write fails, but has already changed the cached player', async () => {
+    it('rejects when the write fails, and leaves the cached player as it is in the database', async () => {
       await service.getOrCreatePlayer('p1', 'alice');
       const error = new Error('database unavailable');
       PlayerModel.updateOne.mockRejectedValueOnce(error);
 
       await expect(service.setPlayerMatch('p1', 'm1')).rejects.toBe(error);
 
-      expect(service.isPlayerInMatch('p1')).toBe(true);
+      expect(service.isPlayerInMatch('p1')).toBe(false);
       expect(inDatabase('p1')?.currentMatch).toBeNull();
     });
   });
@@ -349,6 +449,41 @@ describe('PlayerService', () => {
       PlayerModel.updateOne.mockRejectedValueOnce(error);
 
       await expect(service.clearPlayerMatch('p1', 'm1')).rejects.toBe(error);
+    });
+
+    it('keeps the player in the match, in memory and in the database, when the write fails', async () => {
+      seedDatabase('p1', { currentMatch: 'm1' });
+      PlayerModel.updateOne.mockRejectedValueOnce(new Error('database unavailable'));
+
+      await expect(service.clearPlayerMatch('p1', 'm1')).rejects.toThrow('database unavailable');
+
+      expect(service.isPlayerInMatch('p1')).toBe(true);
+      expect(inDatabase('p1')?.currentMatch).toBe('m1');
+    });
+  });
+
+  describe('forgetPlayerMatch', () => {
+    it('releases a cached player from exactly that match without writing; the next write stores it', async () => {
+      seedDatabase('p1', { currentMatch: 'm1' });
+      await service.getPlayer('p1');
+
+      expect(service.forgetPlayerMatch('p1', 'm2')).toBe(false);
+      expect(service.isPlayerInMatch('p1')).toBe(true);
+      expect(service.forgetPlayerMatch('p1', 'm1')).toBe(true);
+
+      expect(service.isPlayerInMatch('p1')).toBe(false);
+      expect(PlayerModel.updateOne).not.toHaveBeenCalled();
+      expect(inDatabase('p1')?.currentMatch).toBe('m1');
+
+      await service.addPlayerToQueue('p1', 'q1');
+      expect(inDatabase('p1')).toMatchObject({ currentQueues: ['q1'], currentMatch: null });
+    });
+
+    it('does nothing for a player it has not loaded', () => {
+      seedDatabase('p1', { currentMatch: 'm1' });
+
+      expect(service.forgetPlayerMatch('p1', 'm1')).toBe(false);
+      expect(service.forgetPlayerMatch('nobody', 'm1')).toBe(false);
     });
   });
 

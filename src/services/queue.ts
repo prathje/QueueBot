@@ -643,6 +643,8 @@ export class Queue {
         await this.playerService.clearPlayerMatch(playerId, match.id);
       } catch (clearError) {
         console.error(`Error releasing player ${playerId} from match ${match.id}:`, clearError);
+        // The match does not exist whatever the database says: do not keep the player locked in it.
+        this.playerService.forgetPlayerMatch(playerId, match.id);
       }
     }
 
