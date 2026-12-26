@@ -431,10 +431,26 @@ export class QueueBot {
       }
     } catch (error) {
       console.error('Error handling slash command:', error);
-      await interaction.reply({
-        content: 'An error occurred while executing the command.',
-        ephemeral: true,
-      });
+      await this.answerFailedCommand(interaction);
+    }
+  }
+
+  /**
+   * Tells the user that their command failed. Never throws: the command may already have been answered or deferred
+   * when it failed (a second reply() throws), and the interaction may be gone altogether.
+   */
+  private async answerFailedCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+    const content = 'An error occurred while executing the command.';
+    try {
+      if (interaction.replied) {
+        await interaction.followUp({ content, ephemeral: true });
+      } else if (interaction.deferred) {
+        await interaction.editReply({ content });
+      } else {
+        await interaction.reply({ content, ephemeral: true });
+      }
+    } catch (replyError) {
+      console.error('Could not tell the user that the slash command failed:', replyError);
     }
   }
 

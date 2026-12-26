@@ -1,4 +1,4 @@
-import { EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
+import { EmulatedCommandInteraction, EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
 import { CLOSE_DELAY_MS, MESSAGE_UPDATE_MS, RunningMatch, fields, joinQueue, startMatch, vote } from './helpers';
 
 const FOUR = ['alice', 'bob', 'carol', 'dave'];
@@ -62,6 +62,62 @@ describe('slash commands', () => {
     const reply = await admin.slash('queue_disable', { in: queue });
 
     expect(reply.content).toBe('Queue **Duel 2v2** has been disabled. All players have been removed.');
+  });
+
+  describe('when a command fails', () => {
+    const FAILED = 'An error occurred while executing the command.';
+
+    it('tells the admin so', async () => {
+      await joinQueue(queue, [world.player('alice')]);
+      world.db.failNext('Player.updateOne');
+
+      const reply = await admin.slash('queue_disable', { in: queue });
+
+      expect(reply.content).toBe(FAILED);
+      expect(reply.ephemeral).toBe(true);
+    });
+
+    // The error answer used to be a second reply(), which throws for an interaction that was already answered or
+    // deferred - an unhandled rejection of the event listener, on top of the original failure.
+    /** Runs /queue_enable with a queue whose enable() does `before` with the interaction and then fails. */
+    async function failAfter(before: (interaction: EmulatedCommandInteraction) => Promise<unknown>) {
+      const interaction = new EmulatedCommandInteraction(world.discord, admin.user, queue, 'queue_enable', {});
+      const target = world.bot!.getGamemodes()[0].getQueueByChannelId(queue.id)!;
+      jest.spyOn(target, 'enable').mockImplementationOnce(async () => {
+        await before(interaction);
+        throw new Error('failed after the answer');
+      });
+      return world.interact(interaction);
+    }
+
+    it('says so in a follow-up when the command had already been answered', async () => {
+      const reply = await failAfter((interaction) => interaction.reply({ content: 'Working on it', ephemeral: true }));
+
+      expect(reply.errors).toEqual([]);
+      expect(reply.content).toBe('Working on it');
+      expect(reply.followUps.map((message) => message.content)).toEqual([FAILED]);
+    });
+
+    it('says so in place of the "thinking..." when the command had been deferred', async () => {
+      const reply = await failAfter((interaction) => interaction.deferReply({ ephemeral: true }));
+
+      expect(reply.errors).toEqual([]);
+      expect(reply.thinking).toBe(false);
+      expect(reply.content).toBe(FAILED);
+      expect(reply.ephemeral).toBe(true);
+    });
+
+    it('does not throw when Discord does not take the error answer either', async () => {
+      await joinQueue(queue, [world.player('alice')]);
+      world.db.failNext('Player.updateOne');
+      world.discord.failNext('interaction.reply');
+
+      const reply = await admin.trySlash('queue_disable', { in: queue });
+
+      expect(reply.errors).toEqual([]);
+      expect(reply.acknowledged).toBe(false);
+      expect(world.logs.error.join('\n')).toContain('Could not tell the user that the slash command failed');
+    });
   });
 
   describe('export', () => {
