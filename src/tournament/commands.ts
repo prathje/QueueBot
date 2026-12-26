@@ -24,6 +24,7 @@ import {
   EventBody,
   EventId,
   GameScore,
+  GameWinner,
   NoShowKind,
   PairedEncounter,
   PlayerId,
@@ -71,16 +72,24 @@ const ORGANISER_ONLY = reject('notAllowed', 'only the council or the bot can do 
 const sameScore = (a: GameScore | undefined, b: GameScore | undefined): boolean =>
   (a === undefined && b === undefined) || (a !== undefined && b !== undefined && a.a === b.a && a.b === b.b);
 
-function checkScore(score: GameScore | undefined, winner: Side, draw: boolean): CommandResult | null {
+function checkScore(score: GameScore | undefined, winner: GameWinner, draw: boolean): CommandResult | null {
   if (score === undefined) return null;
   const valid = (value: unknown): boolean => typeof value === 'number' && Number.isInteger(value) && value >= 0;
   if (!valid(score.a) || !valid(score.b)) return reject('invalidInput', 'scores must be whole numbers from 0');
   if (score.a === score.b) {
     return draw ? null : reject('scoreContradictsWinner', 'a level score needs the draw-at-time-limit flag');
   }
+  if (winner === 'draw') return reject('scoreContradictsWinner', 'a drawn game has a level score');
   if (score.a > score.b !== (winner === 'A')) {
     return reject('scoreContradictsWinner', 'the winner has the lower score');
   }
+  return null;
+}
+
+/** A game can only be drawn where the settings allow it, and never in the final: a final needs a winner. */
+function checkDraw(encounter: EncounterState, settings: TournamentSettings): CommandResult | null {
+  if (encounter.kind === 'final') return reject('drawNotAllowed', 'a game of the final cannot be drawn');
+  if (!settings.allowDraws) return reject('drawNotAllowed', 'draws are not allowed (setting allowDraws)');
   return null;
 }
 
@@ -231,8 +240,11 @@ export interface ReportGameInput {
   encounterId: EncounterId;
   /** 1-based game within the encounter. */
   gameNumber: number;
-  /** May only be left out for a draw at the time limit under the 'higherSeed' rule. */
-  winner?: Side;
+  /**
+   * 'draw' needs the `allowDraws` setting and is never possible in the final. May only be left out for a draw at
+   * the time limit under the 'higherSeed' rule.
+   */
+  winner?: GameWinner;
   /** Caps of team A and team B. */
   score?: GameScore;
   /** The game was level at the time limit (and `winner` is who won the overtime, if one was played). */
@@ -257,15 +269,18 @@ export function reportGame(state: TournamentState, input: ReportGameInput, ctx: 
   const settings = started?.settings ?? gameSettings(state, encounter);
 
   let winner = input.winner;
-  if (winner !== 'A' && winner !== 'B') {
-    if (winner !== undefined) return reject('invalidInput', "the winner must be 'A' or 'B'");
+  if (winner === 'draw') {
+    const refused = checkDraw(encounter, settings);
+    if (refused) return refused;
+  } else if (winner !== 'A' && winner !== 'B') {
+    if (winner !== undefined) return reject('invalidInput', "the winner must be 'A', 'B' or 'draw'");
     if (!input.drawAtTimeLimit || settings.drawRule !== 'higherSeed') {
       return reject('winnerRequired', 'a report must name the winner (overtime is played outside)');
     }
     const seedOf = (id: TeamId): number => state.teams.find((team) => team.id === id)?.seed ?? 0;
     winner = seedOf(encounter.teamA) < seedOf(encounter.teamB) ? 'A' : 'B';
   }
-  const scoreError = checkScore(input.score, winner, input.drawAtTimeLimit === true);
+  const scoreError = checkScore(input.score, winner, input.drawAtTimeLimit === true || winner === 'draw');
   if (scoreError) return scoreError;
 
   if (started?.result) {
@@ -421,7 +436,7 @@ export function forfeitEncounter(
 /** Corrects the result of a game that was reported, however long ago. Standings and later pairings follow. */
 export function overrideGame(
   state: TournamentState,
-  input: { encounterId: EncounterId; gameNumber: number; winner: Side; score?: GameScore; reason?: string },
+  input: { encounterId: EncounterId; gameNumber: number; winner: GameWinner; score?: GameScore; reason?: string },
   ctx: CommandContext,
 ): CommandResult {
   if (!isCouncil(ctx)) return COUNCIL_ONLY;
@@ -429,8 +444,14 @@ export function overrideGame(
   if (!encounter) return reject('unknownEncounter', `unknown encounter ${input.encounterId}`);
   const current = encounter.games[input.gameNumber - 1]?.result;
   if (!current) return reject('gameNotReported', `game ${input.gameNumber} has no result to override`);
-  if (input.winner !== 'A' && input.winner !== 'B') return reject('invalidInput', "the winner must be 'A' or 'B'");
-  const scoreError = checkScore(input.score, input.winner, false);
+  if (input.winner === 'draw') {
+    const game = encounter.games[input.gameNumber - 1];
+    const refused = checkDraw(encounter, game.settings ?? gameSettings(state, encounter));
+    if (refused) return refused;
+  } else if (input.winner !== 'A' && input.winner !== 'B') {
+    return reject('invalidInput', "the winner must be 'A', 'B' or 'draw'");
+  }
+  const scoreError = checkScore(input.score, input.winner, input.winner === 'draw');
   if (scoreError) return scoreError;
   if (current.winner === input.winner && sameScore(current.score, input.score)) return NOTHING;
   return emit(state, ctx, {

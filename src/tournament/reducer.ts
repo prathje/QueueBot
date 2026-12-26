@@ -57,6 +57,28 @@ function emptyDraft(config: TournamentConfig): Draft {
   };
 }
 
+/**
+ * A copy of the state that reduce() may change without touching the original. Only what reduce() changes in
+ * place is copied (teams, encounters, games and the lists); everything else is shared with the original, which is
+ * safe because neither is ever modified: reduce() replaces those parts instead.
+ */
+function copyForChange(state: Draft): Draft {
+  const encounters: Draft['encounters'] = {};
+  for (const [id, encounter] of Object.entries(state.encounters)) {
+    encounters[id] = { ...encounter, games: encounter.games.map((game) => ({ ...game })) };
+  }
+  return {
+    ...state,
+    teams: state.teams.map((team) => ({ ...team, players: [...team.players], formerPlayers: [...team.formerPlayers] })),
+    standby: [...state.standby],
+    rounds: [...state.rounds],
+    encounters,
+    noShows: [...state.noShows],
+    reverted: [...state.reverted],
+    skipped: [...state.skipped],
+  };
+}
+
 /** A tournament without events: nothing but its configuration. */
 export function createTournament(config: TournamentConfig): TournamentState {
   return { ...emptyDraft(config), events: [] };
@@ -411,7 +433,7 @@ export function applyEvent(state: TournamentState, event: TournamentEvent): Appl
     return { ok: true, state: replay(state.config, events) };
   }
   const { events, ...rest } = state;
-  const draft: Draft = structuredClone(rest);
+  const draft = copyForChange(rest);
   const error = reduce(draft, event);
   if (error) return { ok: false, error };
   return { ok: true, state: { ...draft, events: [...events, structuredClone(event)] } };

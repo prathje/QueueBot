@@ -11,8 +11,10 @@ export interface EncounterResult {
   teamA: TeamId;
   /** null: a bye for teamA. */
   teamB: TeamId | null;
-  /** null: nobody won (both forfeited). */
+  /** null: nobody won (both forfeited, or drawn). */
   winner: Side | null;
+  /** The encounter ended level: half a point for both. */
+  drawn?: boolean;
   /** Games won by each side, as far as games were played. */
   gamesA: number;
   gamesB: number;
@@ -38,9 +40,10 @@ export interface StandingRow {
   /** Encounters with a result, byes included. */
   played: number;
   wins: number;
+  draws: number;
   losses: number;
   byes: number;
-  /** Encounter wins; a bye is a win. */
+  /** Encounter wins; a bye is a win, a drawn encounter half a win. */
   points: number;
   /** Sum of the points of the opponents met. Only used as a tiebreaker in Swiss. */
   buchholz: number;
@@ -70,11 +73,11 @@ export interface RankingExplanation {
 /**
  * The table of the main stage.
  *
- * Order: points (encounter wins, a bye counts as one), head-to-head among the tied teams, Buchholz (Swiss only),
+ * Order: points (encounter wins, a bye counts as one, a drawn encounter as half), head-to-head among the tied teams, Buchholz (Swiss only),
  * game difference, score difference, seed. Withdrawn teams are listed below all active teams.
  *
  * Head-to-head is only used when it can be fair: every pair of the tied teams must have met. The teams are then
- * ordered by their wins against each other; those that are still level go on to the next tiebreaker.
+ * ordered by their wins (draws count half) against each other; those that are still level go on to the next tiebreaker.
  *
  * Forfeits: the opponent gets the win; games that were played before still count for the game and score
  * difference. A double forfeit is a loss for both.
@@ -95,6 +98,7 @@ export function computeStandings(input: StandingsInput): StandingRow[] {
       withdrawn: team.withdrawn,
       played: 0,
       wins: 0,
+      draws: 0,
       losses: 0,
       byes: 0,
       points: 0,
@@ -129,9 +133,11 @@ export function computeStandings(input: StandingsInput): StandingRow[] {
     if (!b) continue;
 
     let winner = result.winner;
+    let drawn = result.drawn === true && winner === null;
     let countGames = true;
     if (input.format === 'roundRobin' && a.withdrawn !== b.withdrawn) {
       winner = a.withdrawn ? 'B' : 'A';
+      drawn = false;
       countGames = false;
     }
 
@@ -147,6 +153,15 @@ export function computeStandings(input: StandingsInput): StandingRow[] {
       b.points++;
       a.losses++;
       beat.set(metKey(b.teamId, a.teamId), (beat.get(metKey(b.teamId, a.teamId)) ?? 0) + 1);
+    } else if (drawn) {
+      for (const [row, other] of [
+        [a, b],
+        [b, a],
+      ]) {
+        row.draws++;
+        row.points += 0.5;
+        beat.set(metKey(row.teamId, other.teamId), (beat.get(metKey(row.teamId, other.teamId)) ?? 0) + 0.5);
+      }
     } else {
       a.losses++;
       b.losses++;

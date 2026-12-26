@@ -176,6 +176,35 @@ describe('computeStandings', () => {
     ]);
   });
 
+  it('gives half a point each for a drawn encounter, also head-to-head', () => {
+    const draw: EncounterResult = {
+      teamA: 'T2',
+      teamB: 'T1',
+      winner: null,
+      drawn: true,
+      gamesA: 0,
+      gamesB: 0,
+      scoreA: 4,
+      scoreB: 4,
+    };
+    const rows = computeStandings({
+      format: 'roundRobin',
+      teams: teams(4),
+      results: [draw, win('T3', 'T4'), win('T1', 'T3'), win('T4', 'T2')],
+    });
+    // T1 1.5; T3 and T4 1 each, T3 won their encounter; T2 0.5.
+    expect(rows.map((row) => [row.teamId, row.points, row.draws])).toEqual([
+      ['T1', 1.5, 1],
+      ['T3', 1, 0],
+      ['T4', 1, 0],
+      ['T2', 0.5, 1],
+    ]);
+    expect(rows[2].decidedBy).toBe('headToHead');
+    // Two teams that only drew against each other are level head-to-head and go on to the next tiebreaker.
+    const level = computeStandings({ format: 'roundRobin', teams: teams(2), results: [draw] });
+    expect(explainRanking(level, 'T1', 'T2')).toMatchObject({ higher: 'T1', criterion: 'seed' });
+  });
+
   it('lists withdrawn teams last', () => {
     const rows = computeStandings({
       format: 'swiss',

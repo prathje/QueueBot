@@ -20,6 +20,8 @@ export type Format = 'roundRobin' | 'swiss';
 export type Stage = 'main' | 'final';
 export type EncounterKind = 'regular' | 'final';
 export type Side = 'A' | 'B';
+/** Result of one game. 'draw' is only possible where the `allowDraws` setting is on. */
+export type GameWinner = Side | 'draw';
 /**
  * What happens when a game ends level at the time limit.
  * - 'overtime': sudden death / overtime is played outside the core, a report must name a winner.
@@ -54,6 +56,13 @@ export interface TournamentSettings {
   rated: boolean;
   readyTimeoutSeconds: number;
   drawRule: DrawRule;
+  /**
+   * Whether a game may be reported as a draw. Off by default: sudden death is part of the game, so a game always
+   * has a winner. When on, a drawn game is half a game for each side: a best-of-N goes to the team with more than
+   * N/2 game points, and is itself drawn when both are level after all N games; a drawn encounter is half a point
+   * for both teams in the standings. Games of the final can never be drawn.
+   */
+  allowDraws: boolean;
   /** Open bag for settings the core does not interpret. Merged key by key through the levels. */
   extra: Record<string, unknown>;
 }
@@ -174,7 +183,7 @@ export interface GameScore {
 }
 
 export interface GameResult {
-  winner: Side;
+  winner: GameWinner;
   score?: GameScore;
   drawAtTimeLimit?: boolean;
   reportedAt: Timestamp;
@@ -318,7 +327,7 @@ export type EventBody =
       type: 'gameReported';
       encounterId: EncounterId;
       gameNumber: number;
-      winner: Side;
+      winner: GameWinner;
       score?: GameScore;
       drawAtTimeLimit?: boolean;
     }
@@ -326,7 +335,7 @@ export type EventBody =
       type: 'gameOverridden';
       encounterId: EncounterId;
       gameNumber: number;
-      winner: Side;
+      winner: GameWinner;
       score?: GameScore;
       reason?: string;
     }
@@ -381,6 +390,7 @@ export type ErrorCode =
   | 'gameNotReported'
   | 'conflictingResult'
   | 'winnerRequired'
+  | 'drawNotAllowed'
   | 'scoreContradictsWinner'
   | 'alreadyWithdrawn'
   | 'notWithdrawn'

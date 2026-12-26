@@ -24,6 +24,7 @@ export const DEFAULT_SETTINGS: TournamentSettings = {
   rated: true,
   readyTimeoutSeconds: 180,
   drawRule: 'overtime',
+  allowDraws: false,
   extra: {},
 };
 
@@ -155,6 +156,7 @@ export function validateSettingsPatch(patch: SettingsPatch): string[] {
       case 'autoMoveVoice':
       case 'autoEnrollVoters':
       case 'rated':
+      case 'allowDraws':
         if (typeof value !== 'boolean') issues.push(`${key} must be true or false`);
         break;
       case 'extra':

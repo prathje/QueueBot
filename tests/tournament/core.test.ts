@@ -836,3 +836,102 @@ describe('getSchedule', () => {
     expect(schedule).toMatchObject({ format: 'swiss', rounds: 6, estimatedEnd: T0 + 148 * MINUTE });
   });
 });
+
+describe('drawn games (allowDraws)', () => {
+  const draws = { base: { allowDraws: true } };
+  const reportDraw = (state: TournamentState, encounterId: string, gameNumber: number) =>
+    run(state, reportGame(state, { encounterId, gameNumber, winner: 'draw' }, system()));
+
+  it('are refused unless the setting is on, and always in the final', () => {
+    const off = adv(started(4));
+    expect(errorCode(reportGame(off, { encounterId: 'weekly:r1m1', gameNumber: 1, winner: 'draw' }, system()))).toBe(
+      'drawNotAllowed',
+    );
+
+    let state = started(4, draws);
+    for (let round = 1; round <= 3; round++) state = playRound(adv(state), round, ['A', 'A']);
+    state = adv(state);
+    expect(errorCode(reportGame(state, { encounterId: 'weekly:final', gameNumber: 1, winner: 'draw' }, system()))).toBe(
+      'drawNotAllowed',
+    );
+    state = report(state, 'weekly:final', 1, 'A');
+    expect(
+      errorCode(overrideGame(state, { encounterId: 'weekly:final', gameNumber: 1, winner: 'draw' }, council())),
+    ).toBe('drawNotAllowed');
+  });
+
+  it('make a drawn best-of-1 half a win for both teams', () => {
+    let state = adv(started(4, draws));
+    expect(
+      errorCode(
+        reportGame(
+          state,
+          { encounterId: 'weekly:r1m1', gameNumber: 1, winner: 'draw', score: { a: 3, b: 2 } },
+          system(),
+        ),
+      ),
+    ).toBe('scoreContradictsWinner');
+    state = run(
+      state,
+      reportGame(state, { encounterId: 'weekly:r1m1', gameNumber: 1, winner: 'draw', score: { a: 3, b: 3 } }, system()),
+    );
+    expect(encounterOutcome(state.encounters['weekly:r1m1'])).toMatchObject({
+      decided: true,
+      drawn: true,
+      winner: null,
+      by: 'games',
+      gamesDrawn: 1,
+    });
+    // The same draw again is a no-op, a winner now is a conflict.
+    expect(reportGame(state, { encounterId: 'weekly:r1m1', gameNumber: 1, winner: 'draw' }, system())).toEqual({
+      ok: true,
+      events: [],
+    });
+    expect(errorCode(reportGame(state, { encounterId: 'weekly:r1m1', gameNumber: 1, winner: 'A' }, system()))).toBe(
+      'conflictingResult',
+    );
+
+    state = report(state, 'weekly:r1m2', 1, 'A');
+    // T2 won, T1 and T4 drew (T1 ahead on seed, they are level head-to-head), T3 lost.
+    expect(getStandings(state).map((row) => [row.teamId, row.points, row.wins, row.draws, row.losses])).toEqual([
+      ['T2', 1, 1, 0, 0],
+      ['T1', 0.5, 0, 1, 0],
+      ['T4', 0.5, 0, 1, 0],
+      ['T3', 0, 0, 0, 1],
+    ]);
+    // The round is complete: the tournament moves on.
+    state = adv(state);
+    expect(state.rounds).toHaveLength(2);
+  });
+
+  it('count half a game each in a best-of-3, which can end drawn', () => {
+    const start = adv(started(4, { base: { allowDraws: true, bestOf: 3, maxDurationMinutes: 300 } }));
+    const id = 'weekly:r1m1';
+
+    // Win + draw is 1.5 of 3: not decided yet. Another draw makes it 2:1.
+    let state = reportDraw(report(start, id, 1, 'A'), id, 2);
+    expect(encounterOutcome(state.encounters[id]).decided).toBe(false);
+    state = reportDraw(state, id, 3);
+    expect(encounterOutcome(state.encounters[id])).toMatchObject({
+      decided: true,
+      winner: 'A',
+      gamesA: 1,
+      gamesDrawn: 2,
+    });
+
+    // One win each and a draw: level after all three games.
+    state = reportDraw(report(report(start, id, 1, 'A'), id, 2, 'B'), id, 3);
+    expect(encounterOutcome(state.encounters[id])).toMatchObject({ decided: true, drawn: true, winner: null });
+    expect(errorCode(reportGame(state, { encounterId: id, gameNumber: 4, winner: 'A' }, system()))).toBe(
+      'invalidGameNumber',
+    );
+
+    // Two wins decide it after two games, as always.
+    state = report(report(start, id, 1, 'B'), id, 2, 'B');
+    expect(encounterOutcome(state.encounters[id])).toMatchObject({ decided: true, winner: 'B' });
+
+    // The council can correct a game to a draw: 2:0 becomes 1.5:0.5 with one game to play.
+    state = run(state, overrideGame(state, { encounterId: id, gameNumber: 2, winner: 'draw' }, council()));
+    expect(encounterOutcome(state.encounters[id])).toMatchObject({ decided: false, gamesB: 1, gamesDrawn: 1 });
+  });
+});

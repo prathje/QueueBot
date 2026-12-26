@@ -85,6 +85,7 @@ function toResult(encounter: EncounterState): EncounterResult | null {
     teamA: encounter.teamA,
     teamB: encounter.teamB,
     winner: outcome.winner,
+    drawn: outcome.drawn,
     gamesA: outcome.gamesA,
     gamesB: outcome.gamesB,
     scoreA: outcome.scoreA,

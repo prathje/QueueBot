@@ -1,4 +1,4 @@
-import { encounterOutcome } from './encounter';
+import { EncounterOutcome, encounterOutcome } from './encounter';
 import { activeEncounters, formatOf, getPhase, getStandings, totalRounds } from './queries';
 import { getSchedule } from './schedule';
 import { Criterion, explainRanking } from './standings';
@@ -146,6 +146,7 @@ export function formatStandings(state: TournamentState, options: FormatOptions =
   if (rows.length === 0) return chunkLines(['No teams yet.'], options);
   const showScore = rows.some((row) => row.scoreFor !== 0 || row.scoreAgainst !== 0);
   const showBuchholz = formatOf(state) === 'swiss';
+  const showDraws = rows.some((row) => row.draws > 0);
   const names = rows.map((row) => nameOf(row.teamId) + (row.withdrawn ? ' (out)' : ''));
   const nameColumn = Math.max(4, ...names.map(width));
 
@@ -163,7 +164,7 @@ export function formatStandings(state: TournamentState, options: FormatOptions =
       padStart(cells.rank, 2),
       padEnd(cells.name, nameColumn),
       padStart(cells.pts, 3),
-      padStart(cells.wl, 5),
+      padStart(cells.wl, showDraws ? 7 : 5),
       padStart(cells.games, 5),
       ...(showScore ? [padStart(cells.score, 5)] : []),
       ...(showBuchholz ? [padStart(cells.bh, 3)] : []),
@@ -176,7 +177,7 @@ export function formatStandings(state: TournamentState, options: FormatOptions =
     rank: '#',
     name: 'Team',
     pts: 'Pts',
-    wl: 'W-L',
+    wl: showDraws ? 'W-D-L' : 'W-L',
     games: 'Games',
     score: 'Score',
     bh: 'BH',
@@ -187,7 +188,7 @@ export function formatStandings(state: TournamentState, options: FormatOptions =
       rank: String(row.rank),
       name: names[index],
       pts: String(row.points),
-      wl: `${row.wins}-${row.losses}`,
+      wl: showDraws ? `${row.wins}-${row.draws}-${row.losses}` : `${row.wins}-${row.losses}`,
       games: signed(row.gameDiff),
       score: signed(row.scoreDiff),
       bh: String(row.buchholz),
@@ -209,18 +210,26 @@ export function formatRankingReason(state: TournamentState, a: TeamId, b: TeamId
   return `${nameOf(reason.higher)} ranks above ${nameOf(reason.lower)} on ${CRITERION_LONG[criterion]}: ${values}.`;
 }
 
+/** Game points of both sides, e.g. "2:1", or "1.5:0.5" when a game was drawn. */
+function gamePoints(outcome: EncounterOutcome): string {
+  const half = outcome.gamesDrawn / 2;
+  return `${outcome.gamesA + half}:${outcome.gamesB + half}`;
+}
+
 function encounterLine(encounter: EncounterState, nameOf: (id: TeamId | null) => string, nameColumn: number): string {
   if (encounter.teamB === null) return ` ${padEnd(nameOf(encounter.teamA), nameColumn)} bye`;
   const outcome = encounterOutcome(encounter);
   const scores = encounter.games
     .filter((game) => game.result?.score)
     .map((game) => `${game.result!.score!.a}:${game.result!.score!.b}`);
-  let result = `${outcome.gamesA}:${outcome.gamesB}`;
+  let result = gamePoints(outcome);
   let note = '';
   if (outcome.by === 'forfeit') {
     const by = encounter.forfeit!.by;
     result = by === 'both' ? '-:-' : by === 'A' ? '-:+' : '+:-';
     note = by === 'both' ? 'both forfeit' : `${nameOf(by === 'A' ? encounter.teamA : encounter.teamB)} forfeits`;
+  } else if (outcome.drawn) {
+    note = 'draw';
   } else if (!outcome.decided) {
     const playing = encounter.games.length > outcome.reportedGames;
     note = playing ? `game ${outcome.reportedGames + 1} running` : outcome.reportedGames > 0 ? 'in progress' : 'open';
@@ -277,7 +286,7 @@ export function formatCurrentEncounters(
     const bestOf = encounter.settings.bestOf;
     const game = bestOf > 1 ? `  game ${gameNumber} of ${bestOf}` : '';
     const outcome = encounterOutcome(encounter);
-    const standing = outcome.reportedGames > 0 ? `${outcome.gamesA}:${outcome.gamesB}` : 'v';
+    const standing = outcome.reportedGames > 0 ? gamePoints(outcome) : 'v';
     return `${padEnd(where, 8)} ${padEnd(nameOf(encounter.teamA), nameColumn)} ${padStart(standing, 3)} ${padEnd(nameOf(encounter.teamB), nameColumn)}${game}`.trimEnd();
   });
   return chunkLines(lines, options);
@@ -299,7 +308,8 @@ export function formatFinal(state: TournamentState, options: FormatOptions = {})
   ];
   encounter.games.forEach((game) => {
     if (!game.result) return;
-    const winner = nameOf(game.result.winner === 'A' ? encounter.teamA : encounter.teamB);
+    const winner =
+      game.result.winner === 'draw' ? 'draw' : nameOf(game.result.winner === 'A' ? encounter.teamA : encounter.teamB);
     const score = game.result.score ? ` ${game.result.score.a}:${game.result.score.b}` : '';
     lines.push(
       `  Game ${game.number}: ${winner}${score}${game.result.drawAtTimeLimit ? ' (after a draw at the time limit)' : ''}`,

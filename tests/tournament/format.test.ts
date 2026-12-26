@@ -163,6 +163,19 @@ describe('tables', () => {
     expect(first).toMatch(/^ 1  Team \d    1    1-0     \+1    0$/);
   });
 
+  it('shows drawn games and a W-D-L column once there is a draw', () => {
+    let state = adv(started(4, { base: { allowDraws: true } }));
+    state = run(
+      state,
+      reportGame(state, { encounterId: 'weekly:r1m1', gameNumber: 1, winner: 'draw', score: { a: 5, b: 5 } }, system()),
+    );
+    expect(body(formatRounds(state)[0])[1]).toBe('   Team 1 0.5:0.5  Team 4 (5:5; draw)');
+    expect(body(formatStandings(state)[0]).slice(0, 2)).toEqual([
+      ' #  Team    Pts    W-D-L  Games  Score  by',
+      ' 1  Team 1  0.5    0-1-0      0      0',
+    ]);
+  });
+
   it('shows what is running now', () => {
     const state = sample();
     expect(formatCurrentEncounters(state, T0)).toEqual(['```\nRound 1  Team 2   v Team 3\n```']);
