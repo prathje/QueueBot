@@ -13,7 +13,7 @@ export const DEFAULT_MAX_LENGTH = 1900;
 const DEFAULT_NAME_WIDTH = 20;
 
 export interface FormatOptions {
-  /** Longest chunk, code fences included. Default 1900 (Discord allows 2000 per message). */
+  /** Longest chunk, code fences included. Default 1900 (Discord allows 2000 per message). At least 9. */
   maxLength?: number;
   /** Team names are cut to this many characters. Default 20. */
   nameWidth?: number;
@@ -29,40 +29,80 @@ function truncate(text: string, maxWidth: number): string {
   return list.length <= maxWidth ? text : `${list.slice(0, Math.max(1, maxWidth - 1)).join('')}…`;
 }
 
+const BACKTICKS = /[`\u02cb\uff40]/g;
+/** Line breaks, tabs and other control characters: they would break a table row. */
+const CONTROLS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+/** Characters that render as an empty box of some width: a name made of them would look like no name at all. */
+const BLANKS = /[\u115f\u1160\u2800\u3164\uffa0]/g;
+/**
+ * Characters without a width of their own: soft hyphen, joiners, zero-width spaces, direction marks, embeddings,
+ * overrides and isolates (which could turn a row around), variation selectors, tags.
+ */
+const INVISIBLES =
+  /[\u00ad\u034f\u061c\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\ufff9-\ufffb]|[\u{e0000}-\u{e0fff}]/gu;
+/** More than two combining marks on one character ("zalgo") tower over the rows above and below. */
+const STACKED_MARKS = /(\p{M}{2})\p{M}+/gu;
+
 /**
  * A name that is safe inside a code block: backticks (which could end the block) become apostrophes, line breaks
- * and invisible characters go, and it is cut to `maxWidth`. Inside a code block Discord renders neither markdown
- * nor mentions.
+ * become spaces, invisible and direction-changing characters and stacks of combining marks go, and it is cut to
+ * `maxWidth`. A name with nothing visible left is shown as "?". Inside a code block Discord renders neither
+ * markdown nor mentions.
  */
 export function plainName(name: string, maxWidth: number = DEFAULT_NAME_WIDTH): string {
-  const cleaned = name
-    .replace(/[`\u02cb\uff40]/g, "'")
-    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u2028-\u202f\u2060-\u2064\ufeff]/g, ' ')
+  const cleaned = String(name)
+    .replace(BACKTICKS, "'")
+    .replace(CONTROLS, ' ')
+    .replace(BLANKS, ' ')
+    .replace(INVISIBLES, '')
+    .replace(STACKED_MARKS, '$1')
     .replace(/\s+/g, ' ')
     .trim();
   return truncate(cleaned === '' ? '?' : cleaned, maxWidth);
 }
 
 /**
- * A name that is safe in normal message text: markdown is escaped and mentions (@everyone, <@id>, <#id>,
- * <@&id>) are broken up so that they neither render nor ping.
+ * A name that is safe in normal message text: markdown is escaped, mentions (@everyone, <@id>, <#id>, <@&id>)
+ * are broken up so that they neither render nor ping, and so is everything that Discord would turn into a link
+ * (a zero-width space after every dot and slash: "discord.gg/abc" stays readable but is not an invite).
  */
 export function inlineName(name: string, maxWidth: number = 64): string {
   return plainName(name, maxWidth)
     .replace(/[\\*_~|>#[\]()<:-]/g, (match) => `\\${match}`)
-    .replace(/@/g, '@\u200b');
+    .replace(/[@./]/g, (match) => `${match}\u200b`);
 }
+
+/** Cuts to at most `max` UTF-16 units without leaving half of a surrogate pair behind. */
+function cutTo(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const code = text.charCodeAt(max - 1);
+  return text.slice(0, code >= 0xd800 && code <= 0xdbff ? max - 1 : max);
+}
+
+/** The shortest chunk that still holds one character between its fences. */
+const MIN_CHUNK_LENGTH = 9;
 
 /**
  * Packs lines into code blocks of at most `maxLength` characters. `header` lines are repeated at the top of
- * every chunk. A line is never split; one that cannot fit even alone is cut at the end.
+ * every chunk. A line is never split; one that cannot fit even alone is cut at the end. Backticks in a line
+ * become apostrophes, so no line can close the block.
+ *
+ * With a very small `maxLength` something has to give: lines are cut, and a header that would take more than half
+ * of a chunk is left out. A `maxLength` below 9 (the fences and one character) is treated as 9.
  */
 export function chunkLines(lines: string[], options: FormatOptions & { header?: string[] } = {}): string[] {
-  const maxLength = options.maxLength ?? DEFAULT_MAX_LENGTH;
+  const wanted = options.maxLength ?? DEFAULT_MAX_LENGTH;
+  const maxLength = Number.isFinite(wanted) ? Math.max(MIN_CHUNK_LENGTH, Math.floor(wanted)) : DEFAULT_MAX_LENGTH;
   const fence = '```';
-  const header = options.header ?? [];
-  const overhead = fence.length * 2 + 2 + header.reduce((sum, line) => sum + line.length + 1, 0);
-  const room = Math.max(1, maxLength - overhead);
+  const available = maxLength - (fence.length * 2 + 2);
+  const clean = (line: string): string => line.replace(BACKTICKS, "'").replace(CONTROLS, ' ');
+  let header = (options.header ?? []).map((line) => cutTo(clean(line), available));
+  let headerLength = header.reduce((sum, line) => sum + line.length + 1, 0);
+  if (headerLength > available / 2) {
+    header = [];
+    headerLength = 0;
+  }
+  const room = available - headerLength;
   const chunks: string[] = [];
   let current: string[] = [];
   let used = 0;
@@ -73,7 +113,8 @@ export function chunkLines(lines: string[], options: FormatOptions & { header?: 
     used = 0;
   };
   for (const raw of lines) {
-    const line = raw.length > room ? raw.slice(0, room) : raw;
+    // An empty line would be fine in the middle of a block but not as its only content.
+    const line = cutTo(clean(raw), room) || ' ';
     const cost = line.length + (current.length > 0 ? 1 : 0);
     if (used + cost > room) flush();
     used += line.length + (current.length > 0 ? 1 : 0);

@@ -1342,7 +1342,7 @@ describe('the formatter', () => {
   });
 
   // Was an attack: bidi isolates, soft hyphens and blank look-alikes (U+3164, U+2800) survived in names.
-  it.failing('strips invisible and direction-changing characters from names (was an attack)', () => {
+  it('strips invisible and direction-changing characters from names (was an attack)', () => {
     expect(plainName('\u2067abc\u2066 \u2068d\u2069')).toBe('abc d');
     expect(plainName('a\u00adb\u034fc\u061cd\u180ee\ufe0ff')).toBe('abcdef');
     for (const blank of ['\u3164\u3164', '\u2800', '\u115f\u1160', '\uffa0', '\u{e0020}\u{e007f}']) {
@@ -1353,7 +1353,7 @@ describe('the formatter', () => {
   });
 
   // Was an attack: "discord.gg/abc" in a team name stayed a clickable invite in normal message text.
-  it.failing('breaks up links in normal text (was an attack)', () => {
+  it('breaks up links in normal text (was an attack)', () => {
     for (const name of ['discord.gg/abc', 'https://evil.example/x', 'www.evil.example']) {
       const text = inlineName(name);
       expect(text).not.toContain('discord.gg');
@@ -1363,12 +1363,12 @@ describe('the formatter', () => {
   });
 
   // Was an attack: chunkLines is public, and a line with ``` in it closed the code block.
-  it.failing('keeps backticks in any line from closing the block (was an attack)', () => {
+  it('keeps backticks in any line from closing the block (was an attack)', () => {
     for (const chunk of chunkLines(['a ``` b', '`'], { header: ['h ``` h'] })) expectIntactBlock(chunk, 1900);
   });
 
   // Was an attack: with a small maximum the repeated header alone pushed every chunk over it.
-  it.failing('never exceeds a small maximum length either (was an attack)', () => {
+  it('never exceeds a small maximum length either (was an attack)', () => {
     const state = hostileNames(8);
     for (const maxLength of [100, 60, 40, 20]) {
       for (const chunk of allTables(state, maxLength)) expectIntactBlock(chunk, maxLength);
@@ -1376,7 +1376,7 @@ describe('the formatter', () => {
   });
 
   // Was an attack: a line that had to be cut was cut in the middle of an emoji, leaving half a character.
-  it.failing('cuts an overlong line between characters (was an attack)', () => {
+  it('cuts an overlong line between characters (was an attack)', () => {
     for (let maxLength = 18; maxLength < 26; maxLength++) {
       const [chunk] = chunkLines([`${'x'.repeat(9)}${'😀'.repeat(10)}`], { maxLength });
       expect(chunk.length).toBeLessThanOrEqual(maxLength);

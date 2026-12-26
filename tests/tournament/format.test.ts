@@ -46,7 +46,8 @@ describe('names', () => {
     expect(plainName('```evil``` `x`')).toBe("'''evil''' 'x'");
     expect(plainName('line\nbreak\ttab')).toBe('line break tab');
     expect(plainName('   ')).toBe('?');
-    expect(plainName('a\u200bb\u202ec')).toBe('a b c');
+    // Zero-width and direction-changing characters go without a trace.
+    expect(plainName('a\u200bb\u202ec')).toBe('abc');
     expect(plainName('abcdefghijklmnopqrstuvwxyz', 10)).toBe('abcdefghi…');
     expect(Array.from(plainName('😀😀😀😀😀😀', 4))).toHaveLength(4);
   });
@@ -58,7 +59,8 @@ describe('names', () => {
     expect(inlineName('@everyone')).toBe('@\u200beveryone');
     expect(inlineName('<@123456>')).toBe('\\<@\u200b123456\\>');
     expect(inlineName('<@&99> <#42>')).toBe('\\<@\u200b&99\\> \\<\\#42\\>');
-    expect(inlineName('[x](http://a.b)')).toBe('\\[x\\]\\(http\\://a.b\\)');
+    // Nothing is left that Discord would turn into a link: a zero-width space follows every dot and slash.
+    expect(inlineName('[x](http://a.b)')).toBe('\\[x\\]\\(http\\:/\u200b/\u200ba.\u200bb\\)');
     expect(inlineName('`code`')).toBe("'code'");
   });
 });
