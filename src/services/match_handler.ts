@@ -18,6 +18,7 @@ import { IMatch, MatchState, TeamName, getTeamName, IMatchResult } from '../type
 import { Match } from '../models/Match';
 import { MatchResult } from '../models/MatchResult';
 import { PlayerService } from './players';
+import { evaluateVotes } from './match_votes';
 import { shuffled } from '../utils';
 import { Mutex } from '../utils/mutex';
 import { MessageUpdater } from '../utils/message_updater';
@@ -597,18 +598,13 @@ export class MatchHandler {
       return;
     }
 
-    const totalPlayers = this.match.players.length;
-    const majority = totalPlayers / 2.0; // we need more than half
+    const decision = evaluateVotes(this.match.votes, this.match.players.length);
 
-    const team1Votes = this.match.votes.team1.length;
-    const team2Votes = this.match.votes.team2.length;
-    const cancelVotes = this.match.votes.cancel.length;
-
-    if (cancelVotes > majority) {
+    if (decision === 'cancel') {
       await this.cancelMatch('Match cancelled by player vote');
-    } else if (team1Votes > majority) {
+    } else if (decision === 'team1') {
       await this.completeMatch(1);
-    } else if (team2Votes > majority) {
+    } else if (decision === 'team2') {
       await this.completeMatch(2);
     } else {
       await this.updateMatch();
