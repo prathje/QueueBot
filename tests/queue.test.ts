@@ -14,6 +14,7 @@ import {
   createFakeCategory,
   createFakeClient,
   createFakeGuild,
+  failAlways,
   failOnce,
   flushPromises,
   silenceConsole,
@@ -223,6 +224,179 @@ describe('Queue', () => {
       expect(t.queue.getActiveMatches()).toEqual([]);
       expect(playerService.get('p1')?.currentMatch).toBeNull();
       expect(playerService.get('p2')?.currentMatch).toBeNull();
+    });
+
+    describe('telling the players', () => {
+      const failureDms = (t: Awaited<ReturnType<typeof setup>>, userId: string) =>
+        t.client
+          .getUser(userId)
+          .sentMessages.map((message) => message.payload.content as string)
+          .filter((content) => content.includes('could not be created'));
+
+      it('sends every player a DM asking them to rejoin', async () => {
+        const t = await setup();
+        await t.join('p1');
+        mockProcessQueue.mockResolvedValueOnce(createMatch(['p1', 'p2']));
+        failOnce(t.guild.channels.create, new Error('Maximum number of channels reached'));
+
+        await t.join('p2');
+
+        for (const id of ['p1', 'p2']) {
+          expect(failureDms(t, id)).toHaveLength(1);
+          expect(failureDms(t, id)[0]).toContain('Test Queue');
+          expect(failureDms(t, id)[0]).toContain('rejoin');
+        }
+      });
+
+      it('does not put the players back into the queue', async () => {
+        const t = await setup();
+        await t.join('p1');
+        mockProcessQueue.mockResolvedValueOnce(createMatch(['p1', 'p2']));
+        failOnce(t.guild.channels.create, new Error('Maximum number of channels reached'));
+
+        await t.join('p2');
+        await advanceTime(60 * 60 * 1000);
+
+        expect(playerService.getPlayersInQueue(QUEUE_ID)).toEqual([]);
+        expect(playerService.addPlayerToQueue).toHaveBeenCalledTimes(2);
+        expect(mockProcessQueue).toHaveBeenCalledTimes(2);
+      });
+
+      it('still rolls back and tells the others when a player cannot be DMed', async () => {
+        const t = await setup();
+        await t.join('p1');
+        mockProcessQueue.mockResolvedValueOnce(createMatch(['p1', 'p2']));
+        failOnce(t.guild.channels.create, new Error('Missing Permissions'));
+        failAlways(t.client.getUser('p1').send, new Error('Cannot send messages to this user'));
+
+        await t.join('p2');
+
+        expect(failureDms(t, 'p2')).toHaveLength(1);
+        expect(t.queue.getActiveMatches()).toEqual([]);
+        for (const id of ['p1', 'p2']) {
+          expect(playerService.get(id)).toMatchObject({ currentQueues: [], currentMatch: null });
+        }
+      });
+
+      it('still rolls back when no user can even be looked up', async () => {
+        const t = await setup();
+        await t.join('p1');
+        mockProcessQueue.mockResolvedValueOnce(createMatch(['p1', 'p2']));
+        failOnce(t.guild.channels.create, new Error('Missing Permissions'));
+        failAlways(t.client.users.fetch, new Error('Unknown User'));
+
+        await t.join('p2');
+        await advanceTime(MESSAGE_UPDATE_DELAY);
+
+        expect(playerService.get('p1')?.currentMatch).toBeNull();
+        expect(playerService.get('p2')?.currentMatch).toBeNull();
+        const lastEdit = t.queueMessage.edits[t.queueMessage.edits.length - 1];
+        expect(lastEdit.embeds[0].data.fields[0]).toMatchObject({ name: 'Players in Queue', value: '0/2' });
+      });
+
+      it('logs the failure clearly', async () => {
+        const t = await setup();
+        await t.join('p1');
+        const match = createMatch(['p1', 'p2']);
+        mockProcessQueue.mockResolvedValueOnce(match);
+        const error = failOnce(t.guild.channels.create, new Error('Maximum number of channels reached'));
+
+        await t.join('p2');
+
+        expect(console.error).toHaveBeenCalledWith(
+          expect.stringMatching(new RegExp(`MATCH CREATION FAILED.*${match.id}.*p1, p2`)),
+          error,
+        );
+      });
+
+      it('sends no such DM when the match is set up fine', async () => {
+        const t = await setup();
+        await t.join('p1');
+        mockProcessQueue.mockResolvedValueOnce(createMatch(['p1', 'p2']));
+
+        await t.join('p2');
+
+        expect(failureDms(t, 'p1')).toEqual([]);
+        expect(failureDms(t, 'p2')).toEqual([]);
+      });
+    });
+
+    describe('because marking the players as being in the match fails part-way', () => {
+      /** Marks the players before `failingId` like the real service, then fails (e.g. the database write). */
+      function failFoundMatchAt(failingId: string) {
+        playerService.onPlayersFoundMatch.mockImplementationOnce(async (discordIds: string[], matchId: string) => {
+          for (const discordId of discordIds) {
+            const player = playerService.get(discordId)!;
+            // Like the real service: the cached player is changed first, then the write fails.
+            player.currentQueues = [];
+            player.currentMatch = matchId;
+            if (discordId === failingId) throw new Error('database unavailable');
+          }
+        });
+      }
+
+      it('releases every player that was already marked and creates no match', async () => {
+        const t = await setup();
+        await t.join('p1');
+        const match = createMatch(['p1', 'p2']);
+        mockProcessQueue.mockResolvedValueOnce(match);
+        failFoundMatchAt('p2');
+
+        await t.join('p2');
+
+        for (const id of ['p1', 'p2']) {
+          expect(playerService.get(id)?.currentMatch).toBeNull();
+          expect(playerService.isPlayerInMatch(id)).toBe(false);
+          expect(playerService.clearPlayerMatch).toHaveBeenCalledWith(id, match.id);
+        }
+        expect(t.queue.getActiveMatches()).toEqual([]);
+        expect(t.matchChannels()).toHaveLength(0);
+        expect(MatchModel.fake.docs).toEqual([]);
+        expect(t.client.listenerCount('interactionCreate')).toBe(1);
+      });
+
+      it('tells the players it removed from the queue, not the one still waiting in it', async () => {
+        const t = await setup();
+        await t.join('p1');
+        mockProcessQueue.mockResolvedValueOnce(createMatch(['p1', 'p2']));
+        failFoundMatchAt('p1');
+
+        await t.join('p2');
+
+        const dms = (id: string) => t.client.getUser(id).sentMessages.map((message) => message.payload.content);
+        expect(dms('p1')).toEqual([expect.stringContaining('could not be created')]);
+        expect(playerService.get('p2')).toMatchObject({ currentQueues: [QUEUE_ID], currentMatch: null });
+        expect(dms('p2')).toEqual([]);
+      });
+
+      it('does not release a player who is in another match', async () => {
+        const t = await setup();
+        await t.join('p1');
+        mockProcessQueue.mockResolvedValueOnce(createMatch(['p1', 'p2', 'p3']));
+        playerService.seed('p3', { currentMatch: 'some-other-match' });
+        failFoundMatchAt('p2');
+        // p3 is never reached by the failing call.
+        await t.join('p2');
+
+        expect(playerService.get('p1')?.currentMatch).toBeNull();
+        expect(playerService.get('p3')?.currentMatch).toBe('some-other-match');
+      });
+
+      it('lets the players join and get a match afterwards', async () => {
+        const t = await setup();
+        await t.join('p1');
+        mockProcessQueue.mockResolvedValueOnce(createMatch(['p1', 'p2']));
+        failFoundMatchAt('p2');
+        await t.join('p2');
+
+        await t.join('p1');
+        const secondMatch = createMatch(['p1', 'p2']);
+        mockProcessQueue.mockResolvedValueOnce(secondMatch);
+        await t.join('p2');
+
+        expect(t.queue.getActiveMatches().map((handler) => handler.getId())).toEqual([secondMatch.id]);
+        expect(playerService.get('p1')?.currentMatch).toBe(secondMatch.id);
+      });
     });
   });
 });

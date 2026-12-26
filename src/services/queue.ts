@@ -538,32 +538,36 @@ export class Queue {
         if (match) {
           console.log(`Match created: ${match.id}`);
 
-          // queues get notified and the match gets saved in the db in here
-          await this.playerService.onPlayersFoundMatch(match.players, match.id);
-
-          const matchHandler = new MatchHandler({
-            client: this.client,
-            guild: this.guild,
-            category: this.category,
-            match,
-            resultsChannel: this.resultsChannel,
-            onPlayersJoinQueue: async (playerIds: string[], queueId: string) => {
-              // Callback to handle players joining queue (for autojoin)
-              if (queueId === this.config.id) {
-                const shuffledPlayerIds = shuffled(playerIds);
-                const result = await this.addPlayersToQueue(shuffledPlayerIds);
-                // Return true if any succeeded
-                return result.successful.length > 0;
-              }
-              return false;
-            },
-            onMatchClose: (matchId: string) => {
-              // Callback to handle match cleanup
-              this.removeMatch(matchId);
-            },
-            onMatchResult: this.onMatchResult,
-          });
+          // Everything from marking the players up to a fully set up match is undone together: if any step fails,
+          // nobody stays marked as being in a match that has no handler.
+          let matchHandler: MatchHandler | null = null;
           try {
+            // The players leave all their queues (which get notified) and are marked as being in this match.
+            await this.playerService.onPlayersFoundMatch(match.players, match.id);
+
+            matchHandler = new MatchHandler({
+              client: this.client,
+              guild: this.guild,
+              category: this.category,
+              match,
+              resultsChannel: this.resultsChannel,
+              onPlayersJoinQueue: async (playerIds: string[], queueId: string) => {
+                // Callback to handle players joining queue (for autojoin)
+                if (queueId === this.config.id) {
+                  const shuffledPlayerIds = shuffled(playerIds);
+                  const result = await this.addPlayersToQueue(shuffledPlayerIds);
+                  // Return true if any succeeded
+                  return result.successful.length > 0;
+                }
+                return false;
+              },
+              onMatchClose: (matchId: string) => {
+                // Callback to handle match cleanup
+                this.removeMatch(matchId);
+              },
+              onMatchResult: this.onMatchResult,
+            });
+            // The match gets saved in the db and its channels are created in here.
             await matchHandler.initialize();
           } catch (error) {
             await this.rollbackFailedMatch(matchHandler, match, error);
@@ -580,20 +584,31 @@ export class Queue {
   }
 
   /**
-   * Undoes a match whose handler could not be initialised (e.g. Discord refused to create a channel), so that its
-   * players are not locked in a match that does not exist until the next restart.
+   * Undoes a match that could not be set up (e.g. Discord refused to create a channel, or the players could not all
+   * be marked as being in the match), so that its players are not locked in a match that does not exist until the
+   * next restart. `matchHandler` is null when the failure happened before a handler existed.
    *
-   * forceCancel does the work: it deletes whatever channels the handler managed to create, removes its interaction
-   * listener, marks the Match document as cancelled/closed and releases the players. The players are NOT put back
-   * into the queue: the same failure would most likely just repeat.
+   * forceCancel does the work for the handler: it deletes whatever channels the handler managed to create, removes
+   * its interaction listener and marks the Match document as cancelled/closed. Every player of the would-be match
+   * is then released (only if still marked for this very match) and told by DM to rejoin.
+   *
+   * The players are NOT put back into the queue: they were already removed from all their queues, and a failure
+   * that persists (such as Discord's limit of 50 channels per category) would just repeat in a loop.
    */
-  private async rollbackFailedMatch(matchHandler: MatchHandler, match: IMatch, error: unknown): Promise<void> {
-    console.error(`Could not set up match ${match.id}, rolling it back:`, error);
+  private async rollbackFailedMatch(matchHandler: MatchHandler | null, match: IMatch, error: unknown): Promise<void> {
+    console.error(
+      `MATCH CREATION FAILED: could not set up match ${match.id} in queue ${this.config.id}, rolling it back. ` +
+        `Its ${match.players.length} players (${match.players.join(', ')}) are removed from their queues and ` +
+        `have to rejoin:`,
+      error,
+    );
 
-    try {
-      await matchHandler.forceCancel('The match could not be set up');
-    } catch (cancelError) {
-      console.error(`Error cancelling match ${match.id} during rollback:`, cancelError);
+    if (matchHandler) {
+      try {
+        await matchHandler.forceCancel('The match could not be set up');
+      } catch (cancelError) {
+        console.error(`Error cancelling match ${match.id} during rollback:`, cancelError);
+      }
     }
 
     // Belt and braces: whatever happened above, nobody may stay locked in this match.
@@ -606,7 +621,38 @@ export class Queue {
     }
 
     this.activeMatches.delete(match.id);
-    await this.updateQueueMessage();
+
+    try {
+      await this.notifyPlayersOfFailedMatch(match);
+      await this.updateQueueMessage();
+    } catch (notifyError) {
+      console.error(`Error finishing the rollback of match ${match.id}:`, notifyError);
+    }
+  }
+
+  /** Best effort: tells every player of a match that could not be created to rejoin. Never throws. */
+  private async notifyPlayersOfFailedMatch(match: IMatch): Promise<void> {
+    const message =
+      `Sorry, your match in the **${this.config.displayName}** queue could not be created. ` +
+      `You have been removed from the queue — please rejoin to get a new match.`;
+
+    await Promise.all(
+      match.players.map(async (playerId) => {
+        try {
+          // Setup can fail before a player was taken out of the queue; they are still waiting and need no DM.
+          if (this.playerService.isPlayerInQueue(playerId, this.config.id)) return;
+
+          const user = await this.client.users.fetch(playerId);
+          await user.send({ content: message });
+        } catch (dmError) {
+          // DMs may be disabled or the user unreachable.
+          console.error(
+            `Could not tell player ${playerId} that match ${match.id} failed:`,
+            dmError instanceof Error ? dmError.message : String(dmError),
+          );
+        }
+      }),
+    );
   }
 
   getActiveMatches(): MatchHandler[] {
