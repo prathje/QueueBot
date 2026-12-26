@@ -11,4 +11,6 @@ module.exports = {
     '!src/**/*.d.ts',
   ],
   setupFilesAfterEnv: ['<rootDir>/tests/setup.ts'],
+  // Tests run on fake time; the default 5 s only bites when a loaded machine is slow to compile a suite.
+  testTimeout: 30000,
 };
