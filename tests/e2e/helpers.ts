@@ -7,6 +7,7 @@ import {
   ScriptedPlayer,
   World,
 } from '../emulator';
+import type { GamemodeConfig } from '../../src/types';
 
 /** Messages are edited through a MessageUpdater, at most once per 750 ms: wait this long to see an update. */
 export const MESSAGE_UPDATE_MS = 1000;
@@ -159,4 +160,95 @@ export async function letReadyUpTimeOut(
   for (const player of ready) await player.clickIn(match.channel, 'Ready Up!');
   await world.advance(READY_TIMEOUT_MS);
   return timedOutAt;
+}
+
+// --- map selection -----------------------------------------------------------------------------------------------
+
+/** How long a team has for one map ban, and how long a map vote is open (the defaults). */
+export const TURN_TIMEOUT_MS = 30 * 1000;
+export const VOTE_WINDOW_MS = 45 * 1000;
+
+/** The pools of the queues of mapSelectionGamemodes(). */
+export const BAN_POOL = ['ctf_one', 'ctf_two', 'ctf_three', 'ctf_four', 'ctf_five'];
+export const VOTE_POOL = ['dm_one', 'dm_two', 'dm_three'];
+
+type MapSelectionOverrides = NonNullable<GamemodeConfig['queues'][number]['mapSelection']>;
+
+/**
+ * The test gamemode with map selection: the 1v1 queue votes its map (three maps), the 2v2 queue bans it (five maps,
+ * Red bans first). `overrides` change the map selection of the 1v1 and the 2v2 queue.
+ */
+export function mapSelectionGamemodes(
+  overrides: { duel?: MapSelectionOverrides; team?: MapSelectionOverrides } = {},
+): GamemodeConfig[] {
+  return [
+    {
+      id: 'duel',
+      pingRole: 'duel-lfg',
+      displayName: 'Duel Arena',
+      queues: [
+        {
+          id: 'duel_1v1',
+          displayName: 'Duel 1v1',
+          mapPool: [...VOTE_POOL],
+          playerCount: 2,
+          matchmakingAlgorithm: 'random teams',
+          mapSelection: { mode: 'vote', ...overrides.duel },
+        },
+        {
+          id: 'duel_2v2',
+          displayName: 'Duel 2v2',
+          mapPool: [...BAN_POOL],
+          playerCount: 4,
+          matchmakingAlgorithm: 'fair teams',
+          mapSelection: { mode: 'ban', firstBan: 'team1', ...overrides.team },
+        },
+      ],
+    },
+  ];
+}
+
+/** Fills a queue and readies everyone up: with a ban or vote queue the match is then selecting its map. */
+export const startMapSelection = startMatch;
+
+/** The custom id of the button of a map of this match (its position in the pool of the match). */
+export function mapButtonId(match: RunningMatch, map: string): string {
+  return `map_pick_${match.id}_${(match.doc().mapPool as string[]).indexOf(map)}`;
+}
+
+/** The player clicks the ban button of a map. */
+export async function banMap(match: RunningMatch, player: ScriptedPlayer, map: string): Promise<InteractionResult> {
+  return player.clickIn(match.channel, `Ban ${map}`);
+}
+
+/** The player clicks the vote button of a map. */
+export async function voteMap(match: RunningMatch, player: ScriptedPlayer, map: string): Promise<InteractionResult> {
+  return player.clickIn(match.channel, map);
+}
+
+/** The labels of the buttons on the match message. */
+export function buttonLabels(match: RunningMatch): string[] {
+  return match.channel.history[0].buttons.map((button) => button.label);
+}
+
+/** The maps that were banned so far, in order. */
+export function bannedMaps(match: RunningMatch): string[] {
+  return (match.doc().mapSelection?.bans ?? []).map((ban: { map: string }) => ban.map);
+}
+
+/** Red and Blue ban in turn (first player of each team, first map still there) until the match starts. */
+export async function banUntilDecided(world: World, match: RunningMatch): Promise<string> {
+  for (let turn = 0; match.doc().state === 'map_selection'; turn++) {
+    const { mapPool, mapSelection } = match.doc();
+    const banned = new Set(mapSelection.bans.map((ban: { map: string }) => ban.map));
+    const team = (mapSelection.firstBanTeam === 1) === (mapSelection.bans.length % 2 === 0) ? match.red : match.blue;
+    await banMap(
+      match,
+      team[0],
+      mapPool.find((map: string) => !banned.has(map)),
+    );
+    if (turn > 25) throw new Error('The map selection does not end');
+  }
+  await world.advance(MESSAGE_UPDATE_MS);
+  return match.doc().map;
 }

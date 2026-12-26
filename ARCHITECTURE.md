@@ -13,6 +13,7 @@ For now, the main logic:
 - matchmaking.ts: (instantiated by queue.ts) Handles the matchmaking, i.e., creating matches from players in the queue (first come, first served: `PlayerService.getPlayersInQueue` lists the waiting players in the order they joined that queue, kept in memory as a restart empties the queues; the selected players are shuffled before the teams are made), does not handle any discord or db interactions. Is simply called by queue.ts when players join/leave the queue.
 - match_handler.ts: (instantiated by queue.ts for EVERY ongoing match) Handles the match flow, i.e., ready up, voting, cancelling, directly handles discord and db interactions. Creates a text channel with the respective players and voice channels for the teams. Also handles the ready-up and vote timeouts. It does NOT recover matches after a restart, see below.
 - match_votes.ts: pure function that evaluates the votes of a match (team 1 wins, team 2 wins, cancel, or undecided).
+- map_selection.ts: the pure rules of the map selection (configuration and its validation, trimming the pool, ban turns and their timeout, map votes and the draw), see below.
 - rating.ts: (one per gamemode, instantiated by gamemode.ts; matchmaking.ts creates its own to read ratings) computes and stores the ratings from match results.
 - startup_reset.ts: (called once by index.ts on startup) cleans up what the previous run left behind.
 
@@ -27,7 +28,7 @@ Matches do not survive a restart: no `MatchHandler` is re-created from the datab
 A graceful shutdown (`Queue.shutdown`) first marks the queue as shutting down: from then on join clicks are answered with a restart notice, auto-join puts nobody back and `checkForMatch` creates no match. Only then are the queued players removed and told by DM, and the active matches cancelled until none is left (including one that was still being set up).
 
 ## Match flow
-States: `initial` -> `created` -> `ready_up` -> `in_progress` -> `completed` | `cancelled` -> `closed`.
+States: `initial` -> `created` -> `ready_up` -> (`map_selection` ->) `in_progress` -> `completed` | `cancelled` -> `closed`. `map_selection` only exists for a match whose map is banned or voted, see "Map selection".
 
 A `MatchHandler` is created with one config object (`MatchHandlerConfig`): `client`, `guild`, `category` and `match` are required; `resultsChannel`, the callbacks and `options` are optional.
 
@@ -39,6 +40,7 @@ A `MatchHandler` is created with one config object (`MatchHandlerConfig`): `clie
 - `allowCancelVote` (true): whether the players can vote to cancel.
 - `createVoiceChannels` (true): whether a voice channel is created per team.
 - `postCancelledToResultsChannel` (false): whether cancelled matches are posted to the results channel too. By default only completed matches are; a force-cancelled match is never posted.
+- `mapSelection` (`{ mode: 'random', ... }`): how the match gets its map, see "Map selection".
 
 Callbacks, in the order they are called for one match:
 1. `onMatchResult(matchResult)`: completed matches only, and only if the `MatchResult` was stored. The gamemode uses it to update ratings and leaderboard.
@@ -47,7 +49,7 @@ Callbacks, in the order they are called for one match:
 4. `onPlayersJoinQueue(playerIds, queueId)`: after the close, for the players who asked to auto-join. Without this callback the auto-join button is not shown.
 
 Besides the players' votes there are two ways to end a match from the outside:
-- `forceResult(winningTeam, reason?)`: sets the winner while the match is in `ready_up` or `in_progress` (returns false otherwise). From there on it is an ordinary completed match (result stored, ratings updated, closed after `closeDelayMs`).
+- `forceResult(winningTeam, reason?)`: sets the winner while the match is in `ready_up`, `map_selection` or `in_progress` (returns false otherwise). From there on it is an ordinary completed match (result stored, ratings updated, closed after `closeDelayMs`).
 - `forceCancel(reason?)`: cancels the match and closes it right away. A match that is already decided keeps its outcome and is only closed early. If the end of the match is still being reported (result being saved, `onMatchResult` running), that is finished first, in the callback order above; the returned promise resolves once the match is closed.
 
 Administrators reach both through slash commands that work in any channel: `/match_force_result match:<id> team:<Red|Blue> [reason]` and `/match_cancel match:<id> [reason]`. The id is the 8 characters of the match channel name (`match-xxxxxxxx`) or the full id; the match is looked up among the live matches of all gamemodes, and a match that is unknown or already decided is refused.
@@ -60,6 +62,22 @@ What is stored on the `Match` document when it ends, and kept when the state mov
 A completed match additionally gets a `MatchResult` document (the input of the ratings), which also carries the `resultSource`. If saving it fails, the match still counts as completed, but there is no rating update and no webhook call (`resultSaved: false` in `onMatchEnd`).
 
 When a match closes, its players are released with `PlayerService.clearPlayerMatch(playerId, matchId)`: it only clears a player whose current match still is that match, and it ignores players the service does not know.
+
+## Map selection
+How a match gets its map is a plain options object (`MapSelectionConfig`, map_selection.ts): `mode` (`random` | `ban` | `vote`), `turnTimeoutMs` (30 s), `voteWindowMs` (45 s), `poolSize` (5, at most 20: one button per map has to fit on one message), `firstBan` (`random` | `team1` | `team2` | `lowerRated`) and `voteResolution` (`weighted` | `plurality`). `resolveMapSelectionConfig` is the one place that validates it and fills in the defaults. A queue takes it from `QueueConfig.mapSelection` and passes it to every `MatchHandler` as `options.mapSelection`; the handler never looks at the queue, so a tournament can pass its own. All production queues are on `random`.
+
+- `random` (default): the matchmaking picks the map when the match is created (avoiding the map each player played last), there is no extra phase. Nothing about a map selection is stored or sent.
+- `ban` / `vote`: the matchmaking gives the match no map (`match.map` is null) but `match.mapPool`: the queue's pool, cut down at random to `poolSize`, with the maps the players played last being the first to go. After the ready-up the match is in `map_selection` until the map is decided; only then is it `in_progress` (`startedAt`, the two-hour vote timeout). A match that comes with a map, or with a pool of a single map, skips the phase.
+  - `ban`: the teams take turns removing a map until one is left (with an even pool the first team bans once more). Any player of the team in turn may ban, the first click counts. A turn that runs out bans a random remaining map for that team; so does the turn of a team without players, at once. For `firstBan: 'lowerRated'` the queue passes the lower rated team as `options.mapSelection.lowerRatedTeam`; without it the first team is drawn.
+  - `vote`: every player has one vote and can move it until the vote closes, after `voteWindowMs` or as soon as everyone has voted. The map is then drawn with a probability proportional to its votes (`weighted`), or the map with the most votes wins and ties are drawn (`plurality`); without any vote the draw is uniform over the pool.
+
+The buttons are `map_pick_<match id>_<position in the pool>`. A click is checked like every other match button (deferred first, then one at a time): the player is in the match, the match is in `map_selection`, the map is still there and, for a ban, it is the turn of the player's team. As everywhere in `MatchHandler`, a step is decided synchronously (state, next timer) before anything is awaited, and whether that step started the match is read off in the same tick.
+
+Stored on the `Match`: `mapPool` and `mapSelection` (`mode`, `bans` with `map`, `team`, `by`, `at`, `auto`, the `votes`, `firstBanTeam`); on the `MatchResult`: `map` as ever plus `mapSelection` (the same with the `pool`), which is also added to the webhook payload. A match with a random map has none of these fields, and its webhook payload is what it always was. A result that is forced before the map is decided is stored with the map `undecided` (`UNDECIDED_MAP`), as a result always names a map.
+
+Nothing about the phase is penalised, and it always ends: after at most `poolSize - 1` turn timeouts or one vote window. `forceCancel` and `forceResult` work as during the ready-up. A restart during the phase is like any restart: the match is cancelled by the startup reset.
+
+`/queue_set_map_selection mode:<Random|Ban|Vote>` (administrators, in the queue channel) switches a queue for its next matches. Like `/queue_set_algorithm` it is not stored: after a restart the queue is back on its configured mode.
 
 ## Queue penalties
 A player can be blocked from joining queues for a while. The state is part of the `Player` document (`queueBlockedUntil`, `queueBlockReason`, `readyMisses`, `lastReadyMissAt`) and is changed through `PlayerService` like everything else of a player, so it survives a restart; `resetAllPlayers` does not touch it. A block keeps the player out of every queue of every gamemode: the Join button answers with the reason and the end of the block (a relative Discord timestamp), and auto-join skips the player and tells them by DM. Nothing else is restricted. A block simply runs out (`queueBlockedUntil` is compared with the clock); nothing has to clear it.

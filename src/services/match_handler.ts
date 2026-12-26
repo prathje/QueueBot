@@ -1039,12 +1039,17 @@ export class MatchHandler {
     } else {
       this.finishMapSelection(drawMapFromVotes(state, this.options.mapSelection.voteResolution, Math.random));
     }
-    await this.reportMapSelection();
+    await this.reportMapSelection(this.isInProgress());
   }
 
-  /** Persists and shows where the map selection stands: still running, or over (then the match start is announced). */
-  private async reportMapSelection(): Promise<void> {
-    if (this.match.state === MatchState.IN_PROGRESS) {
+  /**
+   * Persists and shows a step of the map selection. `startedMatch` says whether this very step ended the selection:
+   * only then is the start of the match announced. The caller reads that off the state in the same tick in which it
+   * made the step - by the time this runs (after a slow answer, say) another step may have started the match and
+   * announced it.
+   */
+  private async reportMapSelection(startedMatch: boolean): Promise<void> {
+    if (startedMatch) {
       await this.announceMatchStart();
     } else {
       await this.updateMatch();
@@ -1052,10 +1057,13 @@ export class MatchHandler {
     }
   }
 
-  /** Persists and announces the start of the map selection - or of the match, if the selection is over already. */
-  private async announceMapSelection(): Promise<void> {
-    if (this.match.state !== MatchState.MAP_SELECTION) {
-      await this.reportMapSelection();
+  /**
+   * Persists and announces the start of the map selection. `startedMatch`: the selection was over the moment it
+   * began (see continueBans), so it is the start of the match that is announced.
+   */
+  private async announceMapSelection(startedMatch: boolean): Promise<void> {
+    if (startedMatch) {
+      await this.reportMapSelection(true);
       return;
     }
     const state = this.mapState;
@@ -1131,9 +1139,10 @@ export class MatchHandler {
         // match has started), so neither a second click nor the timeout of this turn can ban for this team again.
         this.mapState = banned.state;
         this.continueBans();
+        const startedMatch = this.isInProgress();
 
         await this.answer(interaction, `You banned **${map}** for ${getTeamName(team)}.`);
-        await this.reportMapSelection();
+        await this.reportMapSelection(startedMatch);
         return;
       }
 
@@ -1148,6 +1157,7 @@ export class MatchHandler {
       if (everyoneVoted(voted.state, this.match.players)) {
         this.finishMapSelection(drawMapFromVotes(voted.state, this.options.mapSelection.voteResolution, Math.random));
       }
+      const startedMatch = this.isInProgress();
 
       await this.answer(
         interaction,
@@ -1157,7 +1167,7 @@ export class MatchHandler {
             ? `You changed your vote to **${map}**.`
             : `You voted for **${map}**. You can change your vote until the vote closes.`,
       );
-      await this.reportMapSelection();
+      await this.reportMapSelection(startedMatch);
     } catch (error) {
       console.error('Error handling map pick:', error);
       try {
@@ -1174,6 +1184,11 @@ export class MatchHandler {
       .catch((error) => {
         console.error(`Error in ${what} of match ${this.match.id}:`, error);
       });
+  }
+
+  /** Asked through a method because the compiler does not see that a call like continueBans() changes the state. */
+  private isInProgress(): boolean {
+    return this.match.state === MatchState.IN_PROGRESS;
   }
 
   /** COMPLETED or CANCELLED: the match is decided, its channels are still there until it is closed. */
@@ -1250,11 +1265,13 @@ export class MatchHandler {
       const selectsMap = allReady && this.needsMapSelection();
       if (selectsMap) this.beginMapSelection();
       else if (allReady) this.beginMatch();
+      // Read off here, not after the answer: see reportMapSelection.
+      const selectionOverAtOnce = selectsMap && this.isInProgress();
 
       await this.answer(interaction, 'You are ready!');
 
       if (selectsMap) {
-        await this.announceMapSelection(); // this will update the match and the message
+        await this.announceMapSelection(selectionOverAtOnce); // this will update the match and the message
       } else if (allReady) {
         await this.announceMatchStart(); // this will update the match and the message
       } else {
