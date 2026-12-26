@@ -119,6 +119,22 @@ function forfeitIfWithdrawn(draft: Draft, encounter: EncounterState, event: Tour
   encounter.forfeit = { by: a && b ? 'both' : a ? 'A' : 'B', cause: 'withdrawal', eventId: event.id, at: event.at };
 }
 
+/** Takes a team out: it forfeits what it is playing right now and is not paired again. */
+function withdraw(draft: Draft, team: Draft['teams'][number], event: TournamentEvent & { reason?: string }): void {
+  team.withdrawn = true;
+  for (const encounter of Object.values(draft.encounters)) {
+    const side = sideOf(encounter, team.id);
+    if (!side || encounter.teamB === null || encounterOutcome(encounter).decided) continue;
+    encounter.forfeit = {
+      by: side,
+      cause: 'withdrawal',
+      eventId: event.id,
+      at: event.at,
+      ...(event.reason !== undefined ? { reason: event.reason } : {}),
+    };
+  }
+}
+
 function checkPairing(draft: Draft, paired: PairedEncounter, seenTeams: Set<string>): TournamentError | null {
   if (draft.encounters[paired.id]) return fail('invalidInput', `encounter ${paired.id} already exists`);
   for (const teamId of [paired.teamA, paired.teamB]) {
@@ -295,19 +311,7 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       const team = findTeam(event.teamId);
       if (!team) return fail('unknownTeam', `unknown team ${event.teamId}`);
       if (team.withdrawn) return fail('alreadyWithdrawn', 'the team is already withdrawn');
-      team.withdrawn = true;
-      // The team forfeits what it is playing right now.
-      for (const encounter of Object.values(draft.encounters)) {
-        const side = sideOf(encounter, team.id);
-        if (!side || encounter.teamB === null || encounterOutcome(encounter).decided) continue;
-        encounter.forfeit = {
-          by: side,
-          cause: 'withdrawal',
-          eventId: event.id,
-          at: event.at,
-          ...(event.reason !== undefined ? { reason: event.reason } : {}),
-        };
-      }
+      withdraw(draft, team, event);
       return null;
     }
 
@@ -315,6 +319,7 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       const team = findTeam(event.teamId);
       if (!team) return fail('unknownTeam', `unknown team ${event.teamId}`);
       if (!team.withdrawn) return fail('notWithdrawn', 'the team is not withdrawn');
+      if (team.players.length === 0) return fail('teamEmpty', 'the team has no players');
       if (draft.layout?.plan.format === 'roundRobin' && !draft.layout.teamOrder.includes(team.id)) {
         return fail('notInSchedule', 'the round robin schedule was made without this team');
       }
@@ -331,6 +336,8 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       if (!team) return fail('unknownPlayer', `player ${event.playerId} is not part of the tournament`);
       team.players = team.players.filter((player) => player !== event.playerId);
       team.formerPlayers.push(event.playerId);
+      // A team without players cannot play: when the last one leaves, the team is out.
+      if (team.players.length === 0 && !team.withdrawn) withdraw(draft, team, event);
       return null;
     }
 

@@ -432,6 +432,7 @@ export type ErrorCode =
   | 'playerNotInTeam'
   | 'playerAlreadyInTeam'
   | 'teamFull'
+  | 'teamEmpty'
   | 'cancelled'
   | 'notSwiss'
   | 'roundLimit'

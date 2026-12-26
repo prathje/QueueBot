@@ -595,15 +595,35 @@ describe('withdrawing for an advantage', () => {
   });
 
   // Was an attack: both players left one by one; the team stayed in, was paired on and nobody could play it.
-  it.failing('takes a team out when its last player leaves (was an attack)', () => {
+  it('takes a team out when its last player leaves (was an attack)', () => {
     let state = adv(started(4));
     state = run(state, withdrawPlayer(state, { playerId: 'T1a' }, player('T1a')));
     expect(state.teams[0].withdrawn).toBe(false);
     state = run(state, withdrawPlayer(state, { playerId: 'T1b' }, player('T1b')));
     expect(state.teams[0]).toMatchObject({ players: [], withdrawn: true });
     expect(openEncounters(state).filter((encounter) => sideOf(encounter, 'T1'))).toEqual([]);
+    const forfeited = state.encounters[state.rounds[0].encounterIds[0]];
+    expect(forfeited.forfeit).toMatchObject({ by: sideOf(forfeited, 'T1'), cause: 'withdrawal' });
+    const left = last(state).id;
     state = playOpen(adv(playOpen(state)));
     expect(allEncounters(state).filter((encounter) => encounter.round === 2 && sideOf(encounter, 'T1'))).toEqual([]);
+    // An empty team cannot be reinstated; with a player back it can.
+    expect(errorCode(reinstateTeam(state, { teamId: 'T1' }, council()))).toBe('teamEmpty');
+    const back = run(state, reinstatePlayer(state, { playerId: 'T1b' }, council()));
+    expect(back.teams[0]).toMatchObject({ players: ['T1b'], withdrawn: true });
+    expect(reinstateTeam(back, { teamId: 'T1' }, council()).ok).toBe(true);
+    // Reverting the last withdrawal brings the team back as if the player had never left.
+    const reverted = run(state, revertEvent(state, { eventId: left }, council()));
+    expect(reverted.teams[0]).toMatchObject({ players: ['T1b'], withdrawn: false });
+    expect(openEncounters(reverted).map((encounter) => encounter.id)).toEqual([forfeited.id]);
+    expect(json(replay(reverted.config, reverted.events))).toBe(json(reverted));
+    // A team that is already out stays out when its players leave, and the council removing the last player
+    // counts the same.
+    let other = adv(started(4));
+    other = run(other, withdrawPlayer(other, { playerId: 'T2a' }, council()));
+    other = run(other, withdrawPlayer(other, { playerId: 'T2b' }, council()));
+    expect(other.teams[1].withdrawn).toBe(true);
+    expect(errorCode(withdrawTeam(other, { teamId: 'T2' }, council()))).toBe('alreadyWithdrawn');
   });
 });
 

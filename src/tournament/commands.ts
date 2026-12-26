@@ -429,11 +429,19 @@ export function reinstateTeam(
   const team = state.teams.find((candidate) => candidate.id === input.teamId);
   if (!team) return reject('unknownTeam', `unknown team ${input.teamId}`);
   if (!team.withdrawn) return reject('notWithdrawn', 'the team is not withdrawn');
+  if (team.players.length === 0) {
+    return reject('teamEmpty', 'the team has no players; bring one back first (reinstatePlayer)');
+  }
   if (outsideSchedule(state, team.id)) return reject('notInSchedule', NOT_IN_SCHEDULE);
   return emit(state, ctx, { type: 'teamReinstated', teamId: team.id, ...withReason(input.reason) });
 }
 
-/** Removes a player from the team (or from standby): by the council, or by the player. The team plays on. */
+/**
+ * Removes a player from the team (or from standby): by the council, or by the player. The team plays on as long
+ * as it has a player left; when the last one leaves, the team is withdrawn with everything that entails (it
+ * forfeits its open encounter and is not paired again). Reverting the withdrawal of the player undoes that too;
+ * otherwise the council brings a player back (reinstatePlayer) and then the team (reinstateTeam).
+ */
 export function withdrawPlayer(
   state: TournamentState,
   input: { playerId: PlayerId; reason?: string },
