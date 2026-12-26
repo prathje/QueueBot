@@ -18,7 +18,7 @@ const win = (
   scoreA: score?.[0] ?? 0,
   scoreB: score?.[1] ?? 0,
 });
-const bye = (team: string): EncounterResult => ({
+const bye = (team: string, winsNeeded?: number): EncounterResult => ({
   teamA: team,
   teamB: null,
   winner: 'A',
@@ -26,6 +26,7 @@ const bye = (team: string): EncounterResult => ({
   gamesB: 0,
   scoreA: 0,
   scoreB: 0,
+  ...(winsNeeded !== undefined ? { winsNeeded } : {}),
 });
 const order = (rows: Array<{ teamId: string }>): string[] => rows.map((row) => row.teamId);
 
@@ -42,6 +43,48 @@ describe('computeStandings', () => {
       ['T1', 3, 0, 1, 0],
     ]);
     expect(rows[1].decidedBy).toBe('points');
+  });
+
+  it('counts a bye as the narrowest win of its best-of, so the game difference does not punish it', () => {
+    // T1 and T2 both have one win; T2 got its by a bye.
+    const single = computeStandings({ format: 'roundRobin', teams: teams(3), results: [win('T1', 'T3'), bye('T2')] });
+    expect(single.map((r) => [r.teamId, r.points, r.gamesWon, r.gamesLost, r.gameDiff])).toEqual([
+      ['T1', 1, 1, 0, 1],
+      ['T2', 1, 1, 0, 1],
+      ['T3', 0, 0, 1, -1],
+    ]);
+    // Level on games: the seed decides, not the bye.
+    expect(single[1].decidedBy).toBe('seed');
+    // In a best-of-3 a bye is 2-0, as good as a clean win and better than a 2-1.
+    const bestOf3 = computeStandings({
+      format: 'roundRobin',
+      teams: teams(4),
+      results: [win('T1', 'T3', undefined, [2, 1]), bye('T2', 2), bye('T4', 2)],
+    });
+    expect(bestOf3.map((r) => [r.teamId, r.gameDiff])).toEqual([
+      ['T2', 2],
+      ['T4', 2],
+      ['T1', 1],
+      ['T3', -1],
+    ]);
+    expect(bestOf3[2].decidedBy).toBe('gameDiff');
+  });
+
+  it('counts a bye as an opponent with the own points in Buchholz', () => {
+    // After two rounds of five teams: T1 beat T2 and T3; T4 had a bye and beat T5; T5 had ... nothing yet.
+    const rows = computeStandings({
+      format: 'swiss',
+      teams: teams(5),
+      results: [win('T1', 'T2'), win('T4', 'T5'), bye('T3'), win('T1', 'T3'), bye('T4'), win('T2', 'T5')],
+    });
+    const of = (id: string) => rows.find((r) => r.teamId === id)!;
+    // T1: T2 (1) + T3 (1). T4: T5 (0) + itself (2). T3: T1 (2) + itself (1). T2: T1 (2) + T5 (0).
+    expect([of('T1').buchholz, of('T4').buchholz, of('T3').buchholz, of('T2').buchholz]).toEqual([2, 2, 3, 2]);
+    // Without the rule T3 (1 point, one bye) would have 2 and rank behind T2 on seed; with it, it is ahead.
+    expect(order(rows)).toEqual(['T1', 'T4', 'T3', 'T2', 'T5']);
+    expect(explainRanking(rows, 'T3', 'T2')).toMatchObject({ criterion: 'buchholz', higherValue: 3, lowerValue: 2 });
+    // In a round robin Buchholz is reported but not used.
+    expect(computeStandings({ format: 'roundRobin', teams: teams(2), results: [bye('T1')] })[0].buchholz).toBe(1);
   });
 
   it('uses the direct encounter between two tied teams', () => {
@@ -158,12 +201,12 @@ describe('computeStandings', () => {
     expect(explainRanking(rows, 'T3', 'T4')).toMatchObject({ higher: 'T3', criterion: 'scoreDiff' });
   });
 
-  it('gives a forfeit win without inventing games, and a double forfeit to nobody', () => {
+  it('takes a result as it is reported, and gives a double forfeit to nobody', () => {
     const rows = computeStandings({
       format: 'swiss',
       teams: teams(4),
       results: [
-        // T2 led 1-0 in a best-of-3 and then forfeited.
+        // What getStandings reports for a forfeit is tested with the core; here the numbers are just counted.
         { teamA: 'T1', teamB: 'T2', winner: 'A', gamesA: 0, gamesB: 1, scoreA: 0, scoreB: 0 },
         { teamA: 'T3', teamB: 'T4', winner: null, gamesA: 0, gamesB: 0, scoreA: 0, scoreB: 0 },
       ],
@@ -226,12 +269,17 @@ describe('computeStandings', () => {
       ['T1', 0],
     ]);
     const after = computeStandings({ format: 'roundRobin', teams: teams(4, ['T4']), results });
-    expect(after.map((r) => [r.teamId, r.points, r.scoreDiff])).toEqual([
-      ['T1', 1, 0],
-      ['T2', 1, 0],
-      ['T3', 1, 0],
-      ['T4', 0, 0],
+    // Lost to it, beat it or never met it: one win without play each, 1-0 in games, no score.
+    expect(after.map((r) => [r.teamId, r.points, r.gameDiff, r.scoreDiff])).toEqual([
+      ['T1', 1, 1, 0],
+      ['T2', 1, 1, 0],
+      ['T3', 1, 1, 0],
+      ['T4', 0, -2, 0],
     ]);
+    // In a best-of-3 each of these wins is 2-0.
+    const bestOf3 = results.map((result) => ({ ...result, winsNeeded: 2 }));
+    const rows = computeStandings({ format: 'roundRobin', teams: teams(4, ['T4']), results: bestOf3 });
+    expect(rows.map((r) => r.gameDiff)).toEqual([2, 2, 2, -4]);
   });
 
   it('Swiss: results against a withdrawn team stand', () => {

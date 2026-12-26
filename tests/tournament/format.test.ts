@@ -138,18 +138,19 @@ describe('tables', () => {
     expect(body(formatStandings(state)[0])).toEqual([
       ' #  Team    Pts    W-L  Games  Score  by',
       ' 1  Team 1    1    1-0     +1     +6',
-      ' 2  Team 5    1    1-0      0      0  games',
+      // The bye counts 1-0 in games, like the win of Team 1: only the score separates them.
+      ' 2  Team 5    1    1-0     +1      0  score',
       ' 3  Team 2    0    0-0      0      0  pts',
       ' 4  Team 3    0    0-0      0      0  seed',
       ' 5  Team 4    0    0-1     -1     -6  games',
     ]);
-    expect(formatRankingReason(state, 'T5', 'T1')).toBe('Team 1 ranks above Team 5 on game difference: 1 v 0.');
+    expect(formatRankingReason(state, 'T5', 'T1')).toBe('Team 1 ranks above Team 5 on score difference: 6 v 0.');
     expect(formatRankingReason(state, 'T3', 'T2')).toBe('Team 2 ranks above Team 3 on seed: seed 2 v seed 3.');
     expect(formatRankingReason(state, 'T1', 'T1')).toBe('These teams cannot be compared.');
 
     const withdrawn = run(state, withdrawTeam(state, { teamId: 'T1' }, council()));
-    // Round robin: the result against a withdrawn team is a plain win, so no scores are left to show.
-    expect(body(formatStandings(withdrawn)[0]).pop()).toBe(' 5  Team 1 (out)    0    0-1      0  out');
+    // Round robin: the result against a withdrawn team is a win without play (1-0), so no scores are left to show.
+    expect(body(formatStandings(withdrawn)[0]).pop()).toBe(' 5  Team 1 (out)    0    0-1     -1  out');
     expect(formatRankingReason(withdrawn, 'T1', 'T4')).toBe(
       'Team 4 ranks above Team 1, which has left the tournament.',
     );

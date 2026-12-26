@@ -659,6 +659,60 @@ describe('council actions and reverts', () => {
   });
 });
 
+describe('wins without play in the standings', () => {
+  const row = (state: TournamentState, teamId: string) => getStandings(state).find((entry) => entry.teamId === teamId)!;
+
+  it('counts a forfeit as the narrowest win of the best-of, keeping what the loser had won', () => {
+    // Best-of-3: T4 leads T1 1-0 and then forfeits.
+    let state = adv(started(4, { base: { bestOf: 3, maxDurationMinutes: 240 } }));
+    expect(pairs(state, 1)).toEqual(['T1-T4', 'T2-T3']);
+    state = run(
+      state,
+      reportGame(state, { encounterId: 'weekly:r1m1', gameNumber: 1, winner: 'B', score: { a: 3, b: 10 } }, system()),
+    );
+    state = run(state, forfeitEncounter(state, { encounterId: 'weekly:r1m1', by: 'B' }, council()));
+    expect(row(state, 'T1')).toMatchObject({ points: 1, gamesWon: 2, gamesLost: 1, gameDiff: 1, scoreDiff: -7 });
+    expect(row(state, 'T4')).toMatchObject({ points: 0, gamesWon: 1, gamesLost: 2, gameDiff: -1, scoreDiff: 7 });
+    // T2 wins 2-0 and then is disqualified: T3 wins 2-1, T2 keeps one game at most.
+    state = report(report(state, 'weekly:r1m2', 1, 'A'), 'weekly:r1m2', 2, 'A');
+    expect(row(state, 'T2')).toMatchObject({ points: 1, gameDiff: 2 });
+    state = run(state, forfeitEncounter(state, { encounterId: 'weekly:r1m2', by: 'A' }, council()));
+    expect(row(state, 'T3')).toMatchObject({ points: 1, gamesWon: 2, gamesLost: 1 });
+    expect(row(state, 'T2')).toMatchObject({ points: 0, gamesWon: 1, gamesLost: 2 });
+    // A forfeit without any game is 2-0; a double forfeit counts nothing for anybody.
+    state = adv(state);
+    const [first, second] = state.rounds[1].encounterIds;
+    const before = { a: row(state, state.encounters[first].teamA), b: row(state, state.encounters[first].teamB!) };
+    state = run(state, forfeitEncounter(state, { encounterId: first, by: 'A' }, council()));
+    expect(row(state, state.encounters[first].teamB!).gameDiff).toBe(before.b.gameDiff + 2);
+    expect(row(state, state.encounters[first].teamA).gameDiff).toBe(before.a.gameDiff - 2);
+    const untouched = row(state, state.encounters[second].teamA);
+    state = report(state, second, 1, 'A');
+    state = run(state, forfeitEncounter(state, { encounterId: second, by: 'both' }, council()));
+    expect(row(state, state.encounters[second].teamA)).toMatchObject({
+      losses: untouched.losses + 1,
+      gamesWon: untouched.gamesWon,
+      gamesLost: untouched.gamesLost,
+    });
+  });
+
+  it('does not let the bye decide a tie on game difference', () => {
+    // Five teams, best-of-1: after round 1 T5 has the bye, T1 and T2 a 1-0 each.
+    let state = adv(started(5));
+    state = playRound(state, 1, ['A', 'A']);
+    const rows = getStandings(state);
+    expect(rows.slice(0, 3).map((entry) => [entry.teamId, entry.points, entry.gameDiff])).toEqual([
+      ['T1', 1, 1],
+      ['T2', 1, 1],
+      ['T5', 1, 1],
+    ]);
+    expect(rows[2].decidedBy).toBe('seed');
+    // In a round of best-of-3 encounters the bye is a 2-0.
+    const bestOf3 = adv(started(5, { base: { bestOf: 3 } }));
+    expect(row(bestOf3, 'T5')).toMatchObject({ byes: 1, gamesWon: 2, gamesLost: 0 });
+  });
+});
+
 describe('cancelling the tournament', () => {
   it('ends it without a ranking, refuses everything but a revert, and a revert continues where it was', () => {
     let state = adv(started(4));

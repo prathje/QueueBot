@@ -1,4 +1,4 @@
-import { encounterOutcome, nextGameNumber, sideOf } from './encounter';
+import { encounterOutcome, nextGameNumber, sideOf, winsNeeded } from './encounter';
 import { planLayout, roundRobinRounds } from './planning';
 import { resolveSettings } from './settings';
 import { computeStandings, EncounterResult, StandingRow } from './standings';
@@ -115,10 +115,19 @@ export function previewLayout(state: TournamentState): LayoutResult {
   return planLayout(activeTeams(state).length, settingsLevels(state));
 }
 
+/**
+ * An encounter as the standings count it.
+ *
+ * Decided by games: as played. A bye: see computeStandings. A forfeit: the winner is credited with the wins that
+ * decide the best-of (2 in a best-of-3), the team that forfeits keeps the games it had won, at most one less than
+ * that; scores that were recorded stay. So a forfeit win is never worth less than the narrowest win on the
+ * field. A double forfeit counts no games and no scores for anybody.
+ */
 function toResult(encounter: EncounterState): EncounterResult | null {
   const outcome = encounterOutcome(encounter);
   if (!outcome.decided) return null;
-  return {
+  const needed = winsNeeded(encounter.settings.bestOf);
+  const result: EncounterResult = {
     teamA: encounter.teamA,
     teamB: encounter.teamB,
     winner: outcome.winner,
@@ -127,6 +136,14 @@ function toResult(encounter: EncounterState): EncounterResult | null {
     gamesB: outcome.gamesB,
     scoreA: outcome.scoreA,
     scoreB: outcome.scoreB,
+    winsNeeded: needed,
+  };
+  if (outcome.by !== 'forfeit') return result;
+  if (outcome.winner === null) return { ...result, gamesA: 0, gamesB: 0, scoreA: 0, scoreB: 0 };
+  return {
+    ...result,
+    gamesA: outcome.winner === 'A' ? needed : Math.min(outcome.gamesA, needed - 1),
+    gamesB: outcome.winner === 'B' ? needed : Math.min(outcome.gamesB, needed - 1),
   };
 }
 

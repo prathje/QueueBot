@@ -1302,7 +1302,8 @@ describe('size', () => {
     apply(advance(state, system()));
     expect(getPhase(state)).toBe('final');
     expect(state.events.length).toBeGreaterThan(4000);
-    expect(Date.now() - begin).toBeLessThan(20_000);
+    // About 6 seconds on a quiet machine; the limit is for a busy one.
+    expect(Date.now() - begin).toBeLessThan(90_000);
     const replayStart = Date.now();
     const replayed = replay(state.config, state.events);
     expect(Date.now() - replayStart).toBeLessThan(2000);

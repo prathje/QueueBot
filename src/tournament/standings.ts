@@ -21,6 +21,12 @@ export interface EncounterResult {
   /** Sum of the recorded scores of each side. */
   scoreA: number;
   scoreB: number;
+  /**
+   * Wins that decide this encounter's best-of (1 in a best-of-1, 2 in a best-of-3): what a win without play is
+   * worth in games. Used for a bye and for a result that is replaced because a team left a round robin. 1 when
+   * absent.
+   */
+  winsNeeded?: number;
 }
 
 export interface StandingsInput {
@@ -45,7 +51,10 @@ export interface StandingRow {
   byes: number;
   /** Encounter wins; a bye is a win, a drawn encounter half a win. */
   points: number;
-  /** Sum of the points of the opponents met. Only used as a tiebreaker in Swiss. */
+  /**
+   * Sum of the points of the opponents met, plus the team's own points for every bye it had. Only used as a
+   * tiebreaker in Swiss.
+   */
   buchholz: number;
   gamesWon: number;
   gamesLost: number;
@@ -79,13 +88,19 @@ export interface RankingExplanation {
  * Head-to-head is only used when it can be fair: every pair of the tied teams must have met. The teams are then
  * ordered by their wins (draws count half) against each other; those that are still level go on to the next tiebreaker.
  *
- * Forfeits: the opponent gets the win; games that were played before still count for the game and score
- * difference. A double forfeit is a loss for both.
+ * Wins without play count like the narrowest possible win, so that nobody is worse off on the game difference
+ * for not having been allowed to play: a bye is 1-0 in a best-of-1, 2-0 in a best-of-3 (`winsNeeded`-0), and the
+ * caller reports a forfeit the same way (see getStandings). A double forfeit is a loss for both.
  *
- * Withdrawals in a round robin: every encounter between an active and a withdrawn team counts as a plain win for
- * the active team (no game or score difference), whether it was played or not. So all active teams are treated
- * the same, no matter if they met the team before or after it left, and whether they won or lost. In Swiss the
- * results that were played stand as they are (teams have different opponents there anyway).
+ * Buchholz: a bye counts as an opponent with the team's own points. This is the usual "virtual opponent" rule in
+ * its simplest form: the team is neither punished (an opponent worth 0) nor rewarded for having sat out. Real
+ * opponents count with their points as they are, also when they have left since.
+ *
+ * Withdrawals in a round robin: every encounter between an active and a withdrawn team counts as a win without
+ * play for the active team (`winsNeeded`-0, no score), whether it was played or not. So all active teams are
+ * treated the same, no matter if they met the team before or after it left (those who would have met it later
+ * get a bye, which counts the same), and whether they won or lost. In Swiss the results that were played stand
+ * as they are (teams have different opponents there anyway).
  */
 export function computeStandings(input: StandingsInput): StandingRow[] {
   const teamById = new Map(input.teams.map((team) => [team.id, team]));
@@ -122,11 +137,13 @@ export function computeStandings(input: StandingsInput): StandingRow[] {
   for (const result of input.results) {
     const a = rows.get(result.teamA);
     if (!a) continue;
+    const needed = Math.max(1, result.winsNeeded ?? 1);
     if (result.teamB === null) {
       a.played++;
       a.wins++;
       a.byes++;
       a.points++;
+      a.gamesWon += needed;
       continue;
     }
     const b = rows.get(result.teamB);
@@ -171,7 +188,10 @@ export function computeStandings(input: StandingsInput): StandingRow[] {
     opponents.set(a.teamId, [...(opponents.get(a.teamId) ?? []), b.teamId]);
     opponents.set(b.teamId, [...(opponents.get(b.teamId) ?? []), a.teamId]);
 
-    if (countGames) {
+    if (!countGames) {
+      (winner === 'A' ? a : b).gamesWon += needed;
+      (winner === 'A' ? b : a).gamesLost += needed;
+    } else {
       a.gamesWon += result.gamesA;
       a.gamesLost += result.gamesB;
       b.gamesWon += result.gamesB;
@@ -186,7 +206,8 @@ export function computeStandings(input: StandingsInput): StandingRow[] {
   for (const row of rows.values()) {
     row.gameDiff = row.gamesWon - row.gamesLost;
     row.scoreDiff = row.scoreFor - row.scoreAgainst;
-    row.buchholz = (opponents.get(row.teamId) ?? []).reduce((sum, id) => sum + (rows.get(id)?.points ?? 0), 0);
+    const met = (opponents.get(row.teamId) ?? []).reduce((sum, id) => sum + (rows.get(id)?.points ?? 0), 0);
+    row.buchholz = met + row.byes * row.points;
   }
 
   const criteria: Criterion[] =
