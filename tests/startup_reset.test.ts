@@ -3,6 +3,7 @@
  * The Match model is an in-memory fake (`MatchModel.fake.docs` is "the database"); channels live in a fake guild.
  */
 import { StartupResetService } from '../src/services/startup_reset';
+import { MatchHandler } from '../src/services/match_handler';
 import { Match } from '../src/models/Match';
 import { PlayerService } from '../src/services/players';
 import { MatchState } from '../src/types';
@@ -32,7 +33,10 @@ function seedMatchWithChannels(matchId: string, state: MatchState) {
   return channelIds(matchId).map((id) => guild.addChannel(id));
 }
 
-const stateOf = (matchId: string) => MatchModel.fake.docs.find((doc) => doc.matchId === matchId)?.state;
+const NO_CHANNEL_IDS = { discordChannelId: null, discordVoiceChannel1Id: null, discordVoiceChannel2Id: null };
+
+const docOf = (matchId: string) => MatchModel.fake.docs.find((doc) => doc.matchId === matchId);
+const stateOf = (matchId: string) => docOf(matchId)?.state;
 const existingChannels = (matchId: string) => channelIds(matchId).filter((id) => guild.getChannel(id));
 
 beforeEach(() => {
@@ -127,22 +131,111 @@ describe('StartupResetService', () => {
       await expect(StartupResetService.resetAllMatches(guild as any)).resolves.toBeUndefined();
     });
 
-    // BUG: only matches in an active state are looked at. A match that reached COMPLETED or CANCELLED but was not
-    // closed before the bot stopped (the 10 second close delay, or a failed close) keeps its channels forever.
-    it.failing.each([MatchState.COMPLETED, MatchState.CANCELLED])(
-      'deletes the channels a %s match still has',
+    // A match that reached COMPLETED or CANCELLED but was not closed before the bot stopped (the 10 second close
+    // delay), or a CLOSED one whose channel delete failed, still has channels. They go; the outcome stays.
+    it.each(FINISHED_STATES)('deletes the channels a %s match still has and keeps its state', async (state) => {
+      const channels = seedMatchWithChannels('m1', state);
+
+      await StartupResetService.resetAllMatches(guild as any);
+
+      for (const channel of channels) {
+        expect(channel.delete).toHaveBeenCalledTimes(1);
+      }
+      expect(existingChannels('m1')).toEqual([]);
+      expect(stateOf('m1')).toBe(state);
+    });
+
+    it.each([MatchState.IN_PROGRESS, ...FINISHED_STATES])(
+      'clears the stored channel ids of a %s match once its channels are gone',
       async (state) => {
-        const channels = seedMatchWithChannels('m1', state);
+        seedMatchWithChannels('m1', state);
 
         await StartupResetService.resetAllMatches(guild as any);
 
-        for (const channel of channels) {
-          expect(channel.delete).toHaveBeenCalledTimes(1);
-        }
-        expect(existingChannels('m1')).toEqual([]);
-        expect(stateOf('m1')).toBe(state);
+        expect(docOf('m1')).toMatchObject(NO_CHANNEL_IDS);
       },
     );
+
+    it('cleans up a finished match with a single leftover channel', async () => {
+      MatchModel.fake.seed({
+        matchId: 'm1',
+        state: MatchState.CLOSED,
+        discordChannelId: null,
+        discordVoiceChannel1Id: null,
+        discordVoiceChannel2Id: 'm1-voice2',
+      });
+      const voice2 = guild.addChannel('m1-voice2');
+
+      await StartupResetService.resetAllMatches(guild as any);
+
+      expect(voice2.delete).toHaveBeenCalledTimes(1);
+      expect(docOf('m1')).toMatchObject({ state: MatchState.CLOSED, ...NO_CHANNEL_IDS });
+    });
+
+    it('clears the id of a channel that is already gone', async () => {
+      MatchModel.fake.seed({ matchId: 'm1', state: MatchState.COMPLETED, discordChannelId: 'already-deleted' });
+
+      await StartupResetService.resetAllMatches(guild as any);
+
+      expect(docOf('m1')).toMatchObject({ state: MatchState.COMPLETED, discordChannelId: null });
+    });
+
+    it('keeps the id of a channel it could not delete, so that the next startup retries', async () => {
+      const [text, voice1, voice2] = seedMatchWithChannels('m1', MatchState.COMPLETED);
+      failOnce(voice1.delete, new Error('Missing Permissions'));
+
+      await StartupResetService.resetAllMatches(guild as any);
+
+      expect(text.delete).toHaveBeenCalledTimes(1);
+      expect(voice2.delete).toHaveBeenCalledTimes(1);
+      expect(docOf('m1')).toMatchObject({
+        state: MatchState.COMPLETED,
+        discordChannelId: null,
+        discordVoiceChannel1Id: 'm1-voice1',
+        discordVoiceChannel2Id: null,
+      });
+
+      await StartupResetService.resetAllMatches(guild as any);
+
+      expect(existingChannels('m1')).toEqual([]);
+      expect(docOf('m1')).toMatchObject({ state: MatchState.COMPLETED, ...NO_CHANNEL_IDS });
+    });
+
+    it('does not look at finished matches without channels', async () => {
+      MatchModel.fake.seed({ matchId: 'm1', state: MatchState.COMPLETED, discordChannelId: null });
+
+      await StartupResetService.resetAllMatches(guild as any);
+
+      expect(MatchModel.updateOne).not.toHaveBeenCalled();
+      expect(MatchModel.updateMany).not.toHaveBeenCalled();
+      expect(guild.channels.fetch).not.toHaveBeenCalled();
+    });
+
+    it('carries on with the other matches when the database update for one fails', async () => {
+      seedMatchWithChannels('m1', MatchState.IN_PROGRESS);
+      seedMatchWithChannels('m2', MatchState.COMPLETED);
+      seedMatchWithChannels('m3', MatchState.READY_UP);
+      MatchModel.updateOne.mockRejectedValueOnce(new Error('database unavailable'));
+
+      await expect(StartupResetService.resetAllMatches(guild as any)).resolves.toBeUndefined();
+
+      expect(stateOf('m1')).toBe(MatchState.IN_PROGRESS);
+      expect(existingChannels('m2')).toEqual([]);
+      expect(docOf('m2')).toMatchObject({ state: MatchState.COMPLETED, ...NO_CHANNEL_IDS });
+      expect(stateOf('m3')).toBe(MatchState.CANCELLED);
+      expect(docOf('m3')).toMatchObject(NO_CHANNEL_IDS);
+    });
+
+    it('carries on with the other matches when cleaning up the channels of one throws', async () => {
+      seedMatchWithChannels('m1', MatchState.IN_PROGRESS);
+      seedMatchWithChannels('m2', MatchState.CANCELLED);
+      jest.spyOn(MatchHandler, 'cleanupMatchChannels').mockRejectedValueOnce(new Error('boom'));
+
+      await expect(StartupResetService.resetAllMatches(guild as any)).resolves.toBeUndefined();
+
+      expect(existingChannels('m2')).toEqual([]);
+      expect(docOf('m2')).toMatchObject({ state: MatchState.CANCELLED, ...NO_CHANNEL_IDS });
+    });
   });
 
   describe('resetAllPlayers', () => {
