@@ -1,0 +1,296 @@
+import { EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
+import { MESSAGE_UPDATE_MS, fields, joinQueue } from './helpers';
+
+describe('queue', () => {
+  let world: World;
+  let queue: EmulatedTextChannel;
+  let alice: ScriptedPlayer;
+  let bob: ScriptedPlayer;
+
+  /** What the queue message shows once pending updates are through. */
+  async function fillState(channel: EmulatedTextChannel = queue): Promise<string> {
+    await world.advance(MESSAGE_UPDATE_MS);
+    return fields(channel.history[0])['Players in Queue'];
+  }
+
+  beforeEach(async () => {
+    world = await World.start();
+    queue = world.channel('duel-2v2');
+    [alice, bob] = world.players('alice', 'bob');
+  });
+
+  afterEach(() => world.dispose());
+
+  describe('joining and leaving', () => {
+    it('confirms a join privately, stores the player and shows them in the queue message', async () => {
+      const reply = await alice.clickIn(queue, 'Join Queue');
+
+      expect(reply.content).toBe('You joined the Duel 2v2 queue!');
+      expect(reply.ephemeral).toBe(true);
+      expect(queue.history).toHaveLength(1);
+      expect(world.playerDoc(alice)).toMatchObject({
+        discordId: alice.id,
+        username: 'alice',
+        currentQueues: ['duel_2v2'],
+        currentMatch: null,
+      });
+      expect(await fillState()).toBe('1/4');
+    });
+
+    it('updates the queue message a moment later, not immediately', async () => {
+      await alice.clickIn(queue, 'Join Queue');
+
+      expect(fields(queue.history[0])['Players in Queue']).toBe('0/4');
+      await world.advance(MESSAGE_UPDATE_MS);
+      expect(fields(queue.history[0])['Players in Queue']).toBe('1/4');
+    });
+
+    it('counts every player who joined', async () => {
+      await joinQueue(queue, [alice, bob, world.player('carol')]);
+
+      expect(await fillState()).toBe('3/4');
+      expect(world.matches()).toEqual([]);
+    });
+
+    it('lets a player leave', async () => {
+      await joinQueue(queue, [alice, bob]);
+
+      const reply = await alice.clickIn(queue, 'Leave Queue');
+
+      expect(reply.content).toBe('You left the Duel 2v2 queue!');
+      expect(reply.ephemeral).toBe(true);
+      expect(world.playerDoc(alice)?.currentQueues).toEqual([]);
+      expect(await fillState()).toBe('1/4');
+    });
+
+    it('refuses to leave a queue the player is not in', async () => {
+      const reply = await alice.clickIn(queue, 'Leave Queue');
+
+      expect(reply.content).toBe('You are not in this queue!');
+      expect(world.playerDoc(alice)).toBeUndefined();
+    });
+
+    it('refuses a second join of the same queue', async () => {
+      await alice.clickIn(queue, 'Join Queue');
+
+      const reply = await alice.clickIn(queue, 'Join Queue');
+
+      expect(reply.content).toBe('You are already in this queue!');
+      expect(world.playerDoc(alice)?.currentQueues).toEqual(['duel_2v2']);
+      expect(await fillState()).toBe('1/4');
+    });
+
+    it('lets a player rejoin after leaving', async () => {
+      await alice.clickIn(queue, 'Join Queue');
+      await alice.clickIn(queue, 'Leave Queue');
+
+      const reply = await alice.clickIn(queue, 'Join Queue');
+
+      expect(reply.content).toBe('You joined the Duel 2v2 queue!');
+      expect(await fillState()).toBe('1/4');
+    });
+
+    it('picks up a changed username on the next click', async () => {
+      await alice.clickIn(queue, 'Join Queue');
+      alice.user.username = 'alice-renamed';
+
+      await alice.clickIn(queue, 'Leave Queue');
+      expect(world.playerDoc(alice)?.username).toBe('alice');
+
+      await alice.clickIn(queue, 'Join Queue');
+      expect(world.playerDoc(alice)?.username).toBe('alice-renamed');
+    });
+
+    it('has no refresh button on the queue message', () => {
+      // queue.ts still has a handler for refresh_queue_<id>, but the button is commented out of the row.
+      expect(queue.history[0].findButton(/refresh/i)).toBeUndefined();
+    });
+  });
+
+  describe('several queues', () => {
+    let duel: EmulatedTextChannel;
+
+    beforeEach(() => {
+      duel = world.channel('duel-1v1');
+    });
+
+    it('lets a player wait in two queues at once', async () => {
+      await alice.clickIn(queue, 'Join Queue');
+      const reply = await alice.clickIn(duel, 'Join Queue');
+
+      expect(reply.content).toBe('You joined the Duel 1v1 queue!');
+      expect(world.playerDoc(alice)?.currentQueues).toEqual(['duel_2v2', 'duel_1v1']);
+      expect(await fillState(queue)).toBe('1/4');
+      expect(await fillState(duel)).toBe('1/2');
+    });
+
+    it('takes a player out of every other queue when one of them finds a match', async () => {
+      await alice.clickIn(queue, 'Join Queue');
+      await alice.clickIn(duel, 'Join Queue');
+      await bob.clickIn(queue, 'Join Queue');
+
+      await bob.clickIn(duel, 'Join Queue');
+
+      expect(world.matches()).toHaveLength(1);
+      expect(world.matches()[0]).toMatchObject({ queueId: 'duel_1v1', state: 'ready_up' });
+      expect(world.playerDoc(alice)).toMatchObject({ currentQueues: [], currentMatch: world.matches()[0].matchId });
+      expect(await fillState(duel)).toBe('0/2');
+      expect(await fillState(queue)).toBe('0/4');
+    });
+
+    it('refuses to join a queue while the player is in a match', async () => {
+      await joinQueue(duel, [alice, bob]);
+
+      const reply = await alice.clickIn(queue, 'Join Queue');
+
+      expect(reply.content).toBe('You are already in a match!');
+      expect(await fillState(queue)).toBe('0/4');
+    });
+
+    it('keeps the queues of different players apart', async () => {
+      await alice.clickIn(queue, 'Join Queue');
+      await bob.clickIn(duel, 'Join Queue');
+
+      expect(await fillState(queue)).toBe('1/4');
+      expect(await fillState(duel)).toBe('1/2');
+      expect(world.matches()).toEqual([]);
+    });
+  });
+
+  describe('LFG ping role', () => {
+    it('gives the role with "Enable LFG" and takes it away with "Disable LFG"', async () => {
+      expect(alice.hasRole('duel-lfg')).toBe(false);
+
+      const enabled = await alice.clickIn(queue, 'Enable LFG');
+      expect(enabled.content).toBe('🚀 Notifications Enabled!');
+      expect(enabled.ephemeral).toBe(true);
+      expect(alice.hasRole('duel-lfg')).toBe(true);
+      expect(bob.hasRole('duel-lfg')).toBe(false);
+
+      const disabled = await alice.clickIn(queue, 'Disable LFG');
+      expect(disabled.content).toBe('👀 Notifications Disabled!');
+      expect(alice.hasRole('duel-lfg')).toBe(false);
+    });
+
+    it('says so when there is nothing to change', async () => {
+      expect((await alice.clickIn(queue, 'Disable LFG')).content).toBe("You don't have LFG notifications enabled!");
+
+      await alice.clickIn(queue, 'Enable LFG');
+      expect((await alice.clickIn(queue, 'Enable LFG')).content).toBe('You already have LFG notifications enabled!');
+    });
+
+    it('works from every queue of the gamemode and does not touch the queue', async () => {
+      await alice.clickIn(world.channel('duel-1v1'), 'Enable LFG');
+
+      expect(alice.hasRole('duel-lfg')).toBe(true);
+      expect(world.playerDoc(alice)).toBeUndefined();
+      expect((await alice.clickIn(queue, 'Disable LFG')).content).toBe('👀 Notifications Disabled!');
+    });
+
+    it('reports an error when the role cannot be assigned', async () => {
+      world.discord.failNext('member.roles.add');
+
+      const reply = await alice.clickIn(queue, 'Enable LFG');
+
+      expect(reply.content).toBe('An error occurred while adding the LFG role.');
+      expect(alice.hasRole('duel-lfg')).toBe(false);
+    });
+
+    it('says "Role not found!" when the role was deleted', async () => {
+      const role = world.discord.guild.roles.cache.find((candidate) => candidate.name === 'duel-lfg')!;
+      world.discord.guild.roles.cache.delete(role.id);
+
+      expect((await alice.clickIn(queue, 'Enable LFG')).content).toBe('Role not found!');
+    });
+  });
+
+  describe('when things go wrong', () => {
+    it('reports a failed join and leaves the player out of the queue', async () => {
+      world.db.failNext('Player.save');
+
+      const reply = await alice.tryClickIn(queue, 'Join Queue');
+
+      // The handler replies in its catch block; nothing was replied before, so that works.
+      expect(reply.errors).toEqual([]);
+      expect(reply.content).toBe('An error occurred while joining the queue.');
+      expect(await fillState()).toBe('0/4');
+    });
+
+    it('fails every click while the bot is down', async () => {
+      await world.killBot();
+
+      const reply = await alice.tryClickIn(queue, 'Join Queue');
+
+      expect(reply.delivered).toBe(false);
+      expect(reply.acknowledged).toBe(false);
+    });
+
+    // BUG (queue.ts handleJoinQueue): the reply comes after the database work and behind the queue's mutex, so a
+    // slow database (or a match being set up for the previous click) makes it miss Discord's 3 second window.
+    it.failing('acknowledges a join in time even when the database is slow', async () => {
+      const gate = world.db.pause('Player.findOne');
+      const click = alice.tryClickIn(queue, 'Join Queue');
+      await gate.reached;
+      await world.advance(4000);
+      gate.release();
+      const reply = await click;
+
+      expect(reply.errors).toEqual([]);
+      expect(reply.acknowledged).toBe(true);
+    });
+
+    // BUG (queue.ts): while a match is being set up (channel creation holds the queue's mutex), every other click on
+    // the same queue waits and then fails with "Unknown interaction".
+    it.failing('acknowledges clicks in time while a match is being set up', async () => {
+      const duel = world.channel('duel-1v1');
+      await alice.clickIn(duel, 'Join Queue');
+      const gate = world.discord.pause('channels.create');
+      const matchFound = bob.tryClickIn(duel, 'Join Queue');
+      await gate.reached;
+
+      const click = world.player('carol').tryClickIn(duel, 'Join Queue');
+      await world.advance(4000);
+      gate.release();
+      await matchFound;
+      const reply = await click;
+
+      expect(reply.errors).toEqual([]);
+      expect(reply.acknowledged).toBe(true);
+    });
+  });
+});
+
+describe('queue of a gamemode whose ping role is not "<id>-lfg"', () => {
+  let world: World;
+
+  afterEach(() => world.dispose());
+
+  // BUG (gamemode.ts initializeQueues): the queues are given `${id}-lfg` instead of the configured pingRole, so the
+  // buttons answer "Role not found!" for any other role name (and are shown even with pingRole: null).
+  it.failing('assigns the configured ping role', async () => {
+    world = await World.start({
+      gamemodes: [
+        {
+          id: 'arena',
+          pingRole: 'arena-pings',
+          displayName: 'Arena',
+          queues: [
+            {
+              id: 'arena_1v1',
+              displayName: 'Arena 1v1',
+              mapPool: ['m'],
+              playerCount: 2,
+              matchmakingAlgorithm: 'random teams',
+            },
+          ],
+        },
+      ],
+    });
+    const alice = world.player('alice');
+
+    const reply = await alice.clickIn(world.channel('arena-1v1'), 'Enable LFG');
+
+    expect(reply.content).toBe('🚀 Notifications Enabled!');
+    expect(alice.hasRole('arena-pings')).toBe(true);
+  });
+});
