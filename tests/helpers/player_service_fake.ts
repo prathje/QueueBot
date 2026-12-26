@@ -1,0 +1,102 @@
+/**
+ * Stateful stand-in for the PlayerService singleton, for tests of services that depend on it:
+ *
+ *   jest.mock('../src/services/players', () => ({ PlayerService: { getInstance: jest.fn() } }));
+ *   const players = createFakePlayerService();
+ *   (PlayerService.getInstance as jest.Mock).mockReturnValue(players);
+ *   players.seed('p1', { currentMatch: 'match-1' });
+ *
+ * It keeps players in memory and mirrors the real service where that matters to callers (setPlayerMatch and the
+ * queue methods throw 'Player not found' for unknown players). Assert on `players.get(id)` rather than on calls
+ * where possible. If PlayerService grows a method, add it here.
+ */
+import { IPlayer } from '../../src/types';
+
+export interface FakePlayerService {
+  seed(discordId: string, state?: Partial<IPlayer>): IPlayer;
+  get(discordId: string): IPlayer | undefined;
+  getOrCreatePlayer: jest.Mock;
+  getPlayer: jest.Mock;
+  updatePlayer: jest.Mock;
+  addPlayerToQueue: jest.Mock;
+  removePlayerFromQueue: jest.Mock;
+  onPlayersFoundMatch: jest.Mock;
+  setPlayerMatch: jest.Mock;
+  isPlayerInQueue: jest.Mock;
+  isPlayerInMatch: jest.Mock;
+  getPlayersInQueue: jest.Mock;
+  registerQueueUpdateCallback: jest.Mock;
+  unregisterQueueUpdateCallback: jest.Mock;
+  resetAllPlayers: jest.Mock;
+}
+
+export function createFakePlayerService(): FakePlayerService {
+  const players = new Map<string, IPlayer>();
+
+  const seed = (discordId: string, state: Partial<IPlayer> = {}): IPlayer => {
+    const player: IPlayer = {
+      discordId,
+      username: `name-of-${discordId}`,
+      currentQueues: [],
+      currentMatch: null,
+      ...state,
+    };
+    players.set(discordId, player);
+    return player;
+  };
+
+  const require_ = (discordId: string): IPlayer => {
+    const player = players.get(discordId);
+    if (!player) throw new Error('Player not found');
+    return player;
+  };
+
+  return {
+    seed,
+    get: (discordId) => players.get(discordId),
+    getOrCreatePlayer: jest.fn(
+      async (discordId: string, username: string) => players.get(discordId) ?? seed(discordId, { username }),
+    ),
+    getPlayer: jest.fn(async (discordId: string) => players.get(discordId) ?? null),
+    updatePlayer: jest.fn(async (player: IPlayer) => {
+      players.set(player.discordId, player);
+    }),
+    addPlayerToQueue: jest.fn(async (discordId: string, queueId: string) => {
+      const player = require_(discordId);
+      if (!player.currentQueues.includes(queueId)) player.currentQueues.push(queueId);
+    }),
+    removePlayerFromQueue: jest.fn(async (discordId: string, queueId: string) => {
+      const player = require_(discordId);
+      player.currentQueues = player.currentQueues.filter((id) => id !== queueId);
+    }),
+    onPlayersFoundMatch: jest.fn(async (discordIds: string[], matchId: string) => {
+      for (const discordId of discordIds) {
+        const player = players.get(discordId);
+        if (player) {
+          player.currentQueues = [];
+          player.currentMatch = matchId;
+        }
+      }
+    }),
+    setPlayerMatch: jest.fn(async (discordId: string, matchId: string | null) => {
+      require_(discordId).currentMatch = matchId;
+    }),
+    isPlayerInQueue: jest.fn(
+      (discordId: string, queueId: string) => players.get(discordId)?.currentQueues.includes(queueId) ?? false,
+    ),
+    isPlayerInMatch: jest.fn((discordId: string) => !!players.get(discordId)?.currentMatch),
+    getPlayersInQueue: jest.fn((queueId: string) =>
+      [...players.values()].filter((player) => player.currentQueues.includes(queueId)).map((p) => p.discordId),
+    ),
+    registerQueueUpdateCallback: jest.fn(),
+    unregisterQueueUpdateCallback: jest.fn(),
+    resetAllPlayers: jest.fn(async () => {
+      const count = players.size;
+      players.forEach((player) => {
+        player.currentQueues = [];
+        player.currentMatch = null;
+      });
+      return count;
+    }),
+  };
+}
