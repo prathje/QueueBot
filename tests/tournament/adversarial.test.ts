@@ -176,6 +176,7 @@ function hostileRun(teams: number, seed: number, settings: SettingsOverrides = {
   const rng = createRng(seed * 7919 + teams);
   let state = started(teams, settings, seed);
   let now = T0;
+  let lateBudget = Math.floor(budget / 4);
   const attempt = (result: CommandResult): boolean => {
     if (!result.ok || result.events.length === 0) return false;
     state = run(state, result);
@@ -185,8 +186,11 @@ function hostileRun(teams: number, seed: number, settings: SettingsOverrides = {
     if (step > 3000) throw new Error(`no end in sight in phase ${getPhase(state)}`);
     now += MINUTE;
     const c = council(now);
-    if (budget > 0 && rng() < 0.3) {
-      budget--;
+    // Most of the actions come during the rounds, some once the final is paired.
+    const late = lateBudget > 0 && state.final !== null && rng() < 0.6;
+    if (late) lateBudget--;
+    if (late || (budget > 0 && rng() < 0.3)) {
+      if (!late) budget--;
       const team = pick(rng, state.teams);
       const ids = Object.keys(state.encounters);
       const encounterId = ids.length > 0 ? pick(rng, ids) : 'none';
@@ -207,8 +211,17 @@ function hostileRun(teams: number, seed: number, settings: SettingsOverrides = {
         () => substitutePlayer(state, { teamId: team.id, out: team.players[0] ?? 'nobody', in: `sub-${step}` }, c),
         () => revertEvent(state, { eventId: revertible.length > 0 ? pick(rng, revertible).id : 'none' }, c),
         () => revertEvent(state, { eventId: revertible.length > 0 ? pick(rng, revertible).id : 'none' }, c),
+        () => withdrawPlayer(state, { playerId: team.players[0] ?? 'nobody' }, c),
+        () => reinstatePlayer(state, { playerId: team.formerPlayers[0] ?? 'nobody', teamId: team.id }, c),
+        () => cancelTournament(state, {}, c),
+        () => acknowledgeWarning(state, {}, c),
       ];
       attempt(pick(rng, actions)());
+      continue;
+    }
+    if (state.cancelled) {
+      // Cancelled by mistake (or by a revert of a revert): the council takes it back.
+      if (rng() < 0.5) attempt(revertEvent(state, { eventId: state.cancelled.eventId }, c));
       continue;
     }
     const next = advance(state, system(now));
