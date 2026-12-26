@@ -24,6 +24,72 @@ import { Mutex } from '../utils/mutex';
 import { MessageUpdater } from '../utils/message_updater';
 import { config } from '../config/environment';
 
+/** How a match behaves. The defaults are what the queues use. */
+export interface MatchHandlerOptions {
+  /** How long the players have to ready up. */
+  readyTimeoutMs: number;
+  /** How long a started match may run without a result before it is cancelled. */
+  voteTimeoutMs: number;
+  /** Time between the end of a match (completed or cancelled) and its channels being deleted. */
+  closeDelayMs: number;
+  /** Whether the players can vote to cancel the match. If not, the button is hidden and the vote is rejected. */
+  allowCancelVote: boolean;
+  /** Whether a voice channel is created per team. */
+  createVoiceChannels: boolean;
+  /** What happens when not everyone is ready in time. 'cancel' (cancel the match) is the only behaviour so far. */
+  onReadyTimeout: 'cancel';
+}
+
+export const DEFAULT_MATCH_HANDLER_OPTIONS: Readonly<MatchHandlerOptions> = Object.freeze({
+  readyTimeoutMs: 3 * 60 * 1000, // 3 minutes (there is no penalty for being slow to ready up rn)
+  voteTimeoutMs: 2 * 60 * 60 * 1000, // 2 hours
+  closeDelayMs: 10 * 1000,
+  allowCancelVote: true,
+  createVoiceChannels: true,
+  onReadyTimeout: 'cancel',
+});
+
+/** Everything a MatchHandler needs. Only client, guild, category and match are required. */
+export interface MatchHandlerConfig {
+  client: Client;
+  guild: Guild;
+  /** The category the match channels are created in. */
+  category: CategoryChannel;
+  /** The match to run, with its teams already set. The handler takes ownership of this object. */
+  match: IMatch;
+  /** Channel that gets a summary of every finished match. */
+  resultsChannel?: TextChannel | null;
+  /** Re-queues the players who asked for auto-join after the match is closed. Without it the button is not shown. */
+  onPlayersJoinQueue?: ((playerIds: string[], queueId: string) => Promise<boolean>) | null;
+  /** Called exactly once, when the match is closed (players released, channels deleted). */
+  onMatchClose?: ((matchId: string) => void) | null;
+  /** Called with the stored result of a completed match, before the match is closed. */
+  onMatchResult?: ((matchResult: IMatchResult) => Promise<void>) | null;
+  /** Overrides for DEFAULT_MATCH_HANDLER_OPTIONS. */
+  options?: Partial<MatchHandlerOptions>;
+}
+
+/** setTimeout fires immediately for delays beyond a signed 32 bit integer. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+function resolveOptions(overrides: Partial<MatchHandlerOptions> = {}): MatchHandlerOptions {
+  // Explicit `undefined` values must not shadow the defaults.
+  const given = Object.fromEntries(Object.entries(overrides).filter(([, value]) => value !== undefined));
+  const options: MatchHandlerOptions = { ...DEFAULT_MATCH_HANDLER_OPTIONS, ...given };
+
+  for (const key of ['readyTimeoutMs', 'voteTimeoutMs', 'closeDelayMs'] as const) {
+    const value = options[key];
+    const min = key === 'closeDelayMs' ? 0 : 1;
+    if (!Number.isFinite(value) || value < min || value > MAX_TIMER_MS) {
+      throw new Error(`MatchHandler option ${key} must be between ${min} and ${MAX_TIMER_MS} ms, got ${value}`);
+    }
+  }
+  if (options.onReadyTimeout !== 'cancel') {
+    throw new Error(`MatchHandler option onReadyTimeout: unsupported value ${options.onReadyTimeout}`);
+  }
+  return options;
+}
+
 export class MatchHandler {
   private client: Client;
   private guild: Guild;
@@ -48,36 +114,28 @@ export class MatchHandler {
   private interactionListener: ((interaction: any) => Promise<void>) | null = null;
   private playerNotificationMessages: Map<string, Message> = new Map();
 
-  private static readonly READY_TIMEOUT = 3 * 60 * 1000; // 3 minutes (there is no penalty for being slow to ready up rn)
-  private static readonly VOTE_TIMEOUT = 2 * 60 * 60 * 1000; // 2 hours
-  private static readonly CLOSE_DELAY = 10 * 1000; // time between the end of a match and its channels being deleted
+  private readonly options: MatchHandlerOptions;
 
-  constructor(
-    client: Client,
-    guild: Guild,
-    category: CategoryChannel,
-    match: IMatch,
-    onPlayersJoinQueue?: (playerIds: string[], queueId: string) => Promise<boolean>,
-    onMatchClose?: (matchId: string) => void,
-    resultsChannel?: TextChannel | null,
-    onMatchResult?: ((matchResult: IMatchResult) => Promise<void>) | null,
-  ) {
-    this.client = client;
-    this.guild = guild;
-    this.category = category;
-    this.match = match;
+  constructor(config: MatchHandlerConfig) {
+    this.options = resolveOptions(config.options);
+    this.client = config.client;
+    this.guild = config.guild;
+    this.category = config.category;
+    this.match = config.match;
     this.match.startedAt = null; // Initialize as null
-    this.resultsChannel = resultsChannel || null;
+    this.resultsChannel = config.resultsChannel || null;
     this.playerService = PlayerService.getInstance();
-    this.onPlayersJoinQueue = onPlayersJoinQueue || null;
-    this.onMatchClose = onMatchClose || null;
-    this.onMatchResult = onMatchResult || null;
+    this.onPlayersJoinQueue = config.onPlayersJoinQueue || null;
+    this.onMatchClose = config.onMatchClose || null;
+    this.onMatchResult = config.onMatchResult || null;
   }
 
   async initialize(): Promise<void> {
     await this.saveMatch();
     await this.createMatchChannel();
-    await this.createVoiceChannels();
+    if (this.options.createVoiceChannels) {
+      await this.createVoiceChannels();
+    }
     this.setupInteractionHandlers();
     this.match.state = MatchState.CREATED;
     await this.updateMatch();
@@ -258,7 +316,9 @@ export class MatchHandler {
         { name: TeamName.TEAM2, value: this.match.teams.team2.map((id) => `<@${id}>`).join('\n'), inline: true },
         {
           name: 'Votes',
-          value: `${TeamName.TEAM1}: ${team1Votes}\n${TeamName.TEAM2}: ${team2Votes}\nCancel: ${cancelVotes}`,
+          value:
+            `${TeamName.TEAM1}: ${team1Votes}\n${TeamName.TEAM2}: ${team2Votes}` +
+            (this.options.allowCancelVote ? `\nCancel: ${cancelVotes}` : ''),
           inline: true,
         },
       );
@@ -310,11 +370,15 @@ export class MatchHandler {
           .setCustomId(`vote_team2_${this.match.id}`)
           .setLabel(`${TeamName.TEAM2} Wins`)
           .setStyle(ButtonStyle.Primary),
-        new ButtonBuilder()
-          .setCustomId(`vote_cancel_${this.match.id}`)
-          .setLabel('Cancel Match')
-          .setStyle(ButtonStyle.Secondary),
       );
+      if (this.options.allowCancelVote) {
+        row1.addComponents(
+          new ButtonBuilder()
+            .setCustomId(`vote_cancel_${this.match.id}`)
+            .setLabel('Cancel Match')
+            .setStyle(ButtonStyle.Secondary),
+        );
+      }
 
       const row2 = new ActionRowBuilder<ButtonBuilder>().addComponents(refreshButton);
 
@@ -446,8 +510,9 @@ export class MatchHandler {
 
     this.readyTimeout = setTimeout(() => {
       this.readyTimeout = null;
+      // options.onReadyTimeout: 'cancel' is the only behaviour so far.
       this.runGuarded('ready timeout', () => this.cancelMatch('Ready timeout exceeded'));
-    }, MatchHandler.READY_TIMEOUT);
+    }, this.options.readyTimeoutMs);
   }
 
   /** Runs a timer callback so that neither a throw nor a rejection can escape as an unhandled rejection. */
@@ -479,13 +544,18 @@ export class MatchHandler {
     }
   }
 
+  private closeDelayText(): string {
+    const seconds = Math.round(this.options.closeDelayMs / 1000);
+    return seconds === 1 ? '1 second' : `${seconds} seconds`;
+  }
+
   /** Schedules the one and only close of this match. Safe to call more than once. */
   private scheduleClose(): void {
     if (this.closePromise || this.closeTimeout) return;
     this.closeTimeout = setTimeout(() => {
       this.closeTimeout = null;
       this.runGuarded('close timer', () => this.closeMatch());
-    }, MatchHandler.CLOSE_DELAY);
+    }, this.options.closeDelayMs);
   }
 
   private clearTimers(): void {
@@ -551,7 +621,7 @@ export class MatchHandler {
     this.voteTimeout = setTimeout(() => {
       this.voteTimeout = null;
       this.runGuarded('vote timeout', () => this.cancelMatch('Vote timeout exceeded'));
-    }, MatchHandler.VOTE_TIMEOUT);
+    }, this.options.voteTimeoutMs);
 
     await this.updateMatch();
     await this.updateMatchMessage();
@@ -570,6 +640,11 @@ export class MatchHandler {
       if (this.match.state !== MatchState.IN_PROGRESS) {
         await interaction.editReply({ content: 'Voting is no longer available for this match!' });
         await this.updateMatchMessage();
+        return;
+      }
+
+      if (voteType === 'cancel' && !this.options.allowCancelVote) {
+        await interaction.editReply({ content: 'This match cannot be cancelled by vote!' });
         return;
       }
 
@@ -598,7 +673,9 @@ export class MatchHandler {
       return;
     }
 
-    const decision = evaluateVotes(this.match.votes, this.match.players.length);
+    // Without the cancel vote, cancel votes are never counted (none can be cast, but a restored match might have some).
+    const votes = this.options.allowCancelVote ? this.match.votes : { ...this.match.votes, cancel: [] };
+    const decision = evaluateVotes(votes, this.match.players.length);
 
     if (decision === 'cancel') {
       await this.cancelMatch('Match cancelled by player vote');
@@ -674,7 +751,11 @@ export class MatchHandler {
 
     await this.sendToChannel({
       content: `🏆 **Match completed!** ${getTeamName(winningTeam)} wins!`,
-      embeds: [new EmbedBuilder().setDescription('GG! The match will be closed in 10 seconds.').setColor(0xffd700)],
+      embeds: [
+        new EmbedBuilder()
+          .setDescription(`GG! The match will be closed in ${this.closeDelayText()}.`)
+          .setColor(0xffd700),
+      ],
     });
 
     // Post match data to webhook
@@ -764,7 +845,9 @@ export class MatchHandler {
         content: `❌ **Match cancelled:** ${reason}`,
         embeds: [
           new EmbedBuilder()
-            .setDescription('You can join queues once this match closes. The match will be closed in 10 seconds.')
+            .setDescription(
+              `You can join queues once this match closes. The match will be closed in ${this.closeDelayText()}.`,
+            )
             .setColor(0xff0000),
         ],
       });

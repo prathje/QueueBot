@@ -541,12 +541,13 @@ export class Queue {
           // queues get notified and the match gets saved in the db in here
           await this.playerService.onPlayersFoundMatch(match.players, match.id);
 
-          const matchHandler = new MatchHandler(
-            this.client,
-            this.guild,
-            this.category,
+          const matchHandler = new MatchHandler({
+            client: this.client,
+            guild: this.guild,
+            category: this.category,
             match,
-            async (playerIds: string[], queueId: string) => {
+            resultsChannel: this.resultsChannel,
+            onPlayersJoinQueue: async (playerIds: string[], queueId: string) => {
               // Callback to handle players joining queue (for autojoin)
               if (queueId === this.config.id) {
                 const shuffledPlayerIds = shuffled(playerIds);
@@ -556,13 +557,12 @@ export class Queue {
               }
               return false;
             },
-            (matchId: string) => {
+            onMatchClose: (matchId: string) => {
               // Callback to handle match cleanup
               this.removeMatch(matchId);
             },
-            this.resultsChannel,
-            this.onMatchResult,
-          );
+            onMatchResult: this.onMatchResult,
+          });
           try {
             await matchHandler.initialize();
           } catch (error) {

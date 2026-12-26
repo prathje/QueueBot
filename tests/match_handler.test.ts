@@ -4,7 +4,7 @@
  *
  * Known bugs are written as the DESIRED behaviour with `it.failing`; fixing one means dropping `.failing`.
  */
-import { MatchHandler } from '../src/services/match_handler';
+import { DEFAULT_MATCH_HANDLER_OPTIONS, MatchHandler, MatchHandlerOptions } from '../src/services/match_handler';
 import { Match } from '../src/models/Match';
 import { MatchResult } from '../src/models/MatchResult';
 import { PlayerService } from '../src/services/players';
@@ -68,12 +68,22 @@ function createMatch(playerCount: number): IMatch {
 let playerService: FakePlayerService;
 
 /** Creates an initialised handler (state READY_UP) for a match of p1..pN, first half team1, second half team2. */
-async function setup(playerCount: number = 4, options: { withAutojoin?: boolean } = {}) {
+async function setup(
+  playerCount: number = 4,
+  options: {
+    withAutojoin?: boolean;
+    /** false: the players are unknown to the player service, like tournament players who never used a queue. */
+    knownPlayers?: boolean;
+    handlerOptions?: Partial<MatchHandlerOptions>;
+  } = {},
+) {
   const client = createFakeClient();
   const guild = createFakeGuild();
   const resultsChannel = createFakeChannel('results-channel');
   const match = createMatch(playerCount);
-  match.players.forEach((id) => playerService.seed(id, { currentMatch: MATCH_ID }));
+  if (options.knownPlayers !== false) {
+    match.players.forEach((id) => playerService.seed(id, { currentMatch: MATCH_ID }));
+  }
 
   /** Order in which the queue-facing callbacks were invoked. */
   const callbacks: string[] = [];
@@ -88,18 +98,20 @@ async function setup(playerCount: number = 4, options: { withAutojoin?: boolean 
     callbacks.push('result');
   });
 
-  const handler = new MatchHandler(
-    client as any,
-    guild as any,
-    createFakeCategory() as any,
+  const handler = new MatchHandler({
+    client: client as any,
+    guild: guild as any,
+    category: createFakeCategory() as any,
     match,
-    options.withAutojoin === false ? undefined : onPlayersJoinQueue,
+    resultsChannel: resultsChannel as any,
+    onPlayersJoinQueue: options.withAutojoin === false ? undefined : onPlayersJoinQueue,
     onMatchClose,
-    resultsChannel as any,
     onMatchResult,
-  );
+    options: options.handlerOptions,
+  });
   await handler.initialize();
 
+  // Without voice channels (handlerOptions.createVoiceChannels: false) the last two are undefined.
   const [textChannel, voiceChannel1, voiceChannel2] = guild.createdChannels;
 
   /** Emits a button click for this match and waits until the handler has finished with it. */
@@ -208,7 +220,12 @@ describe('MatchHandler', () => {
       const match = createMatch(2);
       match.players.forEach((id) => playerService.seed(id, { currentMatch: MATCH_ID }));
 
-      const handler = new MatchHandler(client as any, createFakeGuild() as any, createFakeCategory() as any, match);
+      const handler = new MatchHandler({
+        client: client as any,
+        guild: createFakeGuild() as any,
+        category: createFakeCategory() as any,
+        match,
+      });
       await handler.initialize();
 
       expect(handler.getState()).toBe(MatchState.READY_UP);
@@ -220,7 +237,12 @@ describe('MatchHandler', () => {
       const guild = createFakeGuild();
       const error = failOnce(guild.channels.create, new Error('Missing Permissions'));
 
-      const handler = new MatchHandler(client as any, guild as any, createFakeCategory() as any, createMatch(2));
+      const handler = new MatchHandler({
+        client: client as any,
+        guild: guild as any,
+        category: createFakeCategory() as any,
+        match: createMatch(2),
+      });
 
       await expect(handler.initialize()).rejects.toBe(error);
       expect(client.listenerCount('interactionCreate')).toBe(0);
@@ -1121,40 +1143,197 @@ describe('MatchHandler', () => {
 
     // Tournament players may never have used a queue, so PlayerService has never heard of them.
     it('runs and closes a match whose players are unknown to the player service', async () => {
-      const client = createFakeClient();
-      const guild = createFakeGuild();
-      const onMatchClose = jest.fn();
-      const onMatchResult = jest.fn(async () => undefined);
-      const handler = new MatchHandler(
-        client as any,
-        guild as any,
-        createFakeCategory() as any,
-        createMatch(2),
-        undefined,
-        onMatchClose,
-        null,
-        onMatchResult,
-      );
-      await handler.initialize();
-      const click = async (button: Button, userId: string) => {
-        client.emit('interactionCreate', createFakeButtonInteraction(`${button}_${MATCH_ID}`, userId));
-        await flushPromises();
-      };
+      const t = await setup(2, { knownPlayers: false });
 
-      await click('ready', 'p1');
-      await click('ready', 'p2');
-      expect(handler.getState()).toBe(MatchState.IN_PROGRESS);
-      await click('vote_team2', 'p1');
-      await click('vote_team2', 'p2');
-      expect(handler.getState()).toBe(MatchState.COMPLETED);
+      await t.readyAll();
+      expect(t.handler.getState()).toBe(MatchState.IN_PROGRESS);
+      await t.vote([
+        ['p1', 'team2'],
+        ['p2', 'team2'],
+      ]);
+      expect(t.handler.getState()).toBe(MatchState.COMPLETED);
       await advanceTime(CLOSE_DELAY);
 
-      expect(handler.getState()).toBe(MatchState.CLOSED);
-      expect(onMatchResult).toHaveBeenCalledTimes(1);
-      expect(onMatchClose).toHaveBeenCalledTimes(1);
-      expect(guild.createdChannels.every((channel) => channel.deleted)).toBe(true);
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(t.callbacks).toEqual(['result', 'close']);
+      expect(t.guild.createdChannels.every((channel) => channel.deleted)).toBe(true);
       expect(playerService.setPlayerMatch).not.toHaveBeenCalled();
       expect(playerService.get('p1')).toBeUndefined();
+    });
+  });
+
+  describe('options', () => {
+    /** The custom ids of the buttons on the match message as last posted or edited. */
+    const buttonIds = (t: Awaited<ReturnType<typeof setup>>): string[] => {
+      const message = t.textChannel.sentMessages[0];
+      const payload = message.edits.length > 0 ? message.edits[message.edits.length - 1] : message.payload;
+      return payload.components.flatMap((row: any) => row.components.map((button: any) => button.data.custom_id));
+    };
+
+    it('uses the queue behaviour by default', () => {
+      expect(DEFAULT_MATCH_HANDLER_OPTIONS).toEqual({
+        readyTimeoutMs: READY_TIMEOUT,
+        voteTimeoutMs: VOTE_TIMEOUT,
+        closeDelayMs: CLOSE_DELAY,
+        allowCancelVote: true,
+        createVoiceChannels: true,
+        onReadyTimeout: 'cancel',
+      });
+    });
+
+    it('keeps the defaults for options that are left out or undefined', async () => {
+      const t = await setup(2, { handlerOptions: { readyTimeoutMs: undefined, closeDelayMs: 500 } });
+
+      await advanceTime(READY_TIMEOUT - 1);
+      expect(t.handler.getState()).toBe(MatchState.READY_UP);
+      await advanceTime(1);
+      expect(t.handler.getState()).toBe(MatchState.CANCELLED);
+      await advanceTime(500);
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+    });
+
+    it('honours a short ready timeout', async () => {
+      const t = await setup(2, { handlerOptions: { readyTimeoutMs: 30_000 } });
+      await t.click('ready', 'p1');
+
+      await advanceTime(29_999);
+      expect(t.handler.getState()).toBe(MatchState.READY_UP);
+
+      await advanceTime(1);
+      expect(t.handler.getState()).toBe(MatchState.CANCELLED);
+    });
+
+    it('honours the vote timeout', async () => {
+      const t = await setup(2, { handlerOptions: { voteTimeoutMs: 15 * 60 * 1000 } });
+      await t.readyAll();
+
+      await advanceTime(15 * 60 * 1000 - 1);
+      expect(t.handler.getState()).toBe(MatchState.IN_PROGRESS);
+
+      await advanceTime(1);
+      expect(t.handler.getState()).toBe(MatchState.CANCELLED);
+    });
+
+    it('honours the close delay, after a result and after a cancellation, and names it in the notice', async () => {
+      const completed = await setup(2, { handlerOptions: { closeDelayMs: 60_000 } });
+      await completed.readyAll();
+      await completed.vote([
+        ['p1', 'team1'],
+        ['p2', 'team1'],
+      ]);
+      const notice = completed.textChannel.sentMessages[completed.textChannel.sentMessages.length - 1];
+      expect(notice.payload.embeds[0].data.description).toContain('60 seconds');
+      await advanceTime(59_999);
+      expect(completed.handler.getState()).toBe(MatchState.COMPLETED);
+      await advanceTime(1);
+      expect(completed.handler.getState()).toBe(MatchState.CLOSED);
+
+      const cancelled = await setup(2, { handlerOptions: { closeDelayMs: 1_000 } });
+      await advanceTime(READY_TIMEOUT);
+      await advanceTime(999);
+      expect(cancelled.handler.getState()).toBe(MatchState.CANCELLED);
+      await advanceTime(1);
+      expect(cancelled.handler.getState()).toBe(MatchState.CLOSED);
+    });
+
+    it('says "10 seconds" in the notices by default', async () => {
+      const t = await setup(2);
+      await advanceTime(READY_TIMEOUT);
+
+      const notice = t.textChannel.sentMessages[t.textChannel.sentMessages.length - 1];
+      expect(notice.payload.embeds[0].data.description).toBe(
+        'You can join queues once this match closes. The match will be closed in 10 seconds.',
+      );
+    });
+
+    it('offers the cancel vote by default', async () => {
+      const t = await setup(2);
+      await t.readyAll();
+      await advanceTime(1000);
+
+      expect(buttonIds(t)).toEqual([
+        `vote_team1_${MATCH_ID}`,
+        `vote_team2_${MATCH_ID}`,
+        `vote_cancel_${MATCH_ID}`,
+        `refresh_match_${MATCH_ID}`,
+      ]);
+    });
+
+    it('hides the cancel vote and rejects cancel votes when it is switched off', async () => {
+      const t = await setup(2, { handlerOptions: { allowCancelVote: false } });
+      await t.readyAll();
+      await advanceTime(1000);
+
+      expect(buttonIds(t)).toEqual([`vote_team1_${MATCH_ID}`, `vote_team2_${MATCH_ID}`, `refresh_match_${MATCH_ID}`]);
+      const votesField = t.textChannel.sentMessages[0].edits
+        .slice(-1)[0]
+        .embeds[0].data.fields.find((field: any) => field.name === 'Votes');
+      expect(votesField.value).not.toContain('Cancel');
+
+      await t.vote([['p1', 'team1']]);
+      const rejected = await t.click('vote_cancel', 'p1');
+      await t.click('vote_cancel', 'p2');
+
+      expect(rejected.editReply).toHaveBeenCalledTimes(1);
+      // The rejected click neither counts nor takes the player's earlier vote away.
+      expect(t.match.votes).toEqual({ team1: ['p1'], team2: [], cancel: [] });
+      expect(t.handler.getState()).toBe(MatchState.IN_PROGRESS);
+
+      await t.vote([['p2', 'team1']]);
+      expect(t.handler.getState()).toBe(MatchState.COMPLETED);
+    });
+
+    it('creates no voice channels when they are switched off, and closes cleanly', async () => {
+      const t = await setup(4, { handlerOptions: { createVoiceChannels: false } });
+
+      expect(t.guild.createdChannels).toHaveLength(1);
+      expect(t.match.discordChannelId).toBe(t.textChannel.id);
+      expect(t.match.discordVoiceChannel1Id).toBeNull();
+      expect(t.match.discordVoiceChannel2Id).toBeNull();
+
+      await t.readyAll();
+      await t.vote([
+        ['p1', 'team1'],
+        ['p2', 'team1'],
+        ['p3', 'team1'],
+      ]);
+      await advanceTime(CLOSE_DELAY);
+
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+      expect(t.textChannel.deleted).toBe(true);
+      expect(t.callbacks).toEqual(['result', 'close']);
+    });
+
+    it.each([
+      ['readyTimeoutMs', 0],
+      ['readyTimeoutMs', Number.NaN],
+      ['voteTimeoutMs', Number.POSITIVE_INFINITY],
+      ['voteTimeoutMs', 2 ** 31],
+      ['closeDelayMs', -1],
+    ])('refuses %s = %p instead of arming a timer that fires at once', (option, value) => {
+      const create = () =>
+        new MatchHandler({
+          client: createFakeClient() as any,
+          guild: createFakeGuild() as any,
+          category: createFakeCategory() as any,
+          match: createMatch(2),
+          options: { [option]: value },
+        });
+
+      expect(create).toThrow(option);
+    });
+
+    it('refuses a ready-timeout behaviour it does not implement', () => {
+      const create = () =>
+        new MatchHandler({
+          client: createFakeClient() as any,
+          guild: createFakeGuild() as any,
+          category: createFakeCategory() as any,
+          match: createMatch(2),
+          options: { onReadyTimeout: 'forfeit' as any },
+        });
+
+      expect(create).toThrow('onReadyTimeout');
     });
   });
 
