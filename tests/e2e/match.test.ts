@@ -537,9 +537,8 @@ describe('2v2 match', () => {
       expect(match.channel.latest?.embed?.description).toBe(
         'You can join queues once this match closes. The match will be closed in 10 seconds.',
       );
-      expect(results.history).toHaveLength(1);
-      expect(results.history[0].embed?.title).toBe('Match Cancelled ❌');
-      expect(fields(results.history[0]).Result).toBe('Match cancelled');
+      // The results channel is for results: a cancelled match is not posted there.
+      expect(results.history).toEqual([]);
       expect((await match.players[0].clickIn(queue, 'Join Queue')).content).toBe('You are already in a match!');
 
       await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
@@ -550,6 +549,7 @@ describe('2v2 match', () => {
         expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
         expect(player.dms()[0].embed?.title).toBe('Match Cancelled ❌');
       }
+      expect(results.history).toEqual([]);
       expect(world.results()).toEqual([]);
       expect(world.ratings()).toEqual([]);
       expect(fields(world.channel('duel-leaderboard').history[0])).toEqual({});
@@ -775,9 +775,9 @@ describe('matches in parallel', () => {
 
     expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
     expect(world.results()).toHaveLength(1);
+    // Only the completed match is posted to the results channel.
     expect(world.channel('duel-results').history.map((message) => message.embed?.title)).toEqual([
       'Match Completed 🏆',
-      'Match Cancelled ❌',
     ]);
     expect(world.logs.error).toEqual([]);
   });
@@ -1094,6 +1094,9 @@ describe('the one-player test queue of the production config', () => {
 
     expect(fields(channel.history[0])).toMatchObject({ Red: alice.mention, Blue: '—' });
     expect(fields(channel.history[0])['❌ Status']).toContain('Match Cancelled');
-    expect(fields(world.channel('test-results').history[0])).toMatchObject({ Blue: '—', Result: 'Match cancelled' });
+    // The summary that used to go to the results channel as well: the player's DM, final once the match is closed.
+    await world.advance(CLOSE_DELAY_MS);
+    expect(fields(alice.dms()[0])).toMatchObject({ Blue: '—', Result: 'Match cancelled' });
+    expect(world.channel('test-results').history).toEqual([]);
   });
 });

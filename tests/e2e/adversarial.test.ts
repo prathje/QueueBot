@@ -419,7 +419,7 @@ describe('rating manipulation', () => {
     expect(world.results()).toHaveLength(doc.outcome === 'completed' ? 1 : 0);
     expect(world.ratings()).toHaveLength(doc.outcome === 'completed' ? 4 : 0);
     if (doc.outcome === 'completed') expect(world.results()[0].winningTeam).toBe(doc.winningTeam);
-    expect(world.channel('duel-results').history).toHaveLength(1);
+    expect(world.channel('duel-results').history).toHaveLength(doc.outcome === 'completed' ? 1 : 0);
     expectNoErrors();
   });
 
@@ -838,7 +838,7 @@ describe('griefing', () => {
     expect(world.channelsUnder('Duel Arena')).toHaveLength(5);
     expect(world.discord.guild.channels.cache.size).toBe(channelsBefore);
     expect(jest.getTimerCount()).toBe(timersBefore);
-    expect(world.channel('duel-results').history).toHaveLength(12);
+    expect(world.channel('duel-results').history).toEqual([]);
     expectNoErrors();
   });
 
@@ -1070,9 +1070,10 @@ describe('griefing', () => {
   });
 
   // Two colluding accounts ready up, vote to cancel and auto-join in a loop. Without a limit every round took ~11
-  // seconds and cost three channel creations and deletions and two DMs - unbounded channel churn against Discord's
-  // rate limits (which stall the matchmaking of every gamemode, as it runs under one global mutex). Now a cancelled
-  // match puts its players on a one-minute cooldown, which the auto-join does not get around.
+  // seconds and cost three channel creations and deletions, two DMs and a post in the public results channel -
+  // unbounded channel churn against Discord's rate limits (which stall the matchmaking of every gamemode, as it runs
+  // under one global mutex) and a spammed results channel. Now a cancelled match puts its players on a one-minute
+  // cooldown, which the auto-join does not get around, and cancelled matches are not posted to the results channel.
   it('two accounts cannot churn through matches in a cancel and auto-join loop: each round costs them a minute', async () => {
     let match = await startMatch(world, 'duel-1v1', ['alt-one', 'alt-two']);
     const [one, two] = match.players;
@@ -1104,6 +1105,8 @@ describe('griefing', () => {
       await readyUp(world, match);
     }
 
+    // Nothing of it shows in the public results channel.
+    expect(world.channel('duel-results').history).toEqual([]);
     // It used to be 16 matches in three minutes.
     expect(world.matches().length).toBeLessThanOrEqual(4);
     expect(refusals).toBeGreaterThan(20);

@@ -33,6 +33,7 @@ A `MatchHandler` is created with one config object (`MatchHandlerConfig`): `clie
 - `onMatchResultTimeoutMs` (30 s): how long the end of a completed match waits for `onMatchResult`; after that the match is reported and closed without it (logged as an error).
 - `allowCancelVote` (true): whether the players can vote to cancel.
 - `createVoiceChannels` (true): whether a voice channel is created per team.
+- `postCancelledToResultsChannel` (false): whether cancelled matches are posted to the results channel too. By default only completed matches are; a force-cancelled match is never posted.
 
 Callbacks, in the order they are called for one match:
 1. `onMatchResult(matchResult)`: completed matches only, and only if the `MatchResult` was stored. The gamemode uses it to update ratings and leaderboard.

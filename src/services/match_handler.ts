@@ -53,6 +53,11 @@ export interface MatchHandlerOptions {
   createVoiceChannels: boolean;
   /** What happens when not everyone is ready in time. 'cancel' (cancel the match) is the only behaviour so far. */
   onReadyTimeout: 'cancel';
+  /**
+   * Whether a match that was cancelled (ready timeout, vote timeout, cancel vote) is posted to the results channel
+   * like a completed one. Off by default: the results channel shows results. A force-cancelled match is never posted.
+   */
+  postCancelledToResultsChannel: boolean;
 }
 
 export const DEFAULT_MATCH_HANDLER_OPTIONS: Readonly<MatchHandlerOptions> = Object.freeze({
@@ -63,6 +68,7 @@ export const DEFAULT_MATCH_HANDLER_OPTIONS: Readonly<MatchHandlerOptions> = Obje
   allowCancelVote: true,
   createVoiceChannels: true,
   onReadyTimeout: 'cancel',
+  postCancelledToResultsChannel: false,
 });
 
 /**
@@ -108,7 +114,7 @@ export interface MatchHandlerConfig {
   category: CategoryChannel;
   /** The match to run, with its teams already set. The handler takes ownership of this object. */
   match: IMatch;
-  /** Channel that gets a summary of every finished match. */
+  /** Channel that gets a summary of every completed match (and of cancelled ones with postCancelledToResultsChannel). */
   resultsChannel?: TextChannel | null;
   /** Re-queues the players who asked for auto-join after the match is closed. Without it the button is not shown. */
   onPlayersJoinQueue?: ((playerIds: string[], queueId: string) => Promise<boolean>) | null;
@@ -1175,8 +1181,9 @@ export class MatchHandler {
 
       console.log(`Match ${this.match.id} cancelled: ${reason}`);
 
-      // Post to results channel for cancelled matches
-      await this.postToResultsChannel();
+      if (this.options.postCancelledToResultsChannel) {
+        await this.postToResultsChannel();
+      }
       return event;
     }, event);
     return this.endPromise;

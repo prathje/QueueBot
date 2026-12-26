@@ -549,7 +549,7 @@ describe('MatchHandler', () => {
       await advanceTime(1);
       expect(t.handler.getState()).toBe(MatchState.CANCELLED);
       expect(persistedState()).toBe(MatchState.CANCELLED);
-      expect(t.resultsChannel.sentMessages).toHaveLength(1);
+      expect(t.resultsChannel.sentMessages).toHaveLength(0);
       expect(t.onMatchClose).not.toHaveBeenCalled();
 
       await advanceTime(CLOSE_DELAY);
@@ -685,7 +685,7 @@ describe('MatchHandler', () => {
         ['p4', 'cancel'],
       ]);
       expect(t.handler.getState()).toBe(MatchState.CANCELLED);
-      expect(t.resultsChannel.sentMessages).toHaveLength(1);
+      expect(t.resultsChannel.sentMessages).toHaveLength(0);
 
       await advanceTime(CLOSE_DELAY);
 
@@ -1332,6 +1332,67 @@ describe('MatchHandler', () => {
         allowCancelVote: true,
         createVoiceChannels: true,
         onReadyTimeout: 'cancel',
+        postCancelledToResultsChannel: false,
+      });
+    });
+
+    describe('postCancelledToResultsChannel', () => {
+      const cancelByVote = async (handlerOptions?: Partial<MatchHandlerOptions>) => {
+        const t = await setup(4, { handlerOptions });
+        await t.readyAll();
+        await t.vote([
+          ['p1', 'cancel'],
+          ['p2', 'cancel'],
+          ['p3', 'cancel'],
+        ]);
+        await advanceTime(CLOSE_DELAY);
+        return t;
+      };
+
+      it('by default posts no cancelled match to the results channel, whatever cancelled it', async () => {
+        const voted = await cancelByVote();
+        const notReady = await setup(4);
+        await advanceTime(READY_TIMEOUT + CLOSE_DELAY);
+        const noResult = await setup(4);
+        await noResult.readyAll();
+        await advanceTime(VOTE_TIMEOUT + CLOSE_DELAY);
+
+        for (const t of [voted, notReady, noResult]) {
+          expect(t.handler.getState()).toBe(MatchState.CLOSED);
+          expect(t.resultsChannel.sentMessages).toHaveLength(0);
+        }
+      });
+
+      it('by default still posts a completed match', async () => {
+        const t = await setup(4);
+        await t.readyAll();
+        await t.vote([
+          ['p1', 'team1'],
+          ['p2', 'team1'],
+          ['p3', 'team1'],
+        ]);
+
+        expect(t.resultsChannel.sentMessages).toHaveLength(1);
+        expect(t.resultsChannel.sentMessages[0].payload.embeds[0].data.title).toBe('Match Completed 🏆');
+      });
+
+      it('when switched on posts cancelled matches too', async () => {
+        const voted = await cancelByVote({ postCancelledToResultsChannel: true });
+        const notReady = await setup(4, { handlerOptions: { postCancelledToResultsChannel: true } });
+        await advanceTime(READY_TIMEOUT + CLOSE_DELAY);
+
+        for (const t of [voted, notReady]) {
+          expect(t.resultsChannel.sentMessages).toHaveLength(1);
+          expect(t.resultsChannel.sentMessages[0].payload.embeds[0].data.title).toBe('Match Cancelled ❌');
+        }
+      });
+
+      it('never posts a force-cancelled match', async () => {
+        const t = await setup(4, { handlerOptions: { postCancelledToResultsChannel: true } });
+
+        await t.handler.forceCancel('admin');
+
+        expect(t.resultsChannel.sentMessages).toHaveLength(0);
       });
     });
 
@@ -2093,7 +2154,7 @@ describe('MatchHandler', () => {
       expect(t.onMatchEnd).toHaveBeenCalledWith(
         expect.objectContaining({ reason: 'ready_timeout', notReadyPlayers: ['p1', 'p2'] }),
       );
-      expect(resultsPost(t)).toEqual({ title: 'Match Cancelled ❌', result: 'Match cancelled' });
+      expect(t.resultsChannel.sentMessages).toHaveLength(0);
       expect(MatchResultModel.fake.instances).toHaveLength(0);
       expect(MatchModel.fake.docs[0]).toMatchObject({ state: MatchState.CLOSED, outcome: 'cancelled' });
 
