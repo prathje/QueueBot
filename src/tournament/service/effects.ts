@@ -15,7 +15,9 @@ export type CouncilEffect =
   | { kind: 'teamRestored'; team: PremadeTeam; members: string[] }
   | { kind: 'mapRemoved' | 'mapRestored'; map: string }
   | { kind: 'electionClosed' | 'electionReopened' }
-  | { kind: 'candidateOut' | 'candidateBack'; playerId: string };
+  | { kind: 'candidateOut' | 'candidateBack'; playerId: string }
+  /** Out of the queues, or free to join them, whatever the tournament would say. Works by standing, see queue_hold.ts. */
+  | { kind: 'queueLocked' | 'queueReleased'; playerId: string };
 
 export function describeEffect(effect: CouncilEffect): string {
   switch (effect.kind) {
@@ -35,6 +37,10 @@ export function describeEffect(effect: CouncilEffect): string {
       return `took <@${effect.playerId}> out of the council election`;
     case 'candidateBack':
       return `let <@${effect.playerId}> back into the council election`;
+    case 'queueLocked':
+      return `locked <@${effect.playerId}> out of the queues until the tournament is over`;
+    case 'queueReleased':
+      return `released <@${effect.playerId}> for the queues`;
   }
 }
 
@@ -61,6 +67,10 @@ export function inverseOf(effect: CouncilEffect, meta: ServiceMeta): CouncilEffe
       return { ...effect, kind: 'candidateBack' };
     case 'candidateBack':
       return { ...effect, kind: 'candidateOut' };
+    case 'queueLocked':
+      return { ...effect, kind: 'queueReleased' };
+    case 'queueReleased':
+      return { ...effect, kind: 'queueLocked' };
   }
 }
 
@@ -80,6 +90,10 @@ export function applyEffect(effect: CouncilEffect, meta: ServiceMeta, rules: { t
     case 'candidateOut':
     case 'candidateBack':
       return setBarred(meta, effect.playerId, effect.kind === 'candidateOut');
+    case 'queueLocked':
+    case 'queueReleased':
+      // The record of the decision is all there is to it.
+      return meta.phase === 'running' ? meta : null;
   }
 }
 

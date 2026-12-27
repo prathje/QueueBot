@@ -136,6 +136,7 @@ import { buttonId } from './ids';
 import { looksOurs, SeatAccess } from './seats';
 import { PlayerDesk } from './player_desk';
 import { PLAYER_TEXT } from './player_render';
+import { keptOutOf } from './queue_hold';
 import type { TournamentPorts } from './ports';
 import { howToDecide, TournamentRunner, votesText, WithdrawalResult } from './runner';
 import {
@@ -145,7 +146,6 @@ import {
   gameDurationText,
   hasSomethingLeft,
   participantsOf,
-  queueBlockedOf,
   runSettingsOf,
   knownMapsOf,
 } from './running';
@@ -599,7 +599,8 @@ export class TournamentService {
       ports: {
         createMatch: (spec) => this.lock.detached(() => this.ports.createMatch(spec)),
         isInMatch: (playerId) => this.ports.isInMatch(playerId),
-        syncQueueBlock: (tournament, playerIds) => this.ports.syncQueueBlock(tournament, playerIds),
+        syncQueueBlock: (tournament, playerIds, byCouncil) =>
+          this.ports.syncQueueBlock(tournament, playerIds, byCouncil),
         ratingOrdinals: (playerIds) => this.ports.ratingOrdinals(playerIds),
         ratedQueueMatches: (playerId, atMost) => this.ports.ratedQueueMatches(playerId, atMost),
         storedResults: (tournamentId) => this.ports.storedResults(tournamentId),
@@ -2368,7 +2369,8 @@ export class TournamentService {
     );
 
     // Out of the queues before anything else; the DMs go out in the background.
-    await this.ports.syncQueueBlock({ id: record.id, name: record.name }, queueBlockedOf(state));
+    const kept = keptOutOf(state, started.meta);
+    await this.ports.syncQueueBlock({ id: record.id, name: record.name }, kept.players, kept.byCouncil);
     const started_state = state;
     this.dmLater(participantsOf(state), (playerId) => {
       const team = started_state.teams.find((candidate) => candidate.players.includes(playerId));
@@ -3239,6 +3241,10 @@ export class TournamentService {
         );
       } else if (action?.effect?.kind === 'teamDissolved') {
         this.dmLater(action.effect.members, PLAYER_TEXT.takenOutDm(action.effect.team, record.name));
+      } else if (action?.effect?.kind === 'queueLocked') {
+        this.dmLater([action.effect.playerId], TEXT.queueLockedDm(record.name));
+      } else if (action?.effect?.kind === 'queueReleased') {
+        this.dmLater([action.effect.playerId], TEXT.queueReleasedDm(record.name));
       } else if (action?.type === 'removed' && action.playerId) {
         this.dmLater([action.playerId], TEXT.removedByCouncilDm(record.name));
       }

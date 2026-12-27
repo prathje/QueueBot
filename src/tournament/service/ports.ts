@@ -118,9 +118,14 @@ export interface TournamentPorts {
   isInMatch(playerId: string): boolean;
   /**
    * Makes exactly these players the ones the tournament keeps out of the queues: who is new is taken out of the
-   * queues they wait in, who is no longer listed is free again.
+   * queues they wait in, who is no longer listed is free again. `byCouncil`: those of them the council locked, who have
+   * nothing to play themselves.
    */
-  syncQueueBlock(tournament: { id: string; name: string }, playerIds: readonly string[]): Promise<void>;
+  syncQueueBlock(
+    tournament: { id: string; name: string },
+    playerIds: readonly string[],
+    byCouncil?: readonly string[],
+  ): Promise<void>;
   /** Rating ordinal of each player in this gamemode; a player without a rating is left out. */
   ratingOrdinals(playerIds: readonly string[]): Promise<Map<string, number>>;
   /**

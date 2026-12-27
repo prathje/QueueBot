@@ -65,8 +65,9 @@ import { cycleDecisions } from './cycle_decisions';
 import { activeEnrolments, applyEnrolment, CapacityRules } from './enrolment';
 import { openProposals, rankMaps } from './map_vote';
 import { MAX_START_AHEAD_MS } from './limits';
+import { holdOf, keptOutOf } from './queue_hold';
 import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
-import { RunSettings, runSettingsOf, standbyInUse } from './running';
+import { hasSomethingLeft, RunSettings, runSettingsOf, standbyInUse } from './running';
 import {
   changeLines,
   electionViewOf,
@@ -674,6 +675,69 @@ export function outsidersOf({ meta, state }: Pick<FlowContext, 'meta' | 'state'>
     .map(({ playerId }) => playerId);
 }
 
+/** Who is kept out of the queues, and changing that by hand for one player. */
+function queuesScreen(ctx: FlowContext, path: readonly string[]): Screen {
+  const { state, meta } = ctx;
+  if (meta.phase !== 'running' || ['completed', 'cancelled'].includes(getPhase(state))) {
+    return text('The tournament is over: it keeps nobody out of the queues.');
+  }
+  const actions = meta.council?.actions ?? [];
+  const kept = new Set(keptOutOf(state, meta).players);
+  const everybody = [
+    ...new Set([...state.teams.flatMap((team) => [...team.players, ...team.formerPlayers]), ...state.standby]),
+  ];
+  const status = (playerId: string): string => {
+    const hold = holdOf(actions, playerId);
+    if (hold) return `${hold} by the council`;
+    return kept.has(playerId) ? 'kept out: has something to play' : 'free: nothing left to play';
+  };
+  const [playerId, what] = path;
+  if (playerId === undefined) {
+    return menu(
+      '**Queues** — who takes part is kept out of the queues while they have something to play. For whom do you want ' +
+        'to decide that yourself?',
+      everybody.map((id) => ({ value: id, label: nameOf(ctx, id), description: status(id) })),
+      'Pick a player',
+    );
+  }
+  if (!everybody.includes(playerId)) return text(STALE);
+  const hold = holdOf(actions, playerId);
+  if (what === undefined) {
+    return menu(
+      `<@${playerId}>: ${status(playerId)}.${hold ? ' **Undo** of that decision lets the rule decide again.' : ''}`,
+      [
+        ...(hold === 'locked' ? [] : [{ value: 'lock', label: 'Lock: no queues until the tournament is over' }]),
+        ...(hold === 'released' ? [] : [{ value: 'release', label: 'Release: free to join queues from now on' }]),
+      ],
+      'What should happen?',
+    );
+  }
+  if ((what !== 'lock' && what !== 'release') || hold === (what === 'lock' ? 'locked' : 'released')) return text(STALE);
+  const effect: CouncilEffect = { kind: what === 'lock' ? 'queueLocked' : 'queueReleased', playerId };
+  return confirm({
+    title:
+      what === 'lock'
+        ? `Lock <@${playerId}> out of the queues until the tournament is over`
+        : `Release <@${playerId}> for the queues`,
+    lines:
+      what === 'lock'
+        ? ['Also when they have nothing left to play. They leave the queues they wait in; a match they are in goes on.']
+        : [
+            'Also when they still have something to play. Nothing else changes: they stay in the tournament.',
+            ...(hasSomethingLeft(state, playerId)
+              ? ['⚠️ Should they be in a queue match when their next match is due, that match waits for them.']
+              : []),
+          ],
+    undo: 'Undo restores what was decided before, or the rule. It ends with the tournament by itself.',
+    fingerprint: `queue:${playerId}:${hold}`,
+    execute: {
+      kind: 'meta',
+      action: { type: 'effect', effect },
+      change: (current) => applyEffect(effect, current, ctx.rules),
+    },
+  });
+}
+
 function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const { state, meta } = ctx;
   if (meta.phase === 'registration' || meta.phase === 'checkin') return signUpScreen(ctx, path);
@@ -701,10 +765,20 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
               },
             ]
           : []),
+        ...(meta.phase === 'running' && getPhase(state) !== 'completed'
+          ? [
+              {
+                value: 'queues',
+                label: 'Queues: lock or release a player',
+                description: `${keptOutOf(state, meta).players.length} players are kept out of the queues right now`,
+              },
+            ]
+          : []),
       ],
       'Pick a team',
     );
   }
+  if (teamId === 'queues') return queuesScreen(ctx, path.slice(1));
   const team = state.teams.find((candidate) => candidate.id === teamId);
   if (!team && teamId !== 'standby') return text(STALE);
   const print = JSON.stringify([state.teams.map((t) => [t.id, t.players, t.withdrawn]), state.standby]);
@@ -1318,7 +1392,7 @@ function undoScreen(ctx: FlowContext, id: string): Screen {
     lines: [...taken.lines, ...seatLines(ctx, taken.meta, taken.action.effect)],
     undo: 'This undo can be undone itself.',
     // What it does has to be what was shown; the minutes until the start are not.
-    fingerprint: `${fingerprint}:${JSON.stringify([taken.lines.length, taken.action.effect, meta.startAt, taken.action.enrolment?.status])}`,
+    fingerprint: `${fingerprint}:${JSON.stringify([taken.print ?? taken.lines.length, taken.action.effect, meta.startAt, taken.action.enrolment?.status])}`,
     execute: {
       kind: 'meta',
       action: { type: 'undo', target: decision.id, ...taken.action },

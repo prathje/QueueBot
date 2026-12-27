@@ -220,18 +220,25 @@ export class TournamentBridge implements TournamentPorts {
     return this.playerService.isPlayerInMatch(playerId);
   }
 
-  async syncQueueBlock(tournament: { id: string; name: string }, playerIds: readonly string[]): Promise<void> {
+  async syncQueueBlock(
+    tournament: { id: string; name: string },
+    playerIds: readonly string[],
+    byCouncil: readonly string[] = [],
+  ): Promise<void> {
     const wanted = new Set(playerIds);
     const blocked = this.playerService.getTournamentBlockedPlayers(tournament.id);
     const released = blocked.filter((id) => !wanted.has(id));
-    const added = playerIds.filter((id) => !blocked.includes(id));
     if (released.length > 0) this.playerService.clearTournamentBlock(released, tournament.id);
-    if (added.length > 0) {
-      await this.playerService.setTournamentBlock(added, {
-        tournamentId: tournament.id,
-        tournamentName: tournament.name,
-      });
-    }
+    const block = { tournamentId: tournament.id, tournamentName: tournament.name };
+    const current = new Map(blocked.map((id) => [id, this.playerService.getTournamentBlock(id, tournament.id)]));
+    // Also when only the reason is another one now: the player is told it.
+    const changed = (id: string): boolean =>
+      !current.get(id) || (current.get(id)?.byCouncil === true) !== byCouncil.includes(id);
+    const [own, hand] = [false, true].map((locked) =>
+      playerIds.filter((id) => byCouncil.includes(id) === locked && changed(id)),
+    );
+    if (own.length > 0) await this.playerService.setTournamentBlock(own, block);
+    if (hand.length > 0) await this.playerService.setTournamentBlock(hand, { ...block, byCouncil: true });
   }
 
   async ratingOrdinals(playerIds: readonly string[]): Promise<Map<string, number>> {

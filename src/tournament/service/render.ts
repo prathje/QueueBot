@@ -808,6 +808,12 @@ export const TEXT = {
     `<#${weeklyChannelId}>.`,
   removedByCouncilDm: (name: string): string =>
     `The council has taken you out of **${inlineName(name, 100)}**. If you think this is a mistake, talk to the council.`,
+  queueLockedDm: (name: string): string =>
+    `The council of **${inlineName(name, 100)}** keeps you out of the queues until the tournament is over. If you think ` +
+    'this is a mistake, talk to the council.',
+  queueReleasedDm: (name: string): string =>
+    `The council of **${inlineName(name, 100)}** has released you: you can join queues although the tournament goes on. ` +
+    'Should you still have a match in it, you get the link by DM as usual.',
   putIntoTeamDm: (name: string, teamName: string): string =>
     `🔁 The council has put you into **${inlineName(teamName, 60)}** in **${inlineName(name, 100)}**. You get the link to ` +
     'your matches by DM; until the tournament is over for you, you cannot join queues.',

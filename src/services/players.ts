@@ -25,10 +25,18 @@ function penaltyState(stored: StoredPenaltyState): Required<StoredPenaltyState> 
 export interface TournamentQueueBlock {
   tournamentId: string;
   tournamentName: string;
+  /** The council of the tournament decided it; the player may have nothing left to play in it. */
+  byCouncil?: boolean;
 }
 
 /** What a player who takes part in a running tournament is told when they click Join. */
 export function tournamentBlockJoinRefusal(block: TournamentQueueBlock): string {
+  if (block.byCouncil) {
+    return (
+      `The council of the tournament **${block.tournamentName}** keeps you out of the queues until the tournament is ` +
+      'over. Talk to the council if you think this is a mistake.'
+    );
+  }
   return (
     `You are playing in the tournament **${block.tournamentName}**, so you cannot join a queue until it is over ` +
     'for you (it ends, or you withdraw from it).'
@@ -376,9 +384,10 @@ export class PlayerService {
     }
   }
 
-  /** The tournament that keeps this player out of the queues right now, or null. */
-  getTournamentBlock(discordId: string): TournamentQueueBlock | null {
+  /** The tournament that keeps this player out of the queues right now, or null; `tournamentId`: only this one. */
+  getTournamentBlock(discordId: string, tournamentId?: string): TournamentQueueBlock | null {
     const blocks = this.tournamentBlocks.get(discordId);
+    if (tournamentId !== undefined) return blocks?.get(tournamentId) ?? null;
     return blocks ? (blocks.values().next().value ?? null) : null;
   }
 

@@ -10,6 +10,7 @@ import { electionOf } from './election';
 import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment, isActive } from './enrolment';
 import { mapVoteOf } from './map_vote';
 import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
+import { holdOf } from './queue_hold';
 import { beforeStart, checkinsOf, moveStart, startTimesOf, withCheckins } from './start_times';
 import { membersOf, PremadeTeam, restoreWithTeam, teamById, teamsOf } from './teams';
 import { discordTimeWithRelative } from './time';
@@ -40,6 +41,8 @@ export type TakenBack =
       /** What the record needs so that this undo can be undone. */
       action: Pick<CouncilAction, 'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'effect' | 'checkins'>;
       lines: string[];
+      /** What it leads to, where `lines` and `action` do not tell: the confirm step is shown again when it changes. */
+      print?: string;
     }
   /** Why not, and what to do instead. */
   | { refusal: string };
@@ -113,6 +116,9 @@ const keyOf = (effect: CouncilEffect): string => {
     case 'candidateOut':
     case 'candidateBack':
       return `candidate:${effect.playerId}`;
+    case 'queueLocked':
+    case 'queueReleased':
+      return `queue:${effect.playerId}`;
   }
 };
 
@@ -131,6 +137,9 @@ function applies(meta: ServiceMeta, effect: CouncilEffect): boolean {
     case 'candidateOut':
     case 'candidateBack':
       return electionOf(meta).barred?.includes(effect.playerId) === true;
+    case 'queueLocked':
+    case 'queueReleased':
+      return holdOf(meta.council?.actions ?? [], effect.playerId) !== null;
   }
 }
 
@@ -156,6 +165,9 @@ function settled(meta: ServiceMeta, effect: CouncilEffect): TakenBack {
         `${electionOf(meta).result ? 'Another election has replaced this one' : 'The votes were never counted'}, so it ` +
           `would change nothing about who has a seat. ${BY_HAND}`,
       );
+    case 'queueLocked':
+    case 'queueReleased':
+      return tooLate(meta, null, 'It keeps nobody out of the queues any more.');
   }
 }
 
@@ -168,6 +180,7 @@ function takeBackEffect(
   inForce: boolean,
 ): TakenBack {
   const key = keyOf(decided);
+  if (decided.kind === 'queueLocked' || decided.kind === 'queueReleased') return takeBackHold(meta, decided, after);
   const early = beforeStart(meta, now);
   if (!early && (isBeforeStartOnly(decided) || !(inForce || meta.phase === 'checkin'))) {
     return settled(meta, decided);
@@ -217,6 +230,30 @@ function takeBackEffect(
     };
   }
   return { meta: changed, action: { effect }, lines: [`With this the council ${describeEffect(effect)}.`] };
+}
+
+/** What stands about the queues of a player after an undo: another decision of the council, or the rule again. */
+function takeBackHold(
+  meta: ServiceMeta,
+  decided: Extract<CouncilEffect, { kind: 'queueLocked' | 'queueReleased' }>,
+  after: readonly CouncilAction[],
+): TakenBack {
+  if (meta.phase !== 'running') return settled(meta, decided);
+  const { playerId } = decided;
+  const [was, is] = [holdOf(meta.council?.actions ?? [], playerId), holdOf(after, playerId)];
+  const who = `<@${playerId}>`;
+  const standing = after.filter(
+    ({ type, undoneBy, effect }) => type === 'effect' && !undoneBy && effect && keyOf(effect) === keyOf(decided),
+  );
+  const line =
+    was === is
+      ? stillStands(standing[standing.length - 1])
+      : is === 'locked'
+        ? `${who} is locked out of the queues then, until the tournament is over.`
+        : is === 'released'
+          ? `${who} is free to join queues then.`
+          : `The rule decides about ${who} again: kept out of the queues while they have something to play.`;
+  return { meta, action: {}, lines: [line], print: `${is}` };
 }
 
 type Dissolved = Extract<CouncilEffect, { kind: 'teamDissolved' | 'teamRestored' }>;

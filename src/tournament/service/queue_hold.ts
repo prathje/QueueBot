@@ -1,0 +1,52 @@
+/**
+ * Who a tournament keeps out of the queues: whoever still has something to play (queueBlockedOf), unless the council
+ * decided otherwise about a player. Its newest decision about them that stands counts, whatever happens in the
+ * tournament meanwhile; without one the rule decides. Only while the tournament is played. Pure.
+ */
+import { getPhase } from '../queries';
+import type { TournamentState } from '../types';
+import type { CouncilAction, ServiceMeta } from './meta';
+import { queueBlockedOf } from './running';
+
+/** Kept out, or let in, by hand. */
+export type QueueHold = 'locked' | 'released';
+
+/** What the council decided about this player's queues, by the decisions given (oldest first); null: nothing stands. */
+export function holdOf(actions: readonly CouncilAction[], playerId: string): QueueHold | null {
+  let hold: QueueHold | null = null;
+  for (const { type, effect, undoneBy } of actions) {
+    if (type !== 'effect' || undoneBy) continue;
+    if (effect?.kind !== 'queueLocked' && effect?.kind !== 'queueReleased') continue;
+    if (effect.playerId === playerId) hold = effect.kind === 'queueLocked' ? 'locked' : 'released';
+  }
+  return hold;
+}
+
+/** Every player about whom a decision stands. */
+export function holdsOf(meta: Pick<ServiceMeta, 'council'>): Map<string, QueueHold> {
+  const holds = new Map<string, QueueHold>();
+  const actions = meta.council?.actions ?? [];
+  for (const { effect } of actions) {
+    if (effect?.kind !== 'queueLocked' && effect?.kind !== 'queueReleased') continue;
+    const hold = holdOf(actions, effect.playerId);
+    if (hold) holds.set(effect.playerId, hold);
+  }
+  return holds;
+}
+
+export interface KeptOut {
+  players: string[];
+  /** Those of them who are only kept out because the council said so. */
+  byCouncil: string[];
+}
+
+export function keptOutOf(state: TournamentState, meta: Pick<ServiceMeta, 'council'>): KeptOut {
+  const phase = getPhase(state);
+  if (phase === 'completed' || phase === 'cancelled') return { players: [], byCouncil: [] };
+  const holds = holdsOf(meta);
+  const byRule = queueBlockedOf(state).filter((playerId) => holds.get(playerId) !== 'released');
+  const byCouncil = [...holds].flatMap(([playerId, hold]) =>
+    hold === 'locked' && !byRule.includes(playerId) ? [playerId] : [],
+  );
+  return { players: [...byRule, ...byCouncil], byCouncil };
+}

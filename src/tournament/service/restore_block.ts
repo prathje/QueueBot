@@ -5,8 +5,8 @@
  */
 import { replay } from '../reducer';
 import type { TournamentStore } from '../storage/types';
-import { parseMeta } from './meta';
-import { queueBlockedOf } from './running';
+import { parseMeta, ServiceMeta } from './meta';
+import { keptOutOf } from './queue_hold';
 
 export interface RestoredBlock {
   tournamentId: string;
@@ -19,24 +19,24 @@ const RETRY_MS = 1000;
 async function blockOf(
   store: TournamentStore,
   gamemodeId: string,
-): Promise<{ id: string; name: string; players: string[] } | null> {
+): Promise<{ id: string; name: string; players: string[]; byCouncil: string[] } | null> {
   const record = await store.findActiveByGamemode(gamemodeId);
   if (!record) return null;
-  let phase: string;
+  let meta: ServiceMeta;
   try {
-    ({ phase } = parseMeta(record.meta));
+    meta = parseMeta(record.meta);
   } catch (error) {
     // Written by a newer bot, or damaged: this bot leaves the tournament alone (and the first tick says so).
     console.log(`Tournament ${record.id}: no queue block, its data cannot be read: ${String(error)}`);
     return null;
   }
-  if (phase === 'cancelled' || phase === 'completed') return null;
+  if (meta.phase === 'cancelled' || meta.phase === 'completed') return null;
   const loaded = await store.load(record.id);
   if (!loaded) return null;
   const state = replay(loaded.record.config, loaded.events);
   // The layout is in the log from the start on, also when the bot died before the phase said so.
   if (!state.layout) return null;
-  return { id: record.id, name: record.name, players: queueBlockedOf(state) };
+  return { id: record.id, name: record.name, ...keptOutOf(state, meta) };
 }
 
 /**
@@ -46,7 +46,10 @@ async function blockOf(
 export async function restoreQueueBlocks(
   store: TournamentStore,
   gamemodeIds: readonly string[],
-  setBlock: (playerIds: string[], block: { tournamentId: string; tournamentName: string }) => Promise<void>,
+  setBlock: (
+    playerIds: string[],
+    block: { tournamentId: string; tournamentName: string; byCouncil?: boolean },
+  ) => Promise<void>,
   onFailure: (gamemodeId: string, error: unknown) => void,
 ): Promise<RestoredBlock[]> {
   const restored: RestoredBlock[] = [];
@@ -55,7 +58,13 @@ export async function restoreQueueBlocks(
       try {
         const block = await blockOf(store, gamemodeId);
         if (block) {
-          await setBlock(block.players, { tournamentId: block.id, tournamentName: block.name });
+          const about = { tournamentId: block.id, tournamentName: block.name };
+          const { byCouncil } = block;
+          await setBlock(
+            block.players.filter((playerId) => !byCouncil.includes(playerId)),
+            about,
+          );
+          if (byCouncil.length > 0) await setBlock(byCouncil, { ...about, byCouncil: true });
           restored.push({ tournamentId: block.id, gamemodeId });
         }
         break;

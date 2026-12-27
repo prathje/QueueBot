@@ -52,13 +52,13 @@ import {
   participantsOf,
   placeOf,
   placeText,
-  queueBlockedOf,
   readyTimeoutMsOf,
   runSettingsOf,
   standbyInUse,
   voteTimeoutMsOf,
 } from './running';
 import type { ServiceMeta } from './meta';
+import { holdsOf, keptOutOf } from './queue_hold';
 import { BUSY, missedReadyUps, PLACE_OPEN, shortTeamsOf, WaitingEncounter, waitingEncounters } from './short_teams';
 import { VoiceMover } from './voice';
 
@@ -508,16 +508,24 @@ export class TournamentRunner {
    */
   private async syncQueueBlock(snapshot: RunnerSnapshot, state: TournamentState): Promise<void> {
     const { id, name } = snapshot.record;
-    const blocked = new Set(queueBlockedOf(state));
+    const { players, byCouncil } = keptOutOf(state, snapshot.meta);
+    const blocked = new Set(players);
     const free = this.released.get(id);
     for (const playerId of blocked) {
       if (free?.has(playerId) && this.host.ports.isInMatch(playerId)) this.excused.add(playerId);
     }
     this.released.set(id, new Set(participantsOf(state).filter((playerId) => !blocked.has(playerId))));
+    // Released by hand although they have something to play: the same when they are in a match of a queue.
+    for (const [playerId, hold] of holdsOf(snapshot.meta)) {
+      const inQueueMatch =
+        this.host.ports.isInMatch(playerId) &&
+        ![...this.live.values()].some((entry) => [...entry.teamA, ...entry.teamB].includes(playerId));
+      if (hold === 'released' && inQueueMatch) this.excused.add(playerId);
+    }
     for (const playerId of [...this.excused]) {
       if (!this.host.ports.isInMatch(playerId)) this.excused.delete(playerId);
     }
-    await this.host.ports.syncQueueBlock({ id, name }, [...blocked]);
+    await this.host.ports.syncQueueBlock({ id, name }, players, byCouncil);
   }
 
   /**
