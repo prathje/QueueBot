@@ -372,9 +372,10 @@ const CHECKIN_NOTE_MS = 60 * 1000;
 const CHECKIN_GAP_MS = 2 * 60 * 1000;
 /** The tick opens check-in a little late; that is not worth a postponement. */
 const CHECKIN_TOLERANCE_MS = 60 * 1000;
-/** Reminders: so many DMs at the same time, so long for one, and so long for all of them. */
-const REMINDERS_AT_A_TIME = 5;
-const REMINDER_MS = 10 * 1000;
+/** So many DMs at the same time, and so long for one. */
+const DMS_AT_A_TIME = 5;
+const DM_MS = 10 * 1000;
+/** Reminders: so long for all of them. */
 const REMINDERS_MS = 60 * 1000;
 /** A postponed start is on a full five minutes. */
 const POSTPONED_STEP_MS = 5 * 60 * 1000;
@@ -2064,16 +2065,22 @@ export class TournamentService {
     steps.throwFailure();
   }
 
-  /** DMs that are sent one after the other in the background: nobody (and no lock) waits for them. */
+  /**
+   * DMs that are sent in the background, a few at a time: nobody (and no lock) waits for them, and one that hangs is
+   * not waited for either. Unlike reminders none is left out for taking long altogether: they are not sent again.
+   */
   private dmLater(playerIds: readonly string[], content: string | ((playerId: string) => string)): void {
     const ids = [...playerIds];
     if (ids.length === 0) return;
     this.lock.detached(() => {
-      void (async () => {
-        for (const playerId of ids) {
-          await this.dm(playerId, typeof content === 'string' ? content : content(playerId));
-        }
-      })();
+      void forEachBounded(
+        ids,
+        { limit: DMS_AT_A_TIME, ms: (ids.length + 1) * DM_MS, what: 'sending DMs' },
+        async (playerId) => {
+          const text = typeof content === 'string' ? content : content(playerId);
+          await withTimeout(this.dm(playerId, text), DM_MS, `the DM to ${playerId}`);
+        },
+      );
     });
   }
 
@@ -2324,14 +2331,14 @@ export class TournamentService {
       () =>
         void forEachBounded(
           to,
-          { limit: REMINDERS_AT_A_TIME, ms: REMINDERS_MS, what: 'reminding players' },
+          { limit: DMS_AT_A_TIME, ms: REMINDERS_MS, what: 'reminding players' },
           async (e) => {
             const active = this.active?.record.id === record.id ? this.active.meta : null;
             const current = active?.enrolments[e.playerId];
             if (!active || !isActive(current) || (reminder.to === 'notCheckedIn' && !late(current))) return;
             await withTimeout(
               this.dm(e.playerId, reminderDm(record.name, meta, reminder, current as Enrolment, link)),
-              REMINDER_MS,
+              DM_MS,
               'a reminder',
             );
           },
