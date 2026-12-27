@@ -209,6 +209,14 @@ describe('attacks', () => {
     expect(moves('bot', players[0])).toEqual([]);
   });
 
+  it('a ban from the lounge survives a restart of the bot', async () => {
+    await begin([]);
+    world.discord.setOverwriteManually(lounge(), players[0].user, { deny: PermissionFlagsBits.Connect });
+    await world.restartBot();
+    expect(lounge().connectableBy(players[0].user)).toBe(false);
+    expect(lounge().connectableBy(players[1].user)).toBe(true);
+  });
+
   it('staying in a team channel does not keep it, nor the category', async () => {
     await begin([], [{ ...TEST_GAMEMODES[0], tournament: { settings: { base: { autoMoveVoice: false } } } }]);
     const match = liveMatchOf(world, players[0]);

@@ -663,6 +663,28 @@ describe('two council members', () => {
   });
 });
 
+it('two who force a result at the same moment: one counts, with the note of that one', async () => {
+  await begin(8);
+  const [match] = liveMatches(world);
+  await readyMatch(world, match);
+  const picks = ['R1 M1', 'win:1:A'];
+  const forms = [];
+  for (const member of [judge, deputy]) {
+    const panel = await openMenu(world, member, 'Matches & results', ...picks);
+    forms.push(await member.click(panel.message!, 'Confirm with a reason…'));
+  }
+  const [mine, theirs] = await Promise.all([
+    judge.submit(forms[0], { note: 'from the judge' }),
+    deputy.submit(forms[1], { note: 'from the deputy' }),
+  ]);
+  await world.advance(MESSAGE_UPDATE_MS);
+  expect(mine.content).toMatch(/^✅/);
+  expect(theirs.content).toMatch(/^Nothing was changed/);
+  expect(lastTournament(world).events.filter((event) => event.type === 'gameReported')).toMatchObject([
+    { actor: judge.id, publicNote: 'from the judge' },
+  ]);
+});
+
 describe('the audit log', () => {
   it('automatic decisions have an Undo button: the forfeit of a team that was not ready, with its no-shows', async () => {
     await begin(8);
@@ -676,6 +698,54 @@ describe('the audit log', () => {
     expect(stateOf(world).noShows).toEqual([]);
     expect(stateOf(world).encounters[match.encounterId].forfeit).toBeNull();
     expect(liveMatches(world).some((live) => live.encounterId === match.encounterId)).toBe(true);
+  });
+
+  it('the automatic postponement has one too, and is not simply made again', async () => {
+    world = await World.start();
+    judge = appoint(world, 'judge');
+    players = world.players(...names(8));
+    await createTournament(world, { name: 'Test Cup' });
+    await enrol(world, players);
+    // The bot is away for all of check-in and a bit longer.
+    await world.killBot();
+    await world.advance(START_AT + MINUTE - Date.now());
+    await world.boot();
+    await world.advance(TICK_MS);
+    const post = postWith(world, 'moved the start');
+    expect(post.content).toContain('the bot moved the start');
+    expect(activeTournament(world).meta.startAt).toBeGreaterThan(START_AT + 10 * MINUTE);
+
+    // The old time has passed: ten minutes from now it is.
+    await undo(world, judge, post);
+    const { startAt } = activeTournament(world).meta;
+    expect(startAt - Date.now()).toBeLessThanOrEqual(10 * MINUTE);
+    await checkIn(world, players);
+    await world.advance(startAt - Date.now() + TICK_MS);
+    expect(activeTournament(world).meta.phase).toBe('running');
+  });
+
+  it('a post that cannot be made or marked is tried again until it is there, once', async () => {
+    await begin(8);
+    const inCouncil = (channel: { id: string }): boolean => channel.id === councilChannel(world).id;
+    const silent = world.discord.refuse('channel.send', inCouncil);
+    const posts = () => auditPosts(world).filter((message) => message.content.includes('paused the tournament'));
+    await decide(world, judge, 'Pause');
+    await world.advance(10 * MINUTE);
+    expect(posts()).toHaveLength(0);
+    silent();
+    await world.advance(3 * TICK_MS);
+    expect(posts()).toHaveLength(1);
+
+    const [post] = posts();
+    const stuck = world.discord.refuse('message.edit', (message) => message.id === post.id);
+    await undo(world, deputy, post);
+    await world.advance(5 * MINUTE);
+    expect(post.content).not.toContain('Undone');
+    stuck();
+    await world.advance(2 * TICK_MS);
+    expect(post.content).toContain('Undone');
+    // It and the undo.
+    expect(posts()).toHaveLength(2);
   });
 
   it('a player who left by themselves is brought back by undoing it', async () => {
@@ -755,6 +825,23 @@ describe('a storage that fails', () => {
     expect((await confirmMenu(world, judge, panel)).content).toMatch(/^✅/);
     lost.mockRestore();
     expect(lastTournament(world).events.filter((event) => event.type === 'paused')).toHaveLength(1);
+  });
+
+  it('the same before the start, where the decision is not in the log of the core', async () => {
+    world = await World.start();
+    judge = appoint(world, 'judge');
+    await createTournament(world, { name: 'Test Cup' });
+    const panel = await openMenu(world, judge, 'Postpone the start', '=+60');
+    const store = (world.bot as any).tournaments.store;
+    const original = store.updateMeta.bind(store);
+    const lost = jest.spyOn(store, 'updateMeta').mockImplementationOnce(async (...args: unknown[]) => {
+      await original(...args);
+      throw new Error('the answer is lost');
+    });
+    expect((await confirmMenu(world, judge, panel)).content).toMatch(/^✅/);
+    lost.mockRestore();
+    expect(activeTournament(world).meta.startAt).toBe(START_AT + 60 * MINUTE);
+    expect(activeTournament(world).meta.council?.actions).toHaveLength(1);
   });
 
   it('a decision that is not stored is not claimed, and can be made again', async () => {

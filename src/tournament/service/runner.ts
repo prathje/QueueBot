@@ -232,8 +232,9 @@ export function votesText(game: Pick<GameSnapshot, 'votes' | 'players'>): string
 export function howToDecide(matchId: string): string {
   const id = matchId.slice(0, 8);
   return (
-    `Decide with \`/match_force_result match:${id} team:red\` (team A) or \`team:blue\` (team B); ` +
-    `\`/match_cancel match:${id}\` starts the game again with a new match.`
+    'Decide with **Matches & results** on the console: set the result, or start the game again with a new match. ' +
+    `Administrators can also use \`/match_force_result match:${id} team:red\` (team A) or \`team:blue\` (team B), ` +
+    `and \`/match_cancel match:${id}\` (a new match follows).`
   );
 }
 
@@ -303,7 +304,7 @@ export class TournamentRunner {
   /** Per tournament: the length of the log for which the stored results are known to say what the log says. */
   private readonly corrected = new Map<string, number>();
   /** See notePublicly. */
-  private readonly publicNotes = new Map<string, string>();
+  private readonly publicNotes = new Map<string, Map<string, string>>();
   private readonly voice: VoiceMover;
   private stopped = false;
 
@@ -359,8 +360,9 @@ export class TournamentRunner {
   }
 
   /** What everybody may read about the result the council forces on this match; stored with the result. */
-  notePublicly(matchId: string, note: string): void {
-    this.publicNotes.set(matchId, note);
+  notePublicly(matchId: string, by: string, note: string): void {
+    // By person: two may decide the match at the same moment, and only one of them does.
+    this.publicNotes.set(matchId, new Map(this.publicNotes.get(matchId)).set(by, note));
   }
 
   // --- the step ----------------------------------------------------------------------------------------------------
@@ -692,7 +694,7 @@ export class TournamentRunner {
       }
       if (reported.events.length > 0) {
         const decision = bundle(batch.events, ['gameReported']);
-        const publicNote = this.publicNotes.get(entry.matchId);
+        const publicNote = forced ? this.publicNotes.get(entry.matchId)?.get(event.forcedBy ?? '') : undefined;
         const lead = batch.events.find((candidate) => candidate.id === decision);
         if (lead && publicNote) lead.publicNote = publicNote;
         const note = this.resultNote(state, outcome);

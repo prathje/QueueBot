@@ -427,7 +427,7 @@ export class TournamentService {
       lookUpNames: (playerIds) => this.lookUpNames(playerIds),
       undecidedMatches: (tournamentId) => this.runner.undecidedMatches(tournamentId),
       undecidedMatch: (matchId) => this.runner.undecidedMatch(matchId),
-      notePublicly: (matchId, note) => this.runner.notePublicly(matchId, note),
+      notePublicly: (matchId, by, note) => this.runner.notePublicly(matchId, by, note),
       change: (tournamentId, change) => this.lock.runExclusive(() => this.mutate(tournamentId, change)),
       decideInLog: (decision) => this.decideInLog(decision),
       decideInMeta: (decision) => this.decideInMeta(decision),

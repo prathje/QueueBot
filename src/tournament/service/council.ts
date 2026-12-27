@@ -100,7 +100,7 @@ export interface DeskHost {
   undecidedMatches(tournamentId: string): FlowContext['live'];
   undecidedMatch(matchId: string): LiveMatch | null;
   /** What everybody may read about a forced result; it goes into the log with the result. */
-  notePublicly(matchId: string, note: string): void;
+  notePublicly(matchId: string, by: string, note: string): void;
   /** Changes the meta under the lock. */
   change(tournamentId: string, change: (meta: ServiceMeta) => ServiceMeta | null): Promise<RunnerSnapshot>;
   /** Both run under the lock, store the decision and bring matches, messages and players in line with it. */
@@ -464,7 +464,7 @@ export class CouncilDesk {
       // Not under the lock: ending a match takes as long as Discord takes. The match itself is the judge of who is
       // first; its result reaches the log like any other.
       const match = this.host.undecidedMatch(execute.matchId);
-      if (note) this.host.notePublicly(execute.matchId, note);
+      if (note) this.host.notePublicly(execute.matchId, userId, note);
       const forced = match
         ? await withTimeout(match.forceResult(execute.team, reason, userId), FORCE_MS, 'setting the result').catch(
             (error) => {

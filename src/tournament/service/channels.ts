@@ -50,12 +50,8 @@ const BOT_TEXT = [
   PermissionFlagsBits.ManageChannels,
   PermissionFlagsBits.ManageMessages,
 ];
-const BOT_VOICE = [
-  PermissionFlagsBits.ViewChannel,
-  PermissionFlagsBits.Connect,
-  PermissionFlagsBits.ManageChannels,
-  PermissionFlagsBits.MoveMembers,
-];
+// Not Move Members: a bot that lacks it cannot grant it to itself, and would then not even get its channels.
+const BOT_VOICE = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.ManageChannels];
 const NO_WRITING = [
   PermissionFlagsBits.SendMessages,
   PermissionFlagsBits.CreatePublicThreads,
@@ -199,8 +195,8 @@ export async function ensurePermanentChannel<K extends PermanentChannelKey>(
 }
 
 /**
- * Finds or creates the four permanent channels; rejects when one cannot be created. The weekly channel and the
- * lounge get their permissions set again on every start; the council channel keeps whatever access was handed out
+ * Finds or creates the four permanent channels; rejects when one cannot be created. The weekly channel gets
+ * its permissions set again on every start, the lounge those of everybody and the bot; the council channel keeps whatever access was handed out
  * (that IS the council). Permissions that Discord does not let the bot set are reported through `onProblem` and do
  * not stop the start: the channels are there.
  */
@@ -235,8 +231,17 @@ export async function ensurePermanentChannels(
   }
   const lounge = await ensure('lounge');
   if (!lounge.created) {
+    // Who was banned from the lounge stays banned: only what is said about everybody and the bot is set again.
+    const others = lounge.channel.permissionOverwrites.cache
+      .filter((overwrite) => overwrite.id !== guild.roles.everyone.id && overwrite.id !== botId)
+      .map((overwrite) => ({
+        id: overwrite.id,
+        type: overwrite.type,
+        allow: overwrite.allow.bitfield,
+        deny: overwrite.deny.bitfield,
+      }));
     await attempt('the permissions of the lounge', () =>
-      lounge.channel.permissionOverwrites.set(loungeOverwrites(guild, botId)),
+      lounge.channel.permissionOverwrites.set([...loungeOverwrites(guild, botId), ...others]),
     );
   }
   const councilVoice = await ensure('councilVoice');
