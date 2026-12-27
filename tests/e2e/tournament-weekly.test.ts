@@ -241,8 +241,9 @@ describe('the council', () => {
     await pickAll(world, players, 1);
     await judge.click(pollConsole(world), 'Close the poll now');
     const post = postWith(world, 'closed the weekly poll early');
+    const { customId } = post.button('Undo');
     expect((await deputy.click(post, 'Undo')).content).toMatch(/^Undone/);
-    expect((await judge.click(post, 'Undo')).content).toMatch(/undone already/);
+    expect((await judge.sendClick(post, customId)).content).toMatch(/undone already/);
     await world.advance(HOUR);
     expect(pollOf(world)).toMatchObject({ state: 'open', closesAt: POLL_CLOSE, decidesAt: POLL_CLOSE });
     await pick(world, players[0], 2);

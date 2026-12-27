@@ -1,5 +1,6 @@
 /** What the players vote on before the start: the map pool and the council. With the attacks on both. */
 import { PermissionFlagsBits } from 'discord.js';
+import { mapMenus, proposeMap, voteMaps as voteMapsPure } from '../../src/tournament/service/map_vote';
 import { EmulatedMessage, InteractionResult, ScriptedPlayer, World } from '../emulator';
 import { appoint, auditPosts, decide, postWith, undo } from './council_helpers';
 import { MESSAGE_UPDATE_MS } from './helpers';
@@ -373,8 +374,12 @@ describe('the council election', () => {
       await createTournament(world, { name: 'Next Cup', team_size: 1 });
       await enrol(world, players);
       for (const action of ['es', 'ew', 'em', 'mm', 'ev', 'mp', 'mv']) {
-        expect((await players[0].sendClick(panel, `t:${old}:${action}`)).content).toMatch(/cancelled|not/i);
-        expect((await players[0].sendSelect(panel, `t:${old}:${action}`, ['x'])).content).toMatch(/cancelled|not/i);
+        expect((await players[0].sendClick(panel, `t:${old}:${action}`)).content).toContain(
+          'Test Cup** is over (cancelled)',
+        );
+        expect((await players[0].sendSelect(panel, `t:${old}:${action}`, ['x'])).content).toContain(
+          'Test Cup** is over (cancelled)',
+        );
       }
       expect(activeTournament(world).meta.election).toBeUndefined();
     });
@@ -427,5 +432,36 @@ it('the status message stays within the limits of Discord with everything on it'
   await world.advance(HOUR);
   expect(world.logs.error).toEqual([]);
   expect(statusFields(statusMessage(world))['Premade teams']).toMatch(/more/);
-  expect((await stand(players[30])).content).toContain('enough candidates');
+  // More than one menu holds: the others are on the next page.
+  await stand(players[30]);
+  const first = (await players[31].click(statusMessage(world), '🗳️ Council')).message!;
+  expect(first.select().options).toHaveLength(25);
+  const second = (await players[31].click(first, /More candidates/)).message!;
+  expect(second.select().options.map((option) => option.value)).toEqual([players[30].id]);
+  expect((await players[31].select(second, players[30].id)).content).toContain('Your vote is stored');
+});
+
+it('proposals of players who withdrew (and took their vote back) leave room for others', async () => {
+  world = await World.start();
+  const maps = Array.from({ length: 30 }, (_, n) => `map_${n}`);
+  const meta = {
+    enrolments: Object.fromEntries(
+      Array.from({ length: 30 }, (_, n) => [`p${n}`, { playerId: `p${n}`, status: n < 25 ? 'withdrawn' : 'enrolled' }]),
+    ),
+    mapVote: { proposals: maps.slice(0, 25).map((map, n) => ({ map, by: `p${n}`, at: n })), votes: {} },
+  } as never;
+  const result = proposeMap(meta, 'p25', 'map_25', maps, 1);
+  expect(result.ok).toBe(true);
+  // As long as somebody votes for them they count, whoever proposed them.
+  const votes = { p26: maps.slice(0, 25) };
+  const full = { ...(meta as object), mapVote: { ...(meta as any).mapVote, votes } } as never;
+  expect(proposeMap(full, 'p25', 'map_25', maps, 1)).toEqual({ ok: false, refusal: 'tooMany' });
+  // A menu changes only the votes for the maps it offers.
+  const more = { ...(full as any), mapVote: { proposals: maps.map((map, n) => ({ map, by: `p${n}`, at: n })), votes } };
+  expect(mapMenus(more).map(({ from, maps: offered }) => [from, offered.length])).toEqual([
+    [0, 25],
+    [25, 5],
+  ]);
+  const voted = voteMapsPure(more, 'p26', ['map_27'], mapMenus(more)[1].maps);
+  expect(voted.ok && voted.meta.mapVote!.votes.p26).toEqual([...maps.slice(0, 25), 'map_27']);
 });

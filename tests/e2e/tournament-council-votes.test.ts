@@ -83,11 +83,12 @@ describe('closing the poll early', () => {
   it('undone, closed again: the old Undo button does not open the poll a second time', async () => {
     await judge.click(pollConsole(world), 'Close the poll now');
     const old = postWith(world, CLOSED);
+    const { customId } = old.button('Undo');
     await deputy.click(old, 'Undo');
     await world.advance(MESSAGE_UPDATE_MS);
     await judge.click(pollConsole(world), 'Close the poll now');
     const { closesAt } = pollOf(world);
-    expect((await deputy.click(old, 'Undo')).content).toMatch(/undone already/);
+    expect((await deputy.sendClick(old, customId)).content).toMatch(/undone already/);
     expect(pollOf(world).closesAt).toBe(closesAt);
   });
 

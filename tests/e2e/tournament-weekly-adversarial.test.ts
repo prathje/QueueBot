@@ -92,11 +92,22 @@ describe('the poll under attack', () => {
     for (const values of [['9'], ['-1'], ['0.5'], ['NaN'], [''], ['__proto__'], [String(FRIDAY_20 + 1)], ['1e99']]) {
       expect((await mallory.sendSelect(message, `t:${id}:pv`, values)).content).not.toMatch(/^✅|Your picks/);
     }
-    for (const action of ['pc', 'pu', 'pu:a1', 'enrol', 'tm', 'c_cancel']) {
+    for (const action of ['pc', 'pu', 'pu:p1', 'enrol', 'tm', 'c_cancel']) {
       expect((await mallory.sendClick(message, `t:${id}:${action}`)).content).not.toMatch(/^✅|Your picks/);
     }
     expect(JSON.stringify(pollOf(world).votes)).toBe(votes);
     expect(pollOf(world)).toMatchObject({ state: 'open', closesAt: POLL_CLOSE, actions: [] });
+  });
+
+  it('the real undo of an early close is not for players', async () => {
+    await begin();
+    const judge = appoint(world, 'judge');
+    const [mallory] = world.players('mallory');
+    await judge.click(pollConsole(world), 'Close the poll now');
+    const answer = await mallory.sendClick(pollMessage(world), `t:${pollOf(world).id}:pu:p1`);
+    expect(answer.content).toMatch(/council/i);
+    expect(pollOf(world).actions).toMatchObject([{ id: 'p1' }]);
+    expect(pollOf(world).actions[0].undoneBy).toBeUndefined();
   });
 
   it("last week's poll cannot be voted in, closed, or used for this week's", async () => {
@@ -110,7 +121,7 @@ describe('the poll under attack', () => {
     const answers: InteractionResult[] = [
       await mallory.sendSelect(old, `t:${oldId}:pv`, ['0']),
       await judge.sendClick(old, `t:${oldId}:pc`),
-      await judge.sendClick(old, `t:${oldId}:pu:a1`),
+      await judge.sendClick(old, `t:${oldId}:pu:p1`),
     ];
     for (const answer of answers) expect(answer.content).not.toMatch(/^✅|Your picks/);
     expect(pollOf(world)).toMatchObject({ votes: {}, actions: [], state: 'open' });
@@ -146,6 +157,29 @@ describe('the poll under attack', () => {
     // Whatever the click in between was told is what is stored.
     expect(players[1].id in pollOf(world).votes).toBe(during !== null && /^✅|Your picks/.test(during.content));
   });
+});
+
+it('a click while the bot is starting up is answered or refused, and never half stored', async () => {
+  await begin();
+  const players = world.players(...HONEST);
+  const message = pollMessage(world);
+  const { id } = pollOf(world);
+  await pick(world, players[0], FRI);
+  await world.killBot();
+  const booting = world.boot();
+  const answers: Array<InteractionResult | null> = [];
+  for (const player of players.slice(1)) {
+    answers.push(await player.sendSelect(message, `t:${id}:pv`, [String(FRI)]).catch(() => null));
+  }
+  await booting;
+  const { votes } = pollOf(world);
+  expect(players[0].id in votes).toBe(true);
+  players.slice(1).forEach((player, n) => {
+    expect(player.id in votes).toBe(/Your picks/.test(answers[n]?.content ?? ''));
+  });
+  await pickAll(world, players, FRI);
+  await passClose(world);
+  expect(names()).toEqual(['Duel Weekly #1']);
 });
 
 describe('the number and the one tournament at a time', () => {
@@ -201,9 +235,12 @@ describe('the number and the one tournament at a time', () => {
 
   it('voters who are signed up and never come only cost their own week', async () => {
     await begin();
-    const fakes = world.players(...FAKES);
-    await pickAll(world, fakes, FRI);
+    const honest = world.players(...HONEST);
+    await pickAll(world, world.players(...FAKES), FRI);
+    await pickAll(world, honest, SAT);
     await passClose(world);
+    // The time of the fakes won, so the honest voters are not signed up: they were not there for it.
+    for (const player of honest) expect(activeTournament(world).meta.enrolments[player.id]).toBeUndefined();
     await advanceTo(world, FRIDAY_20 + 2 * MINUTE);
     expect(lastTournament(world).meta.phase).toBe('cancelled');
     await world.advance(10 * MINUTE);

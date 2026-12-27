@@ -1368,15 +1368,19 @@ export class EmulatedGuild extends Emulated {
     this.setVoiceChannel(userId, channelId, 'bot');
   }
 
-  /** The entries of one type, newest first. */
+  /** The entries of one type, newest first; `before`: only older ones than this id. */
   async fetchAuditLogs(
-    options: { type?: number; limit?: number } = {},
+    options: { type?: number; limit?: number; before?: string } = {},
   ): Promise<{ entries: djs.Collection<string, any> }> {
     await this.discord.rest('auditLogs.fetch', options);
     if (!this.members.me?.permissions.has(PermissionFlagsBits.ViewAuditLog)) {
       throw apiError(50013, 'Missing Permissions', 403, 'GET', `guilds/${this.id}/audit-logs`);
     }
-    const found = this.auditLog.filter((entry) => options.type === undefined || entry.action === options.type);
+    const found = this.auditLog.filter(
+      (entry) =>
+        (options.type === undefined || entry.action === options.type) &&
+        (options.before === undefined || BigInt(entry.id) < BigInt(options.before)),
+    );
     return {
       entries: new Collection(
         [...found]
