@@ -42,6 +42,7 @@ describe('the settings', () => {
       timezone: TZ,
       pollClose: { weekday: 'monday', time: '20:00' },
       lockDelayMs: 0,
+      countPatienceMs: HOUR,
       minTeams: 4,
       autoEnrolVoters: true,
       checkinMinutes: 30,
@@ -78,6 +79,8 @@ describe('the settings', () => {
     [{ checkInMinutes: 0 }, /checkIn/],
     [{ nameTemplate: 'Weekly' }, /\{number\}/],
     [{ nameTemplate: `${'x'.repeat(100)}{number}` }, /too long/],
+    [{ matchCountPatienceMinutes: -1 }, /matchCountPatienceMinutes/],
+    [{ matchCountPatienceMinutes: 1441 }, /matchCountPatienceMinutes/],
   ])('say what is wrong with %j', (weekly, issue) => {
     const setup = weeklySetupOf(gamemode(weekly));
     expect(setup.state === 'broken' && setup.issues.join('; ')).toMatch(issue);
