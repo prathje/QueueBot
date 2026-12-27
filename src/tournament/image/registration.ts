@@ -13,6 +13,11 @@ export interface RegistrationEntry {
   name: string;
   /** Second line in small print, e.g. the players of a team. */
   detail?: string;
+  /**
+   * During check-in: true for who has checked in (a black rule at the left, like a finalist in the standings),
+   * false for who has not yet (a quieter name). Leave it out when there is nothing to tell apart.
+   */
+  checkedIn?: boolean;
 }
 
 export interface RegistrationImageData {
@@ -29,7 +34,7 @@ export interface RegistrationImageData {
   waitlist?: Array<string | RegistrationEntry>;
   /** At the right of the heading of the list, e.g. "2 more players unlock another team". */
   hint?: string;
-  /** Small print at the bottom, from buildTimeLabels(): "Updated 19:12 CET". */
+  /** Small print at the bottom, from buildTimeLabels(): "Updated Sat 2 Jan, 19:12 CET". */
   footer?: string;
 }
 
@@ -110,6 +115,8 @@ export function buildRegistrationLayout(
           role: 'entry',
           ...(waiting ? { dash: [7, 5] } : {}),
         });
+        if (entry.checkedIn) d.rect(x, y, 5, rowHeight, { fill: colors.ink, role: 'bar' });
+        const quiet = waiting || entry.checkedIn === false;
         const nameX = x + 14 + numberWidth + 14;
         const nameRoom = x + width - 14 - nameX;
         const nameY = detailed && entry.detail ? y + 23 : y + rowHeight / 2;
@@ -118,8 +125,8 @@ export function buildRegistrationLayout(
           cleanName(entry.name),
           nameX,
           nameY,
-          sans(22, detailed ? 'bold' : 'normal'),
-          waiting ? colors.textSecondary : colors.text,
+          sans(22, detailed && entry.checkedIn !== false ? 'bold' : 'normal'),
+          quiet ? colors.textSecondary : colors.text,
           {
             maxWidth: nameRoom,
             role: 'name',

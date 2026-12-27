@@ -650,12 +650,14 @@ export function buildViewModel(state: TournamentState, options: ViewModelOptions
     );
   summaryParts.push(plural(teamCount, 'team'));
   const running = phase === 'rounds' || phase === 'final' || phase === 'seeded';
+  const showStart = Boolean(labels.start) && state.rounds.length === 0 && phase !== 'cancelled';
+  if (labels.date && !showStart) summaryParts.unshift(cleanName(labels.date));
 
   return {
     header: {
       title: cleanName(state.config.name),
       summary: labels.summary ? cleanName(labels.summary) : summaryParts.join(' · '),
-      ...(labels.start && state.rounds.length === 0 && phase !== 'cancelled' ? { start: cleanName(labels.start) } : {}),
+      ...(labels.start && showStart ? { start: cleanName(labels.start) } : {}),
       status: labels.status
         ? { text: cleanName(labels.status), tone: headerStatus(state, rounds, final).tone }
         : headerStatus(state, rounds, final),

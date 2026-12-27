@@ -557,6 +557,30 @@ export function previewSamples(): PreviewSample[] {
       hint: '1 more player unlocks another team',
     },
   );
+  // Check-in is open: who has confirmed is marked
+  addRegistration(
+    '16-registration-check-in',
+    {
+      timeZone: TIME_ZONE,
+      now: FRIDAY - 12 * MINUTE,
+      startAt: FRIDAY,
+      footerNote: 'who has not checked in at the start is out',
+    },
+    {
+      title: 'Friday Night gCTF Cup',
+      status: 'CHECK-IN OPEN',
+      layoutPreview: layoutPreview(5),
+      enrolledTitle: 'ENROLLED PLAYERS',
+      enrolled: PLAYER_NAMES.slice(0, 10).map((name, index) => ({
+        name,
+        checkedIn: index % 3 !== 2,
+        detail: index % 3 !== 2 ? 'checked in' : 'not checked in yet',
+      })),
+      waitlist: PLAYER_NAMES.slice(10, 11).map((name) => ({ name, checkedIn: true, detail: 'checked in' })),
+      hint: '8 of 11 checked in · 1 more player unlocks another team',
+    },
+  );
+
   return outputs;
 }
 

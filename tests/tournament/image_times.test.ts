@@ -4,6 +4,7 @@ import {
   buildRegistrationLayout,
   buildTimeLabels,
   buildTournamentLayout,
+  buildViewModel,
   formatClock,
   formatDateTime,
   hasUnzonedClock,
@@ -141,22 +142,23 @@ describe('buildTimeLabels', () => {
     expect(times).toEqual({
       labels: {
         start: 'Starts Sat 2 Jan, 20:00 CET',
+        date: 'Sat 2 Jan',
         rounds: { 1: '20:00 CET', 2: '20:19 CET', 3: '~20:38 CET' },
         final: '21:16 CET',
         expectedEnd: 'about 21:45 CET',
-        footer: 'Updated 20:31 CET · teams of 2',
+        footer: 'Updated Sat 2 Jan, 20:31 CET · teams of 2',
       },
       registration: {
         startText: 'Starts Sat 2 Jan, 20:00 CET · check-in opens 19:45 CET',
-        footer: 'Updated 20:31 CET · teams of 2',
+        footer: 'Updated Sat 2 Jan, 20:31 CET · teams of 2',
       },
     });
   });
 
   it('leaves out what is not given; the planned start of the tournament is no estimate', () => {
     expect(buildTimeLabels({ timeZone: BERLIN, now: START })).toEqual({
-      labels: { footer: 'Updated 20:00 CET' },
-      registration: { footer: 'Updated 20:00 CET' },
+      labels: { footer: 'Updated Sat 2 Jan, 20:00 CET' },
+      registration: { footer: 'Updated Sat 2 Jan, 20:00 CET' },
     });
     const planned = buildTimeLabels({
       timeZone: BERLIN,
@@ -167,9 +169,30 @@ describe('buildTimeLabels', () => {
       updatedAt: START - 49 * HOUR,
     });
     expect(planned.labels.rounds).toEqual({ 1: '20:00 CET' });
-    expect(planned.labels.footer).toBe('Updated 19:00 CET');
+    expect(planned.labels.footer).toBe('Updated Thu 31 Dec, 19:00 CET');
     // On another day than the start the check-in needs its date.
     expect(planned.registration.startText).toBe('Starts Sat 2 Jan, 20:00 CET · check-in opens Fri 1 Jan, 20:00 CET');
+  });
+
+  it('an end after midnight has its own date, as the image only names the day of the start', () => {
+    const late = START + 3 * HOUR;
+    const labels = (expectedEnd: number) =>
+      buildTimeLabels({ timeZone: BERLIN, now: late, startAt: late, expectedEnd }).labels;
+    expect(labels(late + 30 * MINUTE)).toMatchObject({ date: 'Sat 2 Jan', expectedEnd: 'about 23:30 CET' });
+    expect(labels(late + 2 * HOUR).expectedEnd).toBe('about Sun 3 Jan, 01:00 CET');
+  });
+
+  it('the image shows the start before the first round and the day of the tournament from then on', () => {
+    const state = begun(8);
+    const { labels } = buildTimeLabels({ timeZone: BERLIN, now: T0, startAt: T0 });
+    const summary = (shown: typeof state): string => buildViewModel(shown, { now: T0, labels }).header.summary;
+    expect(summary(state).startsWith(`${labels.date} · Swiss`)).toBe(true);
+    const unpaired = buildViewModel({ ...state, rounds: [] }, { now: T0, labels }).header;
+    expect(unpaired.start).toBe(labels.start);
+    expect(unpaired.summary.startsWith('Swiss')).toBe(true);
+    // Forwarded a week later, a cancelled tournament still says when it was.
+    const cancelled = { ...state, rounds: [], cancelled: { at: T0, reason: null } } as unknown as typeof state;
+    expect(summary(cancelled).startsWith(`${labels.date} · `)).toBe(true);
   });
 
   it("takes the core's schedule: real times for what is paired, estimates for the rest", () => {

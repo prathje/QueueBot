@@ -57,6 +57,7 @@ export type { RegistrationEntry, RegistrationImageData, RegistrationOptions } fr
 export {
   buildTimeLabels,
   formatClock,
+  formatDate,
   formatDateTime,
   hasClock,
   hasUnzonedClock,

@@ -127,13 +127,18 @@ export interface ImageLayout {
 export interface ImageLabels {
   /** The date of the tournament, e.g. "Starts Sat 2 Jan, 20:00 CET". Shown until the first round is paired. */
   start?: string;
+  /**
+   * The day of the tournament, e.g. "Sat 2 Jan". Shown in front of the summary once `start` no longer is (from the
+   * first round on, also when it is completed or cancelled), so that a forwarded image says when it was.
+   */
+  date?: string;
   /** When the tournament is expected to end, e.g. "about 21:45 CET". Shown while it is running. */
   expectedEnd?: string;
   /** Replaces the status in the top right corner ("ROUND 3 OF 4 · LIVE"). */
   status?: string;
   /** Replaces the line below the title ("Swiss · 4 rounds + final · 8 teams"). */
   summary?: string;
-  /** Small print at the bottom, e.g. "Updated 20:31 CET". */
+  /** Small print at the bottom, e.g. "Updated Sat 2 Jan, 20:31 CET". */
   footer?: string;
   /** Per round (1-based): its start as text, e.g. { 3: "~20:45 CET" }. Shown below the title of the round. */
   rounds?: Record<number, string>;

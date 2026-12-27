@@ -119,15 +119,21 @@ export function formatClock(timestampMs: number, timeZone: string): string {
 }
 
 /**
- * "Sat 2 Jan, 20:00 CET": always the date itself, never "today". A date more than half a year away from `nowMs`
- * has its year too: "Sat 2 Jan 2027, 20:00 CET". '' for a timestamp that is none.
+ * "Sat 2 Jan": the day on which the moment falls in that zone. A date more than half a year away from `nowMs` has
+ * its year too: "Sat 2 Jan 2027". '' for a timestamp that is none.
  */
-export function formatDateTime(timestampMs: number, timeZone: string, nowMs: number): string {
+export function formatDate(timestampMs: number, timeZone: string, nowMs: number): string {
   if (!isTimestamp(timestampMs)) return '';
   const { year, month, day } = wallClock(timestampMs, timeZone);
   const weekday = WEEKDAYS[new Date(Date.UTC(year, month - 1, day)).getUTCDay()];
   const withYear = Math.abs(timestampMs - nowMs) > YEAR_SHOWN_FROM ? ` ${year}` : '';
-  return `${weekday} ${day} ${MONTHS[month - 1]}${withYear}, ${formatClock(timestampMs, timeZone)}`;
+  return `${weekday} ${day} ${MONTHS[month - 1]}${withYear}`;
+}
+
+/** "Sat 2 Jan, 20:00 CET": always the date itself (see formatDate), never "today". '' for a timestamp that is none. */
+export function formatDateTime(timestampMs: number, timeZone: string, nowMs: number): string {
+  if (!isTimestamp(timestampMs)) return '';
+  return `${formatDate(timestampMs, timeZone, nowMs)}, ${formatClock(timestampMs, timeZone)}`;
 }
 
 const sameDay = (a: number, b: number, timeZone: string): boolean => {
@@ -149,7 +155,7 @@ export interface TimeLabelInput {
   roundStarts?: Record<number, StartTime>;
   finalStart?: StartTime;
   expectedEnd?: number;
-  /** For "Updated 20:31 CET" at the bottom. Default `now`. */
+  /** For "Updated Sat 2 Jan, 20:31 CET" at the bottom. Default `now`. */
   updatedAt?: number;
   /** Goes behind the "Updated ..." at the bottom, e.g. "teams of 2 are drafted at the start". */
   footerNote?: string;
@@ -176,8 +182,16 @@ export function buildTimeLabels(input: TimeLabelInput): TimeLabels {
   };
 
   const labels: ImageLabels = {};
-  if (isTimestamp(startAt)) labels.start = `Starts ${formatDateTime(startAt, timeZone, now)}`;
-  if (isTimestamp(expectedEnd)) labels.expectedEnd = `about ${formatClock(expectedEnd, timeZone)}`;
+  if (isTimestamp(startAt)) {
+    labels.start = `Starts ${formatDateTime(startAt, timeZone, now)}`;
+    labels.date = formatDate(startAt, timeZone, now);
+  }
+  if (isTimestamp(expectedEnd)) {
+    // The image names the day of the start: an end after midnight needs its own.
+    const otherDay = isTimestamp(startAt) && !sameDay(startAt, expectedEnd, timeZone);
+    const text = otherDay ? formatDateTime(expectedEnd, timeZone, now) : formatClock(expectedEnd, timeZone);
+    labels.expectedEnd = `about ${text}`;
+  }
   const rounds: Record<number, string> = {};
   for (const [round, start] of Object.entries(input.roundStarts ?? {})) {
     const text = compact(start);
@@ -186,7 +200,7 @@ export function buildTimeLabels(input: TimeLabelInput): TimeLabels {
   if (Object.keys(rounds).length > 0) labels.rounds = rounds;
   const final = compact(finalStart);
   if (final) labels.final = final;
-  const updated = formatClock(input.updatedAt ?? now, timeZone);
+  const updated = formatDateTime(input.updatedAt ?? now, timeZone, now);
   const footer = [updated && `Updated ${updated}`, input.footerNote].filter(Boolean).join(' · ');
   if (footer) labels.footer = footer;
 
