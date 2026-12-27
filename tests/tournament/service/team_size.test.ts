@@ -173,9 +173,12 @@ describe('automatic', () => {
   });
 
   it('does not convert in the last minutes before the teams are drawn', () => {
-    const late = decideAtCheckin(signedUp(12), rules(2), SIZES, CLOSE - 3 * MINUTE + 1)!;
-    expect(late.effect).toBeUndefined();
+    expect(decideAtCheckin(signedUp(12), rules(2), SIZES, CLOSE - 3 * MINUTE + 1)).toBeNull();
     expect(decideAtCheckin(signedUp(12), rules(2), SIZES, CLOSE - 3 * MINUTE)!.effect).toBeDefined();
+    // Nothing is noted, so a postponed start gets another look; too few players is an answer, also this late.
+    const postponed = { ...signedUp(12), startAt: signedUp(12).startAt + 10 * MINUTE };
+    expect(decideAtCheckin(postponed, rules(2), SIZES, CLOSE)!.effect).toBeDefined();
+    expect(decideAtCheckin(signedUp(11), rules(2), SIZES, CLOSE - MINUTE)!.meta.size?.decidedAt).toBe(CLOSE - MINUTE);
   });
 
   it('goes back to teams of two at the end if too few are there, and never the other way', () => {

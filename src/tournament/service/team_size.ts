@@ -275,7 +275,7 @@ export const autoSizeFor = (players: number, rules: CapacityRules): number =>
 
 /**
  * Check-in is open: the one time the bot looks at the number of players who are signed up. With enough of them for
- * `minTeams` teams of three it converts. Null: it is not (or was already) its turn.
+ * `minTeams` teams of three it converts. Null: it is not (or was already) its turn, or check-in closes too soon.
  */
 export function decideAtCheckin(
   meta: ServiceMeta,
@@ -288,9 +288,9 @@ export function decideAtCheckin(
   const decided: ServiceMeta = { ...meta, size: { ...meta.size, decidedAt: now } };
   const choice = sizes.find(({ teamSize }) => teamSize === AUTO_LARGE);
   const wanted = autoSizeFor(players, rules);
-  if (closesAt(meta) - now < MIN_LEFT_FOR_AUTO_MS || wanted !== AUTO_LARGE || !choice)
-    return { meta: decided, players };
-  if (rules.teamSize === AUTO_LARGE) return { meta: decided, players };
+  if (wanted !== AUTO_LARGE || !choice || rules.teamSize === AUTO_LARGE) return { meta: decided, players };
+  // Too late is no decision: should the start be postponed, there is time for it.
+  if (closesAt(meta) - now < MIN_LEFT_FOR_AUTO_MS) return null;
   return { ...convertTo(decided, choice, rules, now), players };
 }
 
