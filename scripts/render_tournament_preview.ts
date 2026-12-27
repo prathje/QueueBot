@@ -22,6 +22,7 @@ import {
   formatLayoutPreview,
   freezeLayout,
   getPhase,
+  getSchedule,
   openEncounters,
   planLayout,
   reportGame,
@@ -32,20 +33,41 @@ import {
   withdrawTeam,
 } from '../src/tournament';
 import {
+  buildPlanLayout,
+  buildRegistrationLayout,
+  buildTimeLabels,
+  buildTournamentLayout,
+  buildTreeLayout,
   EncounterModel,
+  HeaderModel,
+  ImageLayout,
+  MeasureText,
   planDataFrom,
+  RegistrationImageData,
   renderPlanImage,
   renderRegistrationImage,
   renderTournamentImage,
   renderTreeImage,
   RenderOptions,
   SideModel,
+  TimeLabelInput,
+  TimeLabels,
+  timesFromSchedule,
   tournamentImageFonts,
+  TournamentPlanData,
   TreeModel,
 } from '../src/tournament/image';
 
-const T0 = Date.UTC(2026, 11, 26, 19, 0, 0);
 const MINUTE = 60_000;
+const TIME_ZONE = 'Europe/Berlin';
+/** Fri 8 Jan 2027, 20:00 in Berlin. */
+const FRIDAY = Date.UTC(2027, 0, 8, 19, 0);
+/** Sat 9 Jan 2027, 18:00 in Berlin. */
+const SATURDAY = Date.UTC(2027, 0, 9, 17, 0);
+/** Sun 10 Jan 2027, 19:30 in Berlin. */
+const SUNDAY = Date.UTC(2027, 0, 10, 18, 30);
+/** Fri 2 Jul 2027, 20:00 in Berlin: summer time. */
+const SUMMER = Date.UTC(2027, 6, 2, 18, 0);
 
 const TEAM_NAMES = [
   'Grenade Grannies',
@@ -108,10 +130,18 @@ function run(state: TournamentState, result: CommandResult): TournamentState {
 /** A sample tournament being played: the state, a clock and the dice. */
 class Sample {
   state: TournamentState;
-  now = T0;
+  now: number;
   private readonly rng: Rng;
 
-  constructor(name: string, teamCount: number, seed: number, settings: SettingsOverrides = {}, names = TEAM_NAMES) {
+  constructor(
+    name: string,
+    readonly startAt: number,
+    teamCount: number,
+    seed: number,
+    settings: SettingsOverrides = {},
+    names = TEAM_NAMES,
+  ) {
+    this.now = startAt;
     this.rng = createRng(seed);
     this.state = createTournament({ id: `sample-${seed}`, name, seed, settings });
     const teams = Array.from({ length: teamCount }, (_, index) => ({
@@ -182,15 +212,15 @@ class Sample {
     this.state = run(this.state, startGame(this.state, { encounterId }, system(this.now)));
   }
 
-  options(extra: Partial<RenderOptions> = {}): RenderOptions {
-    const end = new Date(T0 + 130 * MINUTE);
-    const clock = (date: Date): string =>
-      `${String(date.getUTCHours()).padStart(2, '0')}:${String(date.getUTCMinutes()).padStart(2, '0')}`;
-    return {
+  /** What the service layer would pass: all times come from the core's schedule. */
+  times(): TimeLabels {
+    const schedule = getSchedule(this.state, this.now);
+    return buildTimeLabels({
+      timeZone: TIME_ZONE,
       now: this.now,
-      labels: { expectedEnd: `about ${clock(end)}`, footer: `Updated ${clock(new Date(this.now))}` },
-      ...extra,
-    };
+      startAt: this.startAt,
+      ...(schedule ? timesFromSchedule(schedule) : {}),
+    });
   }
 }
 
@@ -274,56 +304,93 @@ function knockoutTree(): TreeModel {
   };
 }
 
-interface Output {
+export interface PreviewSample {
   file: string;
+  /** The only source of clock times in the picture. */
+  times: TimeLabels | null;
+  /** The layout without a canvas, for the tests. */
+  layout: (measure: MeasureText) => ImageLayout[];
   render: () => Promise<Buffer[] | Buffer | null>;
 }
 
-function samples(): Output[] {
-  const outputs: Output[] = [];
+export function previewSamples(): PreviewSample[] {
+  const outputs: PreviewSample[] = [];
   const add = (file: string, sample: Sample, extra: Partial<RenderOptions> = {}): void => {
-    outputs.push({ file, render: () => renderTournamentImage(sample.state, sample.options(extra)) });
+    const times = sample.times();
+    const options: RenderOptions = { now: sample.now, labels: times.labels, ...extra };
+    const { state } = sample;
+    outputs.push({
+      file,
+      times,
+      layout: (measure) => buildTournamentLayout(state, { ...options, measure }),
+      render: () => renderTournamentImage(state, options),
+    });
+  };
+  const levels = { tournament: {} };
+  const layoutPreview = (teamCount: number): string =>
+    formatLayoutPreview(planLayout(teamCount, levels), teamCount).replace('->', '·');
+  const addRegistration = (
+    file: string,
+    time: TimeLabelInput,
+    data: Omit<RegistrationImageData, 'startText' | 'footer'>,
+  ): void => {
+    const times = buildTimeLabels(time);
+    const all: RegistrationImageData = { ...data, ...times.registration };
+    outputs.push({
+      file,
+      times,
+      layout: (measure) => [buildRegistrationLayout(all, { measure })],
+      render: () => renderRegistrationImage(all),
+    });
   };
 
-  // Registration
-  const levels = { tournament: {} };
-  outputs.push({
-    file: '01-registration',
-    render: () =>
-      renderRegistrationImage({
-        title: 'Friday Night gCTF Cup',
-        startText: 'Starts today at 20:00 · check-in opens 19:45',
-        layoutPreview: formatLayoutPreview(planLayout(8, levels), 8).replace('->', '·'),
-        enrolledTitle: 'ENROLLED PLAYERS',
-        enrolled: PLAYER_NAMES.slice(0, 17),
-        waitlist: PLAYER_NAMES.slice(17, 20),
-        footer: 'Updated 19:12 · teams of 2 are drafted at the start',
-      }),
-  });
+  // Registration, full: at most 8 teams of 2, so 16 players are in and the rest wait
+  addRegistration(
+    '01-registration',
+    {
+      timeZone: TIME_ZONE,
+      now: FRIDAY - 48 * MINUTE,
+      startAt: FRIDAY,
+      checkinOpensAt: FRIDAY - 15 * MINUTE,
+      footerNote: 'teams of 2 are drafted at the start',
+    },
+    {
+      title: 'Friday Night gCTF Cup',
+      layoutPreview: layoutPreview(8),
+      enrolledTitle: 'ENROLLED PLAYERS',
+      enrolled: PLAYER_NAMES.slice(0, 16),
+      waitlist: PLAYER_NAMES.slice(16, 20),
+      hint: 'All 8 teams are full, new sign-ups wait',
+    },
+  );
 
   // The planned bracket during the registration: 8 teams would play Swiss
   {
     const plan = planLayout(8, levels).chosen!;
+    const times = buildTimeLabels({
+      timeZone: TIME_ZONE,
+      now: FRIDAY - 48 * MINUTE,
+      startAt: FRIDAY,
+      roundStarts: { 1: FRIDAY },
+      expectedEnd: FRIDAY + plan.estimatedMinutes * MINUTE,
+      footerNote: 'the bracket follows the number of teams that are signed up',
+    });
+    const data: TournamentPlanData = planDataFrom(plan, {
+      title: 'Friday Night gCTF Cup',
+      status: 'REGISTRATION OPEN',
+      labels: times.labels,
+    });
     outputs.push({
       file: '02-tree-planned-swiss-8',
-      render: () =>
-        renderPlanImage(
-          planDataFrom(plan, {
-            title: 'Friday Night gCTF Cup',
-            status: 'REGISTRATION OPEN',
-            labels: {
-              expectedEnd: 'about 21:50',
-              rounds: { 1: '20:00' },
-              footer: 'The bracket follows the number of teams that are signed up',
-            },
-          }),
-        ),
+      times,
+      layout: (measure) => buildPlanLayout(data, { measure }),
+      render: () => renderPlanImage(data),
     });
   }
 
   // 8 teams Swiss, rounds 1 and 2 done, round 3 live
   {
-    const sample = new Sample('Friday Night gCTF Cup', 8, 5);
+    const sample = new Sample('Friday Night gCTF Cup', FRIDAY, 8, 5);
     sample.finishRound();
     sample.finishRound();
     sample.skipBreak();
@@ -331,18 +398,12 @@ function samples(): Output[] {
     sample.finish(first.id);
     sample.start(second.id);
     sample.start(third.id);
-    add('03-tree-swiss-8-round-3-live', sample, {
-      labels: {
-        ...sample.options().labels,
-        rounds: { 1: '20:00', 2: '20:19', 3: '20:38', 4: 'about 20:57' },
-        final: 'about 21:16',
-      },
-    });
+    add('03-tree-swiss-8-round-3-live', sample);
   }
 
   // 8 teams Swiss, the final is being played
   {
-    const sample = new Sample('Friday Night gCTF Cup', 8, 5);
+    const sample = new Sample('Friday Night gCTF Cup', FRIDAY, 8, 5);
     while (getPhase(sample.state) === 'rounds') sample.finishRound();
     sample.skipBreak();
     sample.play(sample.state.final!.encounterId, ['A']);
@@ -352,16 +413,16 @@ function samples(): Output[] {
 
   // 8 teams Swiss, completed, the final ends 2:1
   {
-    const sample = new Sample('Friday Night gCTF Cup', 8, 5);
+    const sample = new Sample('Friday Night gCTF Cup', FRIDAY, 8, 5);
     while (getPhase(sample.state) === 'rounds') sample.finishRound();
     sample.skipBreak();
     sample.finish(sample.state.final!.encounterId, ['A', 'B', 'B']);
     add('05-tree-swiss-8-completed', sample);
   }
 
-  // 4 teams, round robin, in the middle of round 2
+  // 4 teams, round robin, in the middle of round 2, in summer (CEST)
   {
-    const sample = new Sample('Friday Night gCTF Cup', 4, 11);
+    const sample = new Sample('Summer Cup 2027', SUMMER, 4, 11);
     sample.finishRound();
     sample.skipBreak();
     const [first, second] = sample.open();
@@ -372,7 +433,7 @@ function samples(): Output[] {
 
   // 5 teams, round robin: all rounds are known from the start, with a bye in each
   {
-    const sample = new Sample('Sunday Round Robin', 5, 31);
+    const sample = new Sample('Sunday Round Robin', SUNDAY, 5, 31);
     sample.finishRound();
     sample.skipBreak();
     const [first, second] = sample.open();
@@ -383,10 +444,11 @@ function samples(): Output[] {
 
   // 6 teams, round robin: the tree (the default) and the cross table
   {
-    const sample = new Sample('Sunday Round Robin', 6, 23);
+    const sample = new Sample('Sunday Round Robin', SUNDAY, 6, 23);
     sample.finishRound();
     sample.finishRound();
     sample.finishRound();
+    sample.skipBreak();
     const [first, second] = sample.open();
     sample.finish(first.id);
     sample.start(second.id);
@@ -396,7 +458,7 @@ function samples(): Output[] {
 
   // 16 teams Swiss in the middle
   {
-    const sample = new Sample('Winter Open 2026', 16, 42);
+    const sample = new Sample('Winter Open 2027', SATURDAY, 16, 42);
     sample.finishRound();
     sample.finishRound();
     sample.skipBreak();
@@ -408,15 +470,16 @@ function samples(): Output[] {
 
   // 16 teams Swiss, completed
   {
-    const sample = new Sample('Winter Open 2026', 16, 42);
+    const sample = new Sample('Winter Open 2027', SATURDAY, 16, 42);
     while (getPhase(sample.state) === 'rounds') sample.finishRound();
+    sample.skipBreak();
     sample.finish(sample.state.final!.encounterId, ['B', 'B']);
     add('11-tree-swiss-16-completed', sample);
   }
 
   // 7 teams: a bye every round, a forfeit, a team that leaves
   {
-    const sample = new Sample('Friday Night gCTF Cup', 7, 77);
+    const sample = new Sample('Friday Night gCTF Cup', FRIDAY, 7, 77);
     const [first] = sample.open();
     sample.state = run(
       sample.state,
@@ -429,6 +492,7 @@ function samples(): Output[] {
       withdrawTeam(sample.state, { teamId: 'T6', reason: 'had to leave' }, council(sample.now)),
     );
     sample.advance();
+    sample.skipBreak();
     const open = sample.open();
     if (open[0]) sample.finish(open[0].id);
     if (open[1]) sample.start(open[1].id);
@@ -436,15 +500,19 @@ function samples(): Output[] {
   }
 
   // No public API builds this yet: a knockout stage, to show that the tree is not tied to "rounds + final"
-  outputs.push({
-    file: '13-tree-synthetic-knockout',
-    render: () =>
-      renderTreeImage(knockoutTree(), {
-        title: 'Knockout (synthetic)',
-        summary: 'Single elimination · 4 teams',
-        status: { text: 'FINAL · UP NEXT', tone: 'gold' },
-      }),
-  });
+  {
+    const header: HeaderModel = {
+      title: 'Knockout (synthetic)',
+      summary: 'Single elimination · 4 teams',
+      status: { text: 'FINAL · UP NEXT', tone: 'gold' },
+    };
+    outputs.push({
+      file: '13-tree-synthetic-knockout',
+      times: null,
+      layout: (measure) => buildTreeLayout(knockoutTree(), header, { measure }),
+      render: () => renderTreeImage(knockoutTree(), header),
+    });
+  }
 
   // Names nobody asked for
   {
@@ -460,6 +528,7 @@ function samples(): Output[] {
     ];
     const sample = new Sample(
       'A Tournament With A Name That Is Much Longer Than Any Sensible Person Would Pick',
+      SATURDAY,
       8,
       9,
       {},
@@ -469,6 +538,25 @@ function samples(): Output[] {
     sample.finishRound();
     add('14-hostile-names', sample);
   }
+
+  // Registration without a cap, in summer, days ahead: 17 players are 8 teams of 2 and one who waits for a partner
+  addRegistration(
+    '15-registration-one-waiting',
+    {
+      timeZone: TIME_ZONE,
+      now: SUMMER - 3 * 24 * 60 * MINUTE,
+      startAt: SUMMER,
+      checkinOpensAt: SUMMER - 30 * MINUTE,
+    },
+    {
+      title: 'Summer Cup 2027',
+      layoutPreview: layoutPreview(8),
+      enrolledTitle: 'ENROLLED PLAYERS',
+      enrolled: PLAYER_NAMES.slice(0, 16),
+      waitlist: PLAYER_NAMES.slice(16, 17),
+      hint: '1 more player unlocks another team',
+    },
+  );
   return outputs;
 }
 
@@ -487,7 +575,7 @@ async function main(): Promise<void> {
   console.log(`Fonts installed: ${fonts.available.join(', ') || '(none of the candidates)'}`);
   console.log(`Font stack: ${fonts.stack}`);
 
-  for (const output of samples()) {
+  for (const output of previewSamples()) {
     await output.render(); // warm-up: fills the cache of text widths, as a second update of the same message would
     const started = process.hrtime.bigint();
     const cpuBefore = process.cpuUsage();
@@ -510,7 +598,10 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error) => {
-  console.error(error);
-  process.exit(1);
-});
+// The tests import the samples; only running the file renders them.
+if (require.main === module) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
