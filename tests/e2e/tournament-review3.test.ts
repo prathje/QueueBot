@@ -42,6 +42,7 @@ import {
   TICK_MS,
   coreState,
   voteWinner,
+  weeklyChannel,
   service,
 } from './tournament_helpers';
 
@@ -176,6 +177,30 @@ describe('ratings follow the log', () => {
     await world.advance(10 * TICK_MS);
     await expectConsistent(stored());
   });
+
+  it.each(['nothing', 'the database', 'the weekly channel', 'the bot dies'])(
+    'the corrected ranking is posted exactly once, whatever fails first: %s',
+    async (what) => {
+      const { old, stored } = await twoTournaments();
+      const corrections = () => weeklyChannel(world).history.filter((m) => m.content.includes('Corrected ranking of'));
+      if (what === 'the database') world.db.failNext('MatchResult.updateOne');
+      const stop =
+        what === 'the weekly channel' || what === 'the bot dies'
+          ? world.discord.refuse('channel.send', (channel) => channel.id === weeklyChannel(world).id)
+          : () => undefined;
+      expect((await correct(old, stored)).content).toMatch(/^✅/);
+      if (what === 'the weekly channel' || what === 'the bot dies') expect(corrections()).toEqual([]);
+      if (what === 'the bot dies') await world.restartBot({ kill: true });
+      stop();
+      await world.advance(10 * TICK_MS);
+      await world.restartBot();
+      await world.advance(10 * TICK_MS);
+      expect(corrections().map((m) => m.content.split('\n')[0])).toEqual([
+        expect.stringContaining('Corrected ranking of Test Cup'),
+      ]);
+      await expectConsistent(stored());
+    },
+  );
 
   it('D3d no other tournament is active, the audit post is refused once', async () => {
     await begin(4, RATED_ONES);
