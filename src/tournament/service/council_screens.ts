@@ -13,6 +13,7 @@ import {
   fillPlace,
   forfeitEncounter,
   overrideGame,
+  setScore,
   pause,
   recordNoShow,
   reinstatePlayer,
@@ -27,7 +28,16 @@ import {
 import { encounterOutcome, nextGameNumber } from '../encounter';
 import { formatLayoutPreview, inlineName, plainName } from '../format';
 import { planLayout } from '../planning';
-import { allEncounters, formatOf, getPhase, getWarnings, isShort, settingsLevels, totalRounds } from '../queries';
+import {
+  allEncounters,
+  currentSettings,
+  formatOf,
+  getPhase,
+  getWarnings,
+  isShort,
+  settingsLevels,
+  totalRounds,
+} from '../queries';
 import { getSchedule } from '../schedule';
 import { applySettingsPatch, resolveSettings } from '../settings';
 import type { TournamentRecord } from '../storage/types';
@@ -71,6 +81,7 @@ import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
 import {
   hasSomethingLeft,
   MAX_COUNCIL_MIN_VOTES,
+  MAX_MAX_SCORE,
   MAX_MAP_POOL,
   RunSettings,
   runSettingsOf,
@@ -176,6 +187,10 @@ const menu = (message: string, options: Option[], placeholder: string): Screen =
     ? { kind: 'menu', text: message, options, placeholder }
     : text(`${message}\nThere is nothing to pick.`);
 const confirm = (proposal: Proposal): Screen => ({ kind: 'confirm', proposal });
+/** After a changed result. Who the final is between then is among the effects, see effectLines. */
+const ROUNDS_STAY =
+  'Rounds that are paired already stay as they are; later ones follow the new standings. A final that has no match yet ' +
+  'is paired again if the top two change; one that has a match, or was played, stands.';
 const STALE = 'That is not possible (any more): the tournament has changed. Go back and look again.';
 
 const UNDO_LOG = 'Undo restores it as if it had not happened. Games that were played in between stay played.';
@@ -247,7 +262,13 @@ const encounterPrint = (encounter: EncounterState): string =>
   JSON.stringify([
     encounter.games.map(
       (game) =>
-        game.result && [game.result.winner, game.result.overriddenBy, game.result.score, game.result.scoreDisputed],
+        game.result && [
+          game.result.winner,
+          game.result.overriddenBy,
+          game.result.score,
+          game.result.scoreDisputed,
+          game.result.scoreSetBy,
+        ],
     ),
     encounter.forfeit?.eventId,
   ]);
@@ -401,7 +422,7 @@ function gamesScreen(ctx: FlowContext, path: readonly string[]): Screen {
         ...(game.result.score
           ? [`The score ${scoreText(game.result)} is removed; you can set another one after this.`]
           : []),
-        'Rounds that are paired already stay as they are; later ones follow the new standings.',
+        ROUNDS_STAY,
       ],
       undo: 'Undo restores the old result, the standings and (if rated) the ratings. Pairings made in between stand.',
       fingerprint: `over:${encounter.id}:${print}`,
@@ -431,24 +452,23 @@ function gamesScreen(ctx: FlowContext, path: readonly string[]): Screen {
     }
     const parsed = /^\s*(\d{1,7})\s*[:\-]\s*(\d{1,7})\s*$/.exec(typed);
     if (!parsed && typed.trim() !== '') return text('A score looks like `10:7`, Red first.');
-    const score = parsed ? { a: Number(parsed[1]), b: Number(parsed[2]) } : undefined;
+    const score = parsed ? { a: Number(parsed[1]), b: Number(parsed[2]) } : null;
+    const { maxGameScore } = runSettingsOf(currentSettings(state));
+    if (score && Math.max(score.a, score.b) > maxGameScore) {
+      return text(`No score is higher than ${maxGameScore} (**Settings** → ${settingName('maxGameScore')}).`);
+    }
     return logProposal(ctx, {
       title: score ? `Set the score of ${label} to **${score.a}:${score.b}**` : `Remove the score of ${label}`,
       lines: [
         `${teamLabel(state, red)} (Red) : ${teamLabel(state, blue)} (Blue), now ${scoreText(result)}. Who won stays, and so do the ratings.`,
-        'It counts for the order of teams that are equal otherwise. Rounds that are paired already stay as they are.',
+        'It counts for the order of teams that are equal otherwise. Rounds that are paired already stay as they are, ' +
+          'and so does the final: a score never changes who plays it.',
       ],
       undo: 'Undo restores the score that was there before.',
       fingerprint: `score:${encounter.id}:${print}`,
-      lead: ['gameOverridden'],
+      lead: ['scoreSet'],
       run: run((batch, as, reason) =>
-        batch.run((current) =>
-          overrideGame(
-            current,
-            { encounterId, gameNumber: game.number, winner: result.winner, ...(score ? { score } : {}), reason },
-            as,
-          ),
-        ),
+        batch.run((current) => setScore(current, { encounterId, gameNumber: game.number, score, reason }, as)),
       ),
     });
   }
@@ -1117,6 +1137,7 @@ const SETTING_FIELDS: readonly SettingField[] = [
   { key: 'shortTeamWaitMinutes', extra: true, range: [0, 60], baseOnly: true },
   { key: 'maxMissedReadyUps', extra: true, range: [1, 9], baseOnly: true },
   { key: 'scoreEntryMinutes', extra: true, range: [0, 10] },
+  { key: 'maxGameScore', extra: true, range: [1, MAX_MAX_SCORE], baseOnly: true },
   { key: 'voteGraceMinutes', extra: true, range: [0, 120] },
   { key: 'maxParallelEncounters', range: [1, 50], optional: true, baseOnly: true },
   { key: 'maxDurationMinutes', range: [10, 1440], baseOnly: true },

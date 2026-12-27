@@ -33,11 +33,19 @@ import type { MatchExtraAccess } from '../../services/match_handler';
 import type { GamemodeConfig } from '../../types';
 import { cancelTournament, finaliseTeams, freezeLayout, recordNoShow } from '../commands';
 import { inlineName, plainName } from '../format';
-import { getFinalRanking, getPhase, isShort } from '../queries';
+import { currentSettings, finalistsByScore, getFinalRanking, getPhase, isShort } from '../queries';
+import { teamLabel } from './council_render';
 import { applyEvents, replay } from '../reducer';
 import { resolveSettings, validateSettingsPatch } from '../settings';
 import type { TournamentKind, TournamentRecord, TournamentStore } from '../storage/types';
-import type { GameResult, SettingsPatch, TournamentConfig, TournamentEvent, TournamentState } from '../types';
+import type {
+  GameResult,
+  GameScore,
+  SettingsPatch,
+  TournamentConfig,
+  TournamentEvent,
+  TournamentState,
+} from '../types';
 import {
   createMatchCategory,
   ensurePermanentChannel,
@@ -132,7 +140,7 @@ import {
 import { countElection, electionOf } from './election';
 import { Eligibility, minimumOf } from './eligibility';
 import { RuleDesk } from './rule_desk';
-import { ScorableGame, SCORE_TEXT, scoreEntry, scoreForm, sideOf, typedScore } from './scores';
+import { ScorableGame, SCORE_TEXT, isUnusual, scoreEntry, scoreForm, sideOf, typedScore } from './scores';
 import { chosenMaps, mapVoteOf } from './map_vote';
 import { customIdsOf, OwnPosts } from './own_posts';
 import { ElectionView, electionViewOf, seatsOf, withElection } from './seat_record';
@@ -933,8 +941,9 @@ export class TournamentService {
     if (!known) return SCORE_TEXT.gone;
     // Who has no business here does not get to the lock.
     if (!sideOf(known, null, by)) return SCORE_TEXT.notYours;
-    const score = typedScore(interaction.fields.getTextInputValue('a'), interaction.fields.getTextInputValue('b'));
-    if (!score) return SCORE_TEXT.malformed;
+    const typed = [interaction.fields.getTextInputValue('a'), interaction.fields.getTextInputValue('b')] as const;
+    let score: GameScore = { a: 0, b: 0 };
+    let most = 0;
     let done: { game: ScorableGame; before: GameResult | undefined; disputed: boolean } | null = null;
     try {
       await this.decideInLog({
@@ -944,6 +953,10 @@ export class TournamentService {
         change: (state) => {
           const game = this.runner.scorableGame(tournamentId, arg);
           if (!game) throw new RefusedError(SCORE_TEXT.gone);
+          most = runSettingsOf(currentSettings(state)).maxGameScore;
+          const read = typedScore(...typed, most);
+          if (!read) throw new RefusedError(SCORE_TEXT.malformed(most));
+          score = read;
           const entry = scoreEntry(state, game, by, score, this.clock.now());
           if (typeof entry === 'string') throw new RefusedError(entry);
           if (entry.events.length === 0) throw new RefusedError(SCORE_TEXT.agreed);
@@ -964,6 +977,10 @@ export class TournamentService {
     const { game, before, disputed } = done as { game: ScorableGame; before?: GameResult; disputed: boolean };
     if (!disputed) {
       this.runner.sayAboutScore(game, SCORE_TEXT.entered(game, score, by));
+      if (isUnusual(score, most)) {
+        const text = SCORE_TEXT.unusual(game, score, by);
+        this.lock.detached(() => void this.desk.tell(tournamentId, text));
+      }
       return SCORE_TEXT.stored;
     }
     this.runner.sayAboutScore(game, SCORE_TEXT.disputed);
@@ -3256,6 +3273,8 @@ export class TournamentService {
         `Tournament ${id}: council decision by ${decision.by}: ${attempted.map((event) => `${event.id} ${event.type}`).join(', ')}`,
       );
 
+      this.tellAboutFinalists(id, before, state);
+
       if (detail) {
         // The message is finished once more, with the new state.
         this.finalImages = null;
@@ -3271,6 +3290,24 @@ export class TournamentService {
         console.error(`Tournament ${id}: the step after a council decision failed, the tick repeats it:`, error);
       }
     });
+  }
+
+  /**
+   * A score came in, was corrected or was undone, and other teams are on top of the finished main stage because of it: the
+   * council hears it at once. It is one number typed by one player, and it can decide who plays the final.
+   */
+  private tellAboutFinalists(tournamentId: string, before: TournamentState, after: TournamentState): void {
+    const changed = after.cancelled ? null : finalistsByScore(before, after);
+    if (!changed) return;
+    const names = (ids: readonly string[]): string => ids.map((id) => `**${teamLabel(after, id)}**`).join(' and ');
+    const final = after.final && after.encounters[after.final.encounterId];
+    const then = final
+      ? `The final is paired already and stands: ${names([final.teamA, final.teamB as string])}.`
+      : 'The final is paired with them when the time to enter scores is over.';
+    const text =
+      `⚠️ **A score changes who is on top** of the main stage: ${names(changed.is)} (before: ${names(changed.was)}). ` +
+      `${then} If a score is wrong: **Matches & results** → the match → **Set the score**.`;
+    this.lock.detached(() => void this.desk.tell(tournamentId, text));
   }
 
   /** Everything that follows a decision that is in the log (under the lock). */

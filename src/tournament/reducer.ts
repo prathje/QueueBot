@@ -22,6 +22,7 @@ import {
  */
 export const REVERTIBLE_EVENT_TYPES: ReadonlyArray<EventType> = [
   'gameOverridden',
+  'scoreSet',
   'encounterForfeited',
   'teamWithdrawn',
   'teamReinstated',
@@ -313,13 +314,18 @@ function reduce(draft: Draft, event: TournamentEvent, replaying?: Replaying): To
       const encounter = draft.final ? draft.encounters[draft.final.encounterId] : undefined;
       if (!encounter || encounter.id !== event.encounterId) return fail('unknownEncounter', 'this final is not paired');
       // A final that has started stands.
-      if (encounter.games.length > 0 || encounter.forfeit) {
+      if (encounter.games.length > 0 || encounter.forfeit || draft.final?.startedAt !== undefined) {
         return fail('encounterDecided', 'the final has started and cannot be taken back');
       }
       delete draft.encounters[encounter.id];
       draft.final = null;
       return null;
     }
+
+    case 'finalStarted':
+      if (draft.final?.encounterId !== event.encounterId) return fail('unknownEncounter', 'this final is not paired');
+      if (draft.final.startedAt === undefined) draft.final = { ...draft.final, startedAt: event.at };
+      return null;
 
     case 'gameStarted':
     case 'gameReported': {
@@ -372,11 +378,22 @@ function reduce(draft: Draft, event: TournamentEvent, replaying?: Replaying): To
     case 'scoreEntered': {
       const game = draft.encounters[event.encounterId]?.games[event.gameNumber - 1];
       // It belongs to a result: when that is taken back, or the council decides it otherwise, it is gone with it.
-      if (!game?.result || game.result.overriddenBy || game.result.scoreDisputed) return null;
+      if (!game?.result || game.result.overriddenBy || game.result.scoreSetBy || game.result.scoreDisputed) return null;
       const { score: _score, scoreBy: _by, ...result } = game.result;
       game.result = event.score
         ? { ...result, score: { ...event.score }, scoreBy: { playerId: event.actor, side: event.side } }
         : { ...result, scoreDisputed: true };
+      return null;
+    }
+
+    case 'scoreSet': {
+      const game = draft.encounters[event.encounterId]?.games[event.gameNumber - 1];
+      if (!game?.result) return fail('gameNotReported', `game ${event.gameNumber} has no result`);
+      if (game.result.winner !== event.winner) {
+        return fail('scoreContradictsWinner', 'the score was set for another winner than the game has');
+      }
+      const { score: _score, scoreBy: _by, scoreDisputed: _disputed, ...result } = game.result;
+      game.result = { ...result, ...(event.score ? { score: { ...event.score } } : {}), scoreSetBy: event.id };
       return null;
     }
 

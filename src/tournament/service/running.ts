@@ -34,6 +34,8 @@ export interface RunSettings {
   shortTeamWaitMinutes: number;
   /** The players can enter the score of a game for this long after its result, while its channel is there. 0: not at all. */
   scoreEntryMinutes: number;
+  /** No score is higher than this, whoever enters it. */
+  maxGameScore: number;
   /** The start is postponed when the players had less than this many minutes of check-in (the bot was down). */
   minCheckinMinutes: number;
   /** Players can form teams before the start; off: everybody is drafted. */
@@ -58,6 +60,7 @@ export const DEFAULT_RUN_SETTINGS: Readonly<RunSettings> = Object.freeze({
   maxMissedReadyUps: 2,
   shortTeamWaitMinutes: 5,
   scoreEntryMinutes: 2,
+  maxGameScore: 30,
   minCheckinMinutes: 10,
   premadeTeams: true,
   mapVoting: true,
@@ -71,6 +74,8 @@ export const DEFAULT_RUN_SETTINGS: Readonly<RunSettings> = Object.freeze({
 export const MAX_MAP_POOL = 15;
 export const MAX_COUNCIL_SEATS = 9;
 export const MAX_COUNCIL_MIN_VOTES = 50;
+/** What fits into the form. */
+export const MAX_MAX_SCORE = 999;
 
 /** The most minutes a setting can ask for: a day. */
 const MAX_MINUTES = 24 * 60;
@@ -97,7 +102,10 @@ export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunS
     const value = extra[key];
     return typeof value === 'boolean' ? value : DEFAULT_RUN_SETTINGS[key];
   };
-  const count = (key: 'mapPoolSize' | 'minVotedMaps' | 'councilSeats' | 'councilMinVotes', most: number): number => {
+  const count = (
+    key: 'mapPoolSize' | 'minVotedMaps' | 'councilSeats' | 'councilMinVotes' | 'maxGameScore',
+    most: number,
+  ): number => {
     const value = extra[key];
     return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= most
       ? value
@@ -113,6 +121,7 @@ export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunS
         : DEFAULT_RUN_SETTINGS.maxMissedReadyUps,
     shortTeamWaitMinutes: minutes('shortTeamWaitMinutes'),
     scoreEntryMinutes: minutes('scoreEntryMinutes'),
+    maxGameScore: count('maxGameScore', MAX_MAX_SCORE),
     minCheckinMinutes: minutes('minCheckinMinutes'),
     premadeTeams: flag('premadeTeams'),
     mapVoting: flag('mapVoting'),
@@ -122,6 +131,25 @@ export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunS
     councilSeats: count('councilSeats', MAX_COUNCIL_SEATS),
     councilMinVotes: count('councilMinVotes', MAX_COUNCIL_MIN_VOTES),
   };
+}
+
+/** A result is in the log a moment after its match has ended; what closes with the channel is closed by then. */
+const SCORE_WINDOW_TOLERANCE_MS = 1000;
+
+/**
+ * Until when the players of the main stage can enter scores: the final is not paired before. From the log alone, so it
+ * ends by itself, also when the match channels are gone (after a restart). 0: there is nothing to wait for.
+ */
+export function scoresOpenUntil(state: TournamentState): number {
+  const ends = Object.values(state.encounters).flatMap((encounter) => {
+    if (encounter.stage !== 'main') return [];
+    return encounter.games.flatMap(({ matchId, result, settings }) => {
+      const minutes = runSettingsOf(settings ?? encounter.settings).scoreEntryMinutes;
+      if (!matchId || !result || minutes === 0) return [];
+      return [result.reportedAt + minutes * 60_000 - SCORE_WINDOW_TOLERANCE_MS];
+    });
+  });
+  return Math.max(0, ...ends);
 }
 
 /** How long a game may run without a result before the council is told: the map time limit plus the grace. */

@@ -501,13 +501,15 @@ describe('who is kept out of the queues (D3, A5, A6)', () => {
       await playMatch(world, match, 'red');
       await world.advance(CLOSE_MS + MESSAGE_UPDATE_MS);
     }
-    const final = await toTheFinal();
+    // In the break before the final: once it has its match it stands.
+    while (!state().final) await world.advance(TICK_MS);
+    const { teamA, teamB } = state().encounters[state().final!.encounterId];
     const noShows = events('noShowRecorded').length;
     const forfeit = events('encounterForfeited')[0];
     const theirs = state().encounters[forfeit.encounterId];
     const inTheirs = [theirs.teamA, theirs.teamB];
     const out = players
-      .filter((player) => !final.players.includes(player))
+      .filter((player) => ![teamA, teamB].includes(teamOf(player)!.id))
       .sort((a, b) => Number(inTheirs.includes(teamOf(b)!.id)) - Number(inTheirs.includes(teamOf(a)!.id)));
     expect(inTheirs).toContain(teamOf(out[0])!.id);
     await joinQueue(world.channel('duel-1v1'), out.slice(0, 2));

@@ -11,6 +11,7 @@
 import { advance } from '../commands';
 import { applyEvents, isRevertible, replay } from '../reducer';
 import type { AppendCache, TournamentRecord, TournamentStore } from '../storage/types';
+import { scoresOpenUntil } from './running';
 import type { CommandResult, EventType, TournamentError, TournamentEvent, TournamentState } from '../types';
 
 /** How often an append is tried again when the log changed in between. */
@@ -21,6 +22,15 @@ export class TournamentLogGoneError extends Error {
     super(`tournament ${id} does not exist`);
     this.name = 'TournamentLogGoneError';
   }
+}
+
+/**
+ * What is due by itself now: THE way the service asks the core to go on. The final waits until the players of the last
+ * games had their time to enter scores, which can decide who is in it.
+ */
+export function whatIsDue(state: TournamentState, now: number): CommandResult {
+  const openUntil = scoresOpenUntil(state);
+  return advance(state, { now, actor: 'system', role: 'system' }, openUntil > 0 ? { finalNotBefore: openUntil } : {});
 }
 
 /** More rounds than any tournament has. */
@@ -57,7 +67,7 @@ export class EventBatch {
    * plays (the others have withdrawn) is over the moment it is paired. Returns what the first step said.
    */
   advance(now: number): CommandResult {
-    const step = (): CommandResult => this.run((state) => advance(state, { now, actor: 'system', role: 'system' }));
+    const step = (): CommandResult => this.run((state) => whatIsDue(state, now));
     const first = step();
     let last = first;
     for (let count = 0; count < MAX_STEPS && last.ok && last.events.length > 0; count++) last = step();

@@ -45,6 +45,7 @@ describe('run settings', () => {
       maxMissedReadyUps: 2,
       shortTeamWaitMinutes: 5,
       scoreEntryMinutes: 2,
+      maxGameScore: 30,
       minCheckinMinutes: 10,
       premadeTeams: true,
       mapVoting: true,

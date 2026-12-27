@@ -119,7 +119,7 @@ describe('the players', () => {
     const match = await redWins();
     await enter(match.red[0], match, 10, 7);
     expect((await enter(match.blue[0], match, 10, 7)).content).toContain('entered already');
-    expect((await enter(match.red[0], match, 50, 0)).content).toContain('entered already');
+    expect((await enter(match.red[0], match, 20, 0)).content).toContain('entered already');
     expect(resultOf(match)!.score).toEqual({ a: 10, b: 7 });
     expect(scoreEvents()).toHaveLength(1);
   });
@@ -286,6 +286,8 @@ describe('attacks', () => {
       ['-1', '0'],
       ['1e2', '0'],
       ['999', '0'],
+      ['31', '0'],
+      ['200', '0'],
       [' ', '0'],
       ['１０', '0'],
     ]) {
@@ -300,8 +302,8 @@ describe('attacks', () => {
     const before = match.channel.history.length;
     await Promise.all(
       Array.from({ length: 50 }, (_, index) => [
-        form(match.red[0], match, match.id, String(10 + index), '1'),
-        form(match.blue[0], match, match.id, String(100 + index), '1'),
+        form(match.red[0], match, match.id, String(10 + (index % 20)), '1'),
+        form(match.blue[0], match, match.id, String(10 + (index % 20)), '2'),
       ]).flat(),
     );
     await world.advance(1000);

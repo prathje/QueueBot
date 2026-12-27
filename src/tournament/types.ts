@@ -201,6 +201,8 @@ export interface GameResult {
   scoreBy?: { playerId: PlayerId; side: Side };
   /** The teams entered different scores: there is none unless the council sets it. */
   scoreDisputed?: true;
+  /** Id of the scoreSet event that says what the score is (or that there is none). Players enter none after that. */
+  scoreSetBy?: EventId;
 }
 
 export interface GameState {
@@ -249,6 +251,8 @@ export interface FinalState {
   encounterId: EncounterId;
   pairedAt: Timestamp;
   scheduledStart: Timestamp;
+  /** Its first match was there: it stands from then on. Unknown (absent) in logs of an older bot. */
+  startedAt?: Timestamp;
 }
 
 export type NoShowKind = 'missedCheckIn' | 'missedReadyUp' | 'midEventDrop' | 'other';
@@ -360,6 +364,8 @@ export type EventBody =
   | { type: 'finalPaired'; encounter: PairedEncounter; scheduledStart: Timestamp }
   /** The final is taken back before it started, because the main stage changed. It is paired again later. */
   | { type: 'finalUnpaired'; encounterId: EncounterId; reason?: string }
+  /** The final has its first match. It is not taken back any more, whatever happens in the main stage. */
+  | { type: 'finalStarted'; encounterId: EncounterId }
   | {
       type: 'gameStarted';
       encounterId: EncounterId;
@@ -388,9 +394,21 @@ export type EventBody =
   /**
    * A player entered the score of a game whose winner is known (the actor; `side` is their team). null: another one
    * than the other team did, so there is none. Not a decision of the council, and nothing it takes back by an undo:
-   * it sets or removes the score with gameOverridden.
+   * it sets or removes the score with scoreSet.
    */
   | { type: 'scoreEntered'; encounterId: EncounterId; gameNumber: number; side: Side; score: GameScore | null }
+  /**
+   * The council sets the score of a game, or removes it (null). Never says who won: `winner` is who had won when it was
+   * set, and it does not apply to a game that somebody else has won. (Older logs have a gameOverridden for this.)
+   */
+  | {
+      type: 'scoreSet';
+      encounterId: EncounterId;
+      gameNumber: number;
+      winner: GameWinner;
+      score: GameScore | null;
+      reason?: string;
+    }
   | { type: 'encounterForfeited'; encounterId: EncounterId; by: Side | 'both'; reason?: string }
   /** `shortOf`: only because this player left the team. It means nothing should it turn out that they were not in it. */
   | { type: 'teamWithdrawn'; teamId: TeamId; shortOf?: PlayerId; reason?: string }

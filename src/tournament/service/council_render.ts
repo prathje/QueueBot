@@ -52,6 +52,7 @@ const SETTING_NAMES: Record<string, string> = {
   shortTeamWaitMinutes: 'wait for a team that is short of a player',
   maxMissedReadyUps: 'missed ready-ups until a team is out',
   scoreEntryMinutes: 'time to enter a score after a game',
+  maxGameScore: 'highest score a game can have',
   voteGraceMinutes: 'grace after the time limit',
   maxParallelEncounters: 'matches at the same time',
   maxDurationMinutes: 'time cap',
@@ -130,6 +131,13 @@ export function describeEvent(state: TournamentState, event: TournamentEvent): s
       const [won, lost] =
         event.winner === 'A' ? [encounter.teamA, encounter.teamB] : [encounter.teamB, encounter.teamA];
       return `${verb} of ${label}: **${teamLabel(state, won)}** wins against **${teamLabel(state, lost)}**${score ? ` (Red:Blue${score})` : ''}`;
+    }
+    case 'scoreSet': {
+      const label = gameLabel(state, event.encounterId, event.gameNumber);
+      const what = event.score
+        ? `set the score of ${label} to **${event.score.a}:${event.score.b}**`
+        : `removed the score of ${label}`;
+      return `${what} (${versus(state, event.encounterId)})`;
     }
     case 'encounterForfeited': {
       const encounter = state.encounters[event.encounterId];
@@ -372,7 +380,7 @@ export function effectLines(before: TournamentState, after: TournamentState, now
     );
   }
   if (getWarnings(after).some((warning) => !warning.acknowledged) && getWarnings(before).length === 0) {
-    lines.push('⚠️ The final was played by teams that are then not the top two any more. It stands, with a warning.');
+    lines.push('⚠️ The teams of the final are then not the top two any more. The final stands, with a warning.');
   }
   const skipped = after.skipped.length - before.skipped.length;
   if (skipped > 0) {
@@ -432,8 +440,8 @@ export function warningLines(state: TournamentState): string[] {
     .filter((warning) => !warning.acknowledged)
     .map(
       (warning) =>
-        `⚠️ The final was played by ${warning.finalists.map((id) => `**${teamLabel(state, id)}**`).join(' and ')}, but the ` +
-        `top two are now ${warning.topTwo.map((id) => `**${teamLabel(state, id)}**`).join(' and ')}. The final stands ` +
+        `⚠️ The final ${state.encounters[state.final!.encounterId].games.length > 0 ? 'was played by' : 'is between'} ${warning.finalists.map((id) => `**${teamLabel(state, id)}**`).join(' and ')}, but the ` +
+        `top two of the standings are now ${warning.topTwo.map((id) => `**${teamLabel(state, id)}**`).join(' and ')}. The final stands ` +
         'unless you change a result.',
     );
 }
@@ -448,6 +456,11 @@ function publicText(state: TournamentState, event: TournamentEvent): string | nu
     case 'gameOverridden': {
       const label = gameLabel(state, event.encounterId, event.gameNumber);
       if (winnerBefore(state, event) !== event.winner) return `Result of ${label} changed by the council`;
+      const { score } = event;
+      return score ? `Score of ${label}: ${score.a}:${score.b}` : `Score of ${label} removed by the council`;
+    }
+    case 'scoreSet': {
+      const label = gameLabel(state, event.encounterId, event.gameNumber);
       const { score } = event;
       return score ? `Score of ${label}: ${score.a}:${score.b}` : `Score of ${label} removed by the council`;
     }

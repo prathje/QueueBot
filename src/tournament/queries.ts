@@ -36,10 +36,12 @@ export function formatOf(state: TournamentState): Format {
   return state.layout?.plan.format ?? 'swiss';
 }
 
-/** The final is paired and nothing has happened in it yet: no game was started, nobody forfeited. */
+/** The final is paired and nothing has happened in it yet: it had no match, no game was played, nobody forfeited. */
 export function finalUntouched(state: TournamentState): boolean {
   const final = state.final ? state.encounters[state.final.encounterId] : undefined;
-  return final !== undefined && final.games.length === 0 && final.forfeit === null;
+  return (
+    final !== undefined && state.final?.startedAt === undefined && final.games.length === 0 && final.forfeit === null
+  );
 }
 
 /**
@@ -201,6 +203,32 @@ export function expectedFinalists(state: TournamentState): [TeamId, TeamId] | nu
 const sameTeams = (a: readonly TeamId[], b: readonly TeamId[]): boolean =>
   a.length === b.length && a.every((id) => b.includes(id));
 
+/**
+ * What the results of the main stage are apart from the scores: who won what, who forfeited, who is out. Two states with
+ * the same print can only differ in the standings because of scores.
+ */
+export function resultsPrint(state: TournamentState): string {
+  return JSON.stringify([
+    allEncounters(state)
+      .filter((encounter) => encounter.stage === 'main')
+      .map(({ id, games, forfeit }) => [id, games.map(({ result }) => result?.winner), forfeit?.by, forfeit?.cause]),
+    state.teams.map(({ id, withdrawn }) => [id, withdrawn]),
+  ]);
+}
+
+/**
+ * The teams of the final as they would be before and after a change that is only about scores; null when it is about more,
+ * when the same two stay on top, or while the main stage is open (the standings are not settled then).
+ */
+export function finalistsByScore(
+  before: TournamentState,
+  after: TournamentState,
+): { was: [TeamId, TeamId]; is: [TeamId, TeamId] } | null {
+  if (!after.layout || mainStageOpen(after) || resultsPrint(before) !== resultsPrint(after)) return null;
+  const [was, is] = [expectedFinalists(before), expectedFinalists(after)];
+  return was && is && !sameTeams(was, is) ? { was, is } : null;
+}
+
 export interface TournamentWarning {
   kind: 'finalNotTopTwo';
   /** The teams of the final that was (or is being) played. */
@@ -214,15 +242,16 @@ export interface TournamentWarning {
 /**
  * Things the council has to look at. Empty when all is well.
  *
- * 'finalNotTopTwo': the final has started or is over, and a result of the main stage that changed afterwards (a
- * revert, an override, a forfeit) means its teams are no longer the top two of the standings. A final that was
+ * 'finalNotTopTwo': the final is paired, and what changed in the main stage afterwards (a revert, an override, a
+ * forfeit, a score) means its teams are no longer the top two of the standings. A final that was
  * played is never unplayed, so it stands and so does the ranking that follows from it; the warning stays until
  * the council acknowledges it or corrects the main stage again. It is not raised while the main stage is open
- * (the standings are not settled then), and never for a final that has not started: advance() pairs that one
- * again. A finalist that left during the final still counts as a finalist here.
+ * (the standings are not settled then), nor while a final that has not started waits for the end of a pause: advance()
+ * may pair that one again. (When it does not, because only a score changed, the warning is there.) A finalist that
+ * left during the final still counts as a finalist here.
  */
 export function getWarnings(state: TournamentState): TournamentWarning[] {
-  if (!state.final || finalUntouched(state) || mainStageOpen(state)) return [];
+  if (!state.final || (finalUntouched(state) && state.paused) || mainStageOpen(state)) return [];
   const final = state.encounters[state.final.encounterId];
   if (final.teamB === null) return [];
   const finalists: [TeamId, TeamId] = [final.teamA, final.teamB];

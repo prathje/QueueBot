@@ -12,10 +12,11 @@ import {
   getStandings,
   getWarnings,
   openEncounters,
+  resultsPrint,
   settingsLevels,
   totalRounds,
 } from './queries';
-import { isRevertible } from './reducer';
+import { isRevertible, replay } from './reducer';
 import { createRng, mixSeed } from './rng';
 import { applySettingsPatch, validateSettingsPatch } from './settings';
 import {
@@ -36,6 +37,7 @@ import {
   Side,
   TeamId,
   TeamInit,
+  Timestamp,
   TournamentEvent,
   TournamentSettings,
   TournamentState,
@@ -208,17 +210,25 @@ function pairNextRound(state: TournamentState): Pairing[] {
  *
  * It also keeps the final in line with the main stage as long as the final has not started: if an encounter of
  * the main stage is open again (or a dropped Swiss round is back), the final is taken back and paired again once
- * the main stage is done; if a corrected result changed the top two, the final is paired again right away. A
- * final that has started is never touched, see getWarnings().
+ * the main stage is done; if a corrected result changed the top two, the final is paired again right away. A score
+ * alone never does that: a final that is paired stands whatever scores come in. A
+ * final that has started (startFinal) is never touched, see getWarnings().
  *
  * A round after the first is scheduled one break after `ctx.now`.
+ *
+ * `finalNotBefore`: the players can enter scores until then, so the final is not paired for the first time before. The
+ * break goes on meanwhile: what was waited of it is not waited again.
  */
-export function advance(state: TournamentState, ctx: CommandContext): CommandResult {
+export function advance(
+  state: TournamentState,
+  ctx: CommandContext,
+  options: { finalNotBefore?: Timestamp } = {},
+): CommandResult {
   if (!isOrganiser(ctx)) return ORGANISER_ONLY;
   const phase = getPhase(state);
   if (phase !== 'rounds' && phase !== 'final') return NOTHING;
   const minute = 60_000;
-  const pairFinal = (teamA: TeamId, teamB: TeamId): EventBody => {
+  const pairFinal = (teamA: TeamId, teamB: TeamId, waited = 0): EventBody => {
     const settings = currentSettings(state, { stage: 'final' });
     // A final that is paired again gets a new id, so nothing recorded for the old pairing can land on it.
     const earlier = state.events.filter((event) => event.type === 'finalPaired').length;
@@ -226,7 +236,7 @@ export function advance(state: TournamentState, ctx: CommandContext): CommandRes
     return {
       type: 'finalPaired',
       encounter: { id, teamA, teamB, settings },
-      scheduledStart: ctx.now + settings.breakMinutes * minute,
+      scheduledStart: ctx.now + Math.max(0, settings.breakMinutes * minute - waited),
     };
   };
 
@@ -240,6 +250,7 @@ export function advance(state: TournamentState, ctx: CommandContext): CommandRes
     const expected = expectedFinalists(state);
     const final = state.encounters[state.final.encounterId];
     if (!expected || (expected.includes(final.teamA) && expected.includes(final.teamB as TeamId))) return NOTHING;
+    if (!resultChangedTopTwo(state, [final.teamA, final.teamB as TeamId])) return NOTHING;
     if (state.paused) return reject('paused', 'the tournament is paused');
     return emit(state, ctx, { ...unpair, reason: 'the top two changed' }, pairFinal(expected[0], expected[1]));
   }
@@ -263,7 +274,49 @@ export function advance(state: TournamentState, ctx: CommandContext): CommandRes
 
   const expected = expectedFinalists(state);
   if (!expected) return NOTHING;
-  return emit(state, ctx, pairFinal(expected[0], expected[1]));
+  const { finalNotBefore } = options;
+  if (finalNotBefore === undefined) return emit(state, ctx, pairFinal(expected[0], expected[1]));
+  if (ctx.now < finalNotBefore) return NOTHING;
+  const waited = Math.max(0, finalNotBefore - mainStageClosedAt(state));
+  return emit(state, ctx, pairFinal(expected[0], expected[1], waited));
+}
+
+/** When the last encounter of the main stage was decided. */
+function mainStageClosedAt(state: TournamentState): Timestamp {
+  const main = allEncounters(state).filter((encounter) => encounter.stage === 'main');
+  return Math.max(
+    0,
+    ...main.flatMap(({ games, forfeit }) => [forfeit?.at ?? 0, ...games.map(({ result }) => result?.reportedAt ?? 0)]),
+  );
+}
+
+/**
+ * Whether the teams of the (paired) final stopped being the top two because of a result, and not of a score: by the last
+ * event since the pairing that changed a result and with it the top two. Looks at the log as it was at each event.
+ */
+function resultChangedTopTwo(state: TournamentState, finalists: [TeamId, TeamId]): boolean {
+  const pairedAt = state.events.map((event) => event.type).lastIndexOf('finalPaired');
+  const isFinal = (teams: [TeamId, TeamId] | null): boolean =>
+    teams !== null && teams.every((id) => finalists.includes(id));
+  const key = (teams: [TeamId, TeamId] | null): string => [...(teams ?? [])].sort().join();
+  let after = replay(state.config, state.events);
+  for (let index = state.events.length - 1; index > pairedAt; index--) {
+    const before = replay(state.config, state.events.slice(0, index));
+    const [was, is] = [expectedFinalists(before), expectedFinalists(after)];
+    if (key(was) !== key(is) && resultsPrint(before) !== resultsPrint(after)) return !isFinal(is);
+    after = before;
+  }
+  return false;
+}
+
+/**
+ * The final has its match: from now on it stands, whatever happens in the main stage (see finalUntouched). Repeating it
+ * changes nothing.
+ */
+export function startFinal(state: TournamentState, ctx: CommandContext): CommandResult {
+  if (!isOrganiser(ctx)) return ORGANISER_ONLY;
+  if (!state.final || state.final.startedAt !== undefined) return NOTHING;
+  return emit(state, ctx, { type: 'finalStarted', encounterId: state.final.encounterId });
 }
 
 /**
@@ -681,6 +734,34 @@ export function overrideGame(
 }
 
 /**
+ * The council sets the score of a game that has a result, or removes it (`score` null). Who won stays: that is only
+ * changed by overrideGame, and when it is changed later this score is gone with the result it was set for.
+ */
+export function setScore(
+  state: TournamentState,
+  input: { encounterId: EncounterId; gameNumber: number; score: GameScore | null; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  const encounter = state.encounters[input.encounterId];
+  if (!encounter) return reject('unknownEncounter', `unknown encounter ${input.encounterId}`);
+  const current = encounter.games[input.gameNumber - 1]?.result;
+  if (!current) return reject('gameNotReported', `game ${input.gameNumber} has no result yet`);
+  const { score } = input;
+  const scoreError = checkScore(score ?? undefined, current.winner, current.winner === 'draw');
+  if (scoreError) return scoreError;
+  if (sameScore(current.score, score ?? undefined) && !current.scoreDisputed) return NOTHING;
+  return emit(state, ctx, {
+    type: 'scoreSet',
+    encounterId: encounter.id,
+    gameNumber: input.gameNumber,
+    winner: current.winner,
+    score: score ? { a: score.a, b: score.b } : null,
+    ...withReason(input.reason),
+  });
+}
+
+/**
  * A player of the game (`side` is their team) enters its score; the caller vouches for who they are. The first one
  * stands, whoever of the two teams it comes from. When somebody of the other team enters a different one there is no
  * score any more, and only the council sets one. Never changes who won.
@@ -698,7 +779,9 @@ export function enterScore(
   const scoreError = checkScore(input.score, current.winner, current.winner === 'draw');
   if (scoreError) return scoreError;
   if (current.scoreDisputed) return reject('scoreSettled', 'the teams entered different scores, the council decides');
-  if (current.overriddenBy) return reject('scoreSettled', 'the council has decided this game');
+  if (current.overriddenBy || current.scoreSetBy) {
+    return reject('scoreSettled', 'the council has decided this game');
+  }
   const { score, scoreBy } = current;
   if (sameScore(score, input.score)) return NOTHING;
   if (score && scoreBy?.side !== input.side && scoreBy) {

@@ -83,7 +83,7 @@ const flip = (w: string) => (w === 'A' ? 'B' : 'A');
 afterEach(() => world.dispose());
 
 describe('ratings follow the log', () => {
-  it('D1 undoing a forced game of the final that also re-pairs the final', async () => {
+  it('D1 undoing a forced game of a final whose teams are not the top two any more: the final stands', async () => {
     await begin(4, RATED_ONES);
     while (stateOf(world).final === null || liveMatches(world).length === 0) {
       for (const m of liveMatches(world)) await playMatch(world, m, 'red');
@@ -101,7 +101,8 @@ describe('ratings follow the log', () => {
     }
     expect(consoleOf(world).buttons.some((b) => b.label === 'Warnings')).toBe(true);
     await undo(world, deputy, post);
-    expect(stateOf(world).final?.encounterId ?? null).not.toBe(final);
+    // It had a match, so no change in the main stage takes it back.
+    expect(stateOf(world).final!.encounterId).toBe(final);
     // Nothing repairs it while the tournament goes on.
     for (let i = 0; i < 10; i++) await world.advance(1000);
     await expectConsistent();

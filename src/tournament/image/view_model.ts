@@ -625,7 +625,7 @@ export function buildViewModel(state: TournamentState, options: ViewModelOptions
   const warnings = getWarnings(state).map((warning) => {
     const [first, second] = warning.topTwo;
     return (
-      `The standings changed after the final began (now ${nameOf(first)} and ${nameOf(second)} on top). ` +
+      `The standings changed after the final was paired (now ${nameOf(first)} and ${nameOf(second)} on top). ` +
       (warning.acknowledged ? 'The final stands, as confirmed by the council.' : 'The final stands.')
     );
   });

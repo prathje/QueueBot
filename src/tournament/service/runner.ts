@@ -21,11 +21,11 @@ import type { MatchEndEvent, MatchExtraAccess, MatchStalledEvent } from '../../s
 import type { GamemodeConfig } from '../../types';
 import { alertAdmins } from '../../services/admin_alerts';
 import {
-  advance,
   forfeitEncounter,
   gameSettings,
   recordNoShow,
   reportGame,
+  startFinal,
   withdrawPlayer,
   withdrawTeam,
 } from '../commands';
@@ -41,7 +41,7 @@ import type {
   TournamentSettings,
   TournamentState,
 } from '../types';
-import { appendToLog, bundle, EventBatch, loadLog } from './core_log';
+import { appendToLog, bundle, EventBatch, loadLog, whatIsDue } from './core_log';
 import type { AcceptedGame, LiveMatch, LoggedGame, ResultVerdict, TournamentMatchSpec, TournamentPorts } from './ports';
 import {
   canStillBeDecided,
@@ -512,7 +512,9 @@ export class TournamentRunner {
         break;
       }
 
-      if (this.outcomes.length === 0 && !state.paused && this.isDue(state)) {
+      // Outcomes of another tournament (one that was cancelled while it was played) hold nothing up here.
+      const waiting = this.outcomes.some(({ entry }) => entry.tournamentId === tournamentId);
+      if (!waiting && !state.paused && this.isDue(state)) {
         // Whoever decided the last game goes on by themselves. This is for when that did not happen.
         const { state: next } = await appendToLog(
           this.host.store,
@@ -542,7 +544,7 @@ export class TournamentRunner {
 
   /** Whether the next round or the final can be paired. */
   private isDue(state: TournamentState): boolean {
-    const result = advance(state, SYSTEM(this.host.now()));
+    const result = whatIsDue(state, this.host.now());
     return result.ok && result.events.length > 0;
   }
 
@@ -1356,6 +1358,8 @@ export class TournamentRunner {
       }
     }
 
+    if (await this.noteFinalStart(snapshot, state)) logChanged = true;
+
     for (const [encounterId, kept] of this.keptVoice) {
       const encounter = state.encounters[encounterId];
       if (kept.tournamentId === tournamentId && encounter) kept.autoMove = this.autoMove(state, encounter);
@@ -1364,6 +1368,29 @@ export class TournamentRunner {
     this.gatherAll(tournamentId, state);
     snapshot = await this.announce(snapshot, state, failures);
     return { snapshot, logChanged };
+  }
+
+  /**
+   * The final has a match: that goes into the log, and it stands from then on (see startFinal). Looked at in every step,
+   * so a note that could not be stored is made by the next one. Returns whether the log was changed.
+   */
+  private async noteFinalStart(snapshot: RunnerSnapshot, state: TournamentState): Promise<boolean> {
+    const isPlayed = (current: TournamentState): boolean =>
+      current.final !== null &&
+      current.final.startedAt === undefined &&
+      this.live.get(current.final.encounterId)?.handle != null;
+    if (!isPlayed(state)) return false;
+    const { appended } = await appendToLog(
+      this.host.store,
+      snapshot.record.id,
+      (current) => {
+        const batch = new EventBatch(current);
+        if (isPlayed(current)) batch.run((before) => startFinal(before, SYSTEM(this.host.now())));
+        return batch.events;
+      },
+      this.cacheFor(snapshot.meta),
+    );
+    return appended.length > 0;
   }
 
   /** A match that only stays for its score does not keep its players from the next one. */

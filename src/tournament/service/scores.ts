@@ -20,9 +20,6 @@ import { inlineName, plainName } from '../format';
 import type { CommandResult, GameScore, Side, TournamentState } from '../types';
 import { buttonId } from './ids';
 
-/** More than any game of these modes has; what is typed above it is a mistake or a joke. The council can set any. */
-export const MAX_TYPED_SCORE = 200;
-
 /** A decided game whose score can be entered. */
 export interface ScorableGame {
   tournamentId: string;
@@ -82,7 +79,6 @@ export class ScorableGames {
 const refusals = {
   gone: 'The score of this game cannot be entered any more: its match channel is closed. The council can still set it.',
   notYours: 'Only the players of this match can enter its score.',
-  malformed: `A score is two whole numbers from 0 to ${MAX_TYPED_SCORE}. Nothing was changed.`,
   contradicts: 'This score does not fit to who won. If the result is wrong, tell the council. Nothing was changed.',
   settled: 'The score of this game is entered already (or the council decides it). If it is wrong, tell the council.',
   changed: 'The council has changed this game since. Nothing was changed.',
@@ -94,6 +90,8 @@ const versus = ({ teams: [red, blue] }: ScorableGame, { a, b }: GameScore): stri
 
 export const SCORE_TEXT = {
   ...refusals,
+  malformed: (most: number): string =>
+    `A score is two whole numbers from 0 to ${most}, more than any game has. Nothing was changed.`,
   offer: (game: ScorableGame, minutes: number | null): string =>
     `📝 ${game.shownIn === game.matchId ? 'If you like, enter the score' : `If you like, enter the score of **game ${game.gameNumber}**`}` +
     ` (${name(game.teams[0])} : ${name(game.teams[1])}). Nobody has to: it only breaks ties in the standings and is shown with the ` +
@@ -109,7 +107,13 @@ export const SCORE_TEXT = {
     `📝 The teams entered different scores for **${inlineName(game.title, 100)}**: <@${firstBy}> says ` +
     `${versus(game, first)}, <@${by}> says ${versus(game, second)}. None is stored; who won stands. You can set it: ` +
     '**Matches & results** → the match → **Set the score**.',
+  unusual: (game: ScorableGame, score: GameScore, by: string): string =>
+    `📝 <@${by}> entered an unusual score for **${inlineName(game.title, 100)}**: ${versus(game, score)}. Nobody has ` +
+    'contradicted it so far. If it is wrong: **Matches & results** → the match → **Set the score**.',
 };
+
+/** So one-sided that the council should look at it: more than half of what is possible lies between the teams. */
+export const isUnusual = ({ a, b }: GameScore, most: number): boolean => Math.abs(a - b) > most / 2;
 
 export const scoreRow = (game: ScorableGame): ActionRowBuilder<ButtonBuilder> =>
   new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -136,10 +140,10 @@ export function scoreForm(game: ScorableGame): ModalBuilder {
     .addComponents(field('a', 'Red', game.teams[0]), field('b', 'Blue', game.teams[1]));
 }
 
-/** What was typed; null when it is no score. */
-export function typedScore(red: string, blue: string): GameScore | null {
+/** What was typed; null when it is no score, or higher than any game has (setting `maxGameScore`). */
+export function typedScore(red: string, blue: string, most: number): GameScore | null {
   const [a, b] = [red, blue].map((typed) => (/^\d{1,3}$/.test(typed.trim()) ? Number(typed.trim()) : NaN));
-  return a <= MAX_TYPED_SCORE && b <= MAX_TYPED_SCORE ? { a, b } : null;
+  return a <= most && b <= most ? { a, b } : null;
 }
 
 /** Whose side somebody is on: they played this game and are still in that team. */
