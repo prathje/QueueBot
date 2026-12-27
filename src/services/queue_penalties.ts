@@ -96,3 +96,32 @@ export function queueBlockAutojoinRefusal(block: QueueBlock, queueDisplayName: s
     `You can join again ${relativeTimestamp(block.until)}.`
   );
 }
+
+/** "1 minute", "30 minutes", "1 hour", "1 hour 30 minutes": a ban length in words, rounded up to the minute. */
+export function formatBanDuration(ms: number): string {
+  const totalMinutes = Math.max(1, Math.ceil(ms / MINUTE_MS));
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  const parts: string[] = [];
+  if (hours > 0) parts.push(`${hours} hour${hours === 1 ? '' : 's'}`);
+  if (minutes > 0) parts.push(`${minutes} minute${minutes === 1 ? '' : 's'}`);
+  return parts.join(' ');
+}
+
+/**
+ * What a player is told (by DM) when the ready-up ban has just been applied at `now` (in ms): why, for how long,
+ * when it ends, and that it grows with every further miss.
+ */
+export function readyMissBanNotice(
+  block: QueueBlock,
+  now: number,
+  config: QueuePenaltyConfig = QUEUE_PENALTY_CONFIG,
+): string {
+  const longest = Math.max(0, ...config.readyMissBanMs);
+  return (
+    `You did not ready up in time for your match, so you are banned from all queues for ` +
+    `${formatBanDuration(block.until.getTime() - now)}. You can join again ${relativeTimestamp(block.until)}.\n` +
+    `Every further missed ready-up makes the ban longer, up to ${formatBanDuration(longest)}. ` +
+    `The count starts again after ${formatBanDuration(config.readyMissResetMs)} without a miss.`
+  );
+}

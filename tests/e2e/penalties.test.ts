@@ -315,6 +315,79 @@ describe('missing the ready-up', () => {
   });
 });
 
+describe('the DM about the ready-up ban', () => {
+  const banDms = (player: ScriptedPlayer): string[] =>
+    player
+      .dms()
+      .map((message) => message.content ?? '')
+      .filter((content) => content.includes('banned from all queues'));
+
+  it('tells the player why, for how long and until when, and that further misses make it longer', async () => {
+    const timedOutAt = await dodgeOnce();
+
+    expect(banDms(dodger)).toEqual([
+      'You did not ready up in time for your match, so you are banned from all queues for 1 minute. ' +
+        `You can join again ${relativeTime(timedOutAt + MINUTE_MS)}.\n` +
+        'Every further missed ready-up makes the ban longer, up to 1 hour. ' +
+        'The count starts again after 24 hours without a miss.',
+    ]);
+    expect(banDms(partner)).toEqual([]);
+  });
+
+  it('names the longer ban of every further miss: 1 minute, 5 minutes, 30 minutes, 1 hour, 1 hour', async () => {
+    for (let miss = 1; miss <= 5; miss++) {
+      await dodgeOnce();
+      await advanceTo(penaltyOf(world, dodger).blockedUntil!);
+    }
+
+    expect(banDms(dodger).map((content) => /all queues for ([^.]+)\./.exec(content)?.[1])).toEqual([
+      '1 minute',
+      '5 minutes',
+      '30 minutes',
+      '1 hour',
+      '1 hour',
+    ]);
+  });
+
+  it('goes to everybody who was not ready, and to nobody who was', async () => {
+    const match = await findMatch(world, 'duel-2v2', ['alice', 'bob', 'carol', 'dave']);
+    const [ready1, ready2, late1, late2] = match.players;
+
+    await letReadyUpTimeOut(world, match, [ready1, ready2]);
+
+    for (const player of [late1, late2]) expect(banDms(player)).toHaveLength(1);
+    for (const player of [ready1, ready2]) expect(banDms(player)).toEqual([]);
+  });
+
+  it('still bans a player whose DMs are closed, and holds nothing up', async () => {
+    dodger.user.dmsOpen = false;
+
+    const timedOutAt = await dodgeOnce();
+
+    expect(penaltyOf(world, dodger)).toMatchObject({ misses: 1, blockedUntil: timedOutAt + MINUTE_MS });
+    expect(banDms(dodger)).toEqual([]);
+    expect(world.playerDoc(partner)?.currentQueues).toEqual(['duel_1v1']);
+  });
+
+  it('is not sent for the one-minute cooldown after a cancelled match', async () => {
+    const match = await startMatch(world, 'duel-1v1', ['alice', 'bob']);
+    await vote(match, match.players, 'Cancel Match');
+    await world.settle();
+
+    expect(isBlocked(world, match.players[0])).toBe(true);
+    for (const player of match.players) {
+      expect(player.dms().filter((message) => /banned|cooldown/.test(message.content ?? ''))).toEqual([]);
+    }
+  });
+
+  it('is not sent after a vote timeout either', async () => {
+    const match = await startMatch(world, 'duel-1v1', ['alice', 'bob']);
+    await world.advance(VOTE_TIMEOUT_MS);
+
+    for (const player of match.players) expect(banDms(player)).toEqual([]);
+  });
+});
+
 describe('the players who were ready when the ready-up timed out', () => {
   const FOUR = ['alice', 'bob', 'carol', 'dave'];
   const BACK_2V2 =
@@ -343,7 +416,8 @@ describe('the players who were ready when the ready-up timed out', () => {
     }
     for (const player of [late1, late2]) {
       expect(world.playerDoc(player)).toMatchObject({ currentQueues: [], currentMatch: null });
-      expect(notices(player)).toEqual([]);
+      // Nothing about being put back: only the notice about their ban.
+      expect(notices(player)).toEqual([expect.stringContaining('you are banned from all queues for 1 minute')]);
       expect(isBlocked(world, player)).toBe(true);
     }
     expect(fields(queue.history[0])['Players in Queue']).toBe('2/4');

@@ -185,15 +185,16 @@ describe('Queue', () => {
       expect(playerService.get('p1')?.currentQueues).toEqual([]);
     });
 
-    it('tells the players it put back by DM, and nobody else', async () => {
+    it('tells the players it put back by DM; the others only hear about their ban', async () => {
       const t = await matchOfFour(['p3', 'p2']);
 
       await advanceTime(READY_TIMEOUT + CLOSE_DELAY);
 
       expect(t.dmsTo('p2')).toEqual([BACK('Test Queue')]);
       expect(t.dmsTo('p3')).toEqual([BACK('Test Queue')]);
-      expect(t.dmsTo('p1')).toEqual([]);
-      expect(t.dmsTo('p4')).toEqual([]);
+      for (const late of ['p1', 'p4']) {
+        expect(t.dmsTo(late)).toEqual([expect.stringContaining('you are banned from all queues for')]);
+      }
     });
 
     it('still puts a player back who cannot be DMed', async () => {

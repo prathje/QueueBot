@@ -3,9 +3,11 @@ import {
   QUEUE_PENALTY_CONFIG,
   QueuePenaltyConfig,
   activeQueueBlock,
+  formatBanDuration,
   nextReadyMiss,
   queueBlockAutojoinRefusal,
   queueBlockJoinRefusal,
+  readyMissBanNotice,
 } from '../src/services/queue_penalties';
 
 const MINUTE = 60 * 1000;
@@ -181,5 +183,47 @@ describe('the texts for a blocked player', () => {
     const text = queueBlockJoinRefusal({ until: new Date(until.getTime() + 1), reason: 'ready_miss' });
 
     expect(text).toContain(`<t:${unix + 1}:R>`);
+  });
+});
+
+describe('the notice about a ready-up ban', () => {
+  it.each([
+    [1 * MINUTE, '1 minute'],
+    [5 * MINUTE, '5 minutes'],
+    [30 * MINUTE, '30 minutes'],
+    [60 * MINUTE, '1 hour'],
+    [90 * MINUTE, '1 hour 30 minutes'],
+    [121 * MINUTE, '2 hours 1 minute'],
+    [24 * HOUR, '24 hours'],
+    [1, '1 minute'],
+    [0, '1 minute'],
+    [5 * MINUTE + 1, '6 minutes'],
+  ])('puts %d ms into words as "%s"', (ms, words) => {
+    expect(formatBanDuration(ms)).toBe(words);
+  });
+
+  it('says why, for how long, until when (as a countdown) and that further misses escalate', () => {
+    const until = new Date(NOW + 5 * MINUTE);
+
+    expect(readyMissBanNotice({ until, reason: 'ready_miss' }, NOW)).toBe(
+      'You did not ready up in time for your match, so you are banned from all queues for 5 minutes. ' +
+        `You can join again <t:${until.getTime() / 1000}:R>.\n` +
+        'Every further missed ready-up makes the ban longer, up to 1 hour. ' +
+        'The count starts again after 24 hours without a miss.',
+    );
+  });
+
+  it('takes the longest ban and the reset from the configuration', () => {
+    const config: QueuePenaltyConfig = {
+      readyMissBanMs: [2 * MINUTE, 10 * MINUTE],
+      readyMissResetMs: 2 * HOUR,
+      cancelCooldownMs: MINUTE,
+    };
+
+    const text = readyMissBanNotice({ until: new Date(NOW + 2 * MINUTE), reason: 'ready_miss' }, NOW, config);
+
+    expect(text).toContain('for 2 minutes.');
+    expect(text).toContain('up to 10 minutes.');
+    expect(text).toContain('after 2 hours without a miss.');
   });
 });

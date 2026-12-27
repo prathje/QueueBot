@@ -17,7 +17,7 @@ import { PlayerService } from './players';
 import { MatchmakingService, MatchmakingAlgorithm } from './matchmaking';
 import { MatchHandler, MatchEndEvent, MatchMapSelectionOptions } from './match_handler';
 import { MapSelectionConfig, MapSelectionMode, resolveMapSelectionConfig } from './map_selection';
-import { QueueBlock, queueBlockAutojoinRefusal, queueBlockJoinRefusal } from './queue_penalties';
+import { QueueBlock, queueBlockAutojoinRefusal, queueBlockJoinRefusal, readyMissBanNotice } from './queue_penalties';
 import { Mutex } from '../utils/mutex';
 import { MessageUpdater } from '../utils/message_updater';
 import { shuffled } from '../utils';
@@ -746,6 +746,8 @@ export class Queue {
               `Player ${playerId} did not ready up for match ${match.id}: ` +
                 `banned from the queues until ${block ? block.until.toISOString() : 'n/a (unknown player)'}`,
             );
+            // Only the ban this miss brought: a longer block of another kind that stays in place is not announced.
+            if (block && block.reason === 'ready_miss') void this.notifyPlayerOfReadyMissBan(playerId, block, endedAt);
           } catch (error) {
             console.error(`Error penalizing player ${playerId} for missing the ready-up of match ${match.id}:`, error);
           }
@@ -765,6 +767,24 @@ export class Queue {
       console.error(`Error applying the queue penalties of match ${match.id}:`, error);
     });
     return this.pendingPenalties;
+  }
+
+  /**
+   * Best effort: tells a player by DM that the ready-up ban was applied, for how long and when it ends. Not awaited
+   * by the penalties (a slow DM must not hold up the next match) and never throws. The one-minute cooldown after a
+   * cancelled match is not announced: the players have just seen the match being cancelled.
+   */
+  private async notifyPlayerOfReadyMissBan(playerId: string, block: QueueBlock, appliedAt: number): Promise<void> {
+    try {
+      const user = await this.client.users.fetch(playerId);
+      await user.send({ content: readyMissBanNotice(block, appliedAt) });
+    } catch (dmError) {
+      // DMs may be disabled or the user unreachable.
+      console.error(
+        `Could not tell player ${playerId} about their ready-up ban:`,
+        dmError instanceof Error ? dmError.message : String(dmError),
+      );
+    }
   }
 
   /**
