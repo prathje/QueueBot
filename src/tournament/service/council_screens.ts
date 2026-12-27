@@ -1641,6 +1641,13 @@ function sizeScreen(ctx: FlowContext, [picked]: readonly string[]): Screen {
           ? ['The bot does not change the size by itself any more.']
           : []),
       `${plural(players, 'player')} signed up: ${compared}.${places}`,
+      ...(wanted === AUTO_LARGE
+        ? [
+            `**If fewer than ${rules.minTeams * AUTO_LARGE} check in** (${rules.minTeams} teams of ${AUTO_LARGE}), the ` +
+              'tournament is cancelled when check-in closes.' +
+              (canBeAuto(sizes) ? ` Only **Automatic** goes back to teams of ${AUTO_SMALL} then.` : ''),
+          ]
+        : []),
       ...(!canStart
         ? [
             `⚠️ **Too few players for now**: at least ${plural(rules.minTeams, 'team')} are needed, or it is cancelled when check-in closes.`,

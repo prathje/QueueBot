@@ -114,6 +114,10 @@ describe('by hand', () => {
     const panel = await openMenu(world, judge, 'Team size', '3');
     expect(panel.text).toContain('13 players signed up: 6 teams of 2, 4 teams of 3');
     expect(panel.text).toMatch(/Schedule: 4 teams/);
+    // The bot falls back to teams of two only when it is automatic.
+    expect(panel.text).toContain('**If fewer than 12 check in** (4 teams of 3), the tournament is cancelled');
+    expect(panel.text).toContain('Only **Automatic** goes back to teams of 2');
+    expect((await openMenu(world, judge, 'Team size', 'auto')).text).not.toContain('is cancelled when check-in closes');
     expect(panel.text).toContain('stay, with a free place: **Foxes**, **Solo**');
     expect(size()).toBe(2);
     await decide(world, judge, 'Team size', ['3']);
