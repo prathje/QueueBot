@@ -806,7 +806,7 @@ describe('the production configuration', () => {
     world = await World.start({ gamemodes: 'default' });
   });
 
-  it('leaves every queue on a random map, except the two-player test queue', async () => {
+  it('shows map bans on every queue with more than one map (and the two-player test queue), random elsewhere', async () => {
     await world.advance(MESSAGE_UPDATE_MS);
     const queues = world
       .textChannels(/./)
@@ -814,7 +814,39 @@ describe('the production configuration', () => {
       .map((channel) => [channel.name, fields(channel.history[0])['Map Selection']]);
 
     expect(queues).toHaveLength(12);
-    expect(queues.filter(([, selection]) => selection !== undefined)).toEqual([['test-2-players', 'Map bans']]);
+    expect(
+      queues
+        .filter(([, selection]) => selection !== undefined)
+        .map(([name, selection]) => `${name}: ${selection}`)
+        .sort(),
+    ).toEqual([
+      'ctf-2v2: Map bans',
+      'gctf-1v1: Map bans',
+      'gctf-2v2: Map bans',
+      'gctf-3v3: Map bans',
+      'ictf-1v1: Map bans',
+      'test-2-players: Map bans',
+    ]);
+  });
+
+  it('a production queue with several maps bans down to one map; one with a single map starts at once', async () => {
+    const [alice, bob] = world.players(...TWO);
+    await joinQueue(world.channel('gctf-1v1'), [alice, bob]);
+    const banned = matchOf(world, alice);
+    await readyUp(world, banned);
+
+    expect(banned.doc()).toMatchObject({ state: 'map_selection', map: null });
+    expect(banned.doc().mapPool).toHaveLength(4);
+    expect(buttonLabels(banned).filter((label) => label.startsWith('Ban '))).toHaveLength(4);
+    await world.admin().slash('match_cancel', { in: world.channel('gctf-1v1'), options: { match: banned.id } });
+
+    const [carol, dave] = world.players('carol', 'dave');
+    await joinQueue(world.channel('dm-1v1'), [carol, dave]);
+    const single = matchOf(world, carol);
+    await readyUp(world, single);
+
+    expect(single.doc()).toMatchObject({ state: 'in_progress', map: 'dm1' });
+    expect(single.doc()).not.toHaveProperty('mapSelection');
   });
 
   it('the test queue has a single map, so its matches start without a ban until maps are added', async () => {

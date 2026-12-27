@@ -56,6 +56,7 @@ export const DEFAULT_GAMEMODE_CONFIGS: GamemodeConfig[] = [
         mapPool: ['ctf4_old', 'ctf3', 'ctf_blanyon', 'ctf_tantum'],
         playerCount: 2,
         matchmakingAlgorithm: MatchmakingAlgorithm.RANDOM_TEAMS,
+        mapSelection: { mode: 'ban' },
       },
       {
         id: 'gctf_2v2',
@@ -63,6 +64,7 @@ export const DEFAULT_GAMEMODE_CONFIGS: GamemodeConfig[] = [
         mapPool: ['ctf3', 'ctf4_old', 'ctf_5_limited', 'ctf_tantum', 'ctf_mine', 'ctf_planet', 'ctf_ambiance'],
         playerCount: 4,
         matchmakingAlgorithm: MatchmakingAlgorithm.FAIR_TOP_2,
+        mapSelection: { mode: 'ban' },
       },
       {
         id: 'gctf_3v3',
@@ -78,6 +80,7 @@ export const DEFAULT_GAMEMODE_CONFIGS: GamemodeConfig[] = [
         ],
         playerCount: 6,
         matchmakingAlgorithm: MatchmakingAlgorithm.FAIR_TOP_4,
+        mapSelection: { mode: 'ban' },
       },
     ],
   },
@@ -92,6 +95,7 @@ export const DEFAULT_GAMEMODE_CONFIGS: GamemodeConfig[] = [
         mapPool: ['ctf1_left', 'ctf_aurochs'],
         playerCount: 4,
         matchmakingAlgorithm: MatchmakingAlgorithm.FAIR_TOP_2,
+        mapSelection: { mode: 'ban' },
       },
       {
         id: 'ctf_3v3',
@@ -141,6 +145,7 @@ export const DEFAULT_GAMEMODE_CONFIGS: GamemodeConfig[] = [
         mapPool: ['ctf4_old', 'desertbattle', 'mini4old', 'desertcamp', 'ctf_nessness'],
         playerCount: 2,
         matchmakingAlgorithm: MatchmakingAlgorithm.RANDOM_TEAMS,
+        mapSelection: { mode: 'ban' },
       },
       {
         id: 'ictf_2v2',
@@ -169,8 +174,8 @@ export const DEFAULT_GAMEMODE_CONFIGS: GamemodeConfig[] = [
         mapPool: ['ctf_test'],
         playerCount: 2,
         matchmakingAlgorithm: MatchmakingAlgorithm.FAIR_TEAMS,
-        // The one queue that bans its map. With a single map there is nothing to ban: add maps with
-        // /queue_map_add to try the map selection out.
+        // The exception to the rule above: a single map, but on `ban`. There is nothing to ban until maps are
+        // added with /queue_map_add, which is how the map selection is tried out.
         mapSelection: { mode: 'ban' },
       },
     ],

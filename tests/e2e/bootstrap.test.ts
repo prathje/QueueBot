@@ -139,6 +139,33 @@ describe('bootstrap', () => {
       for (const signal of SIGNALS) expect(addedListeners(signal)).toEqual([]);
       expect(jest.getTimerCount()).toBe(0);
     });
+
+    it('lets the teams ban maps in every queue with more than one map; a single map stays random', () => {
+      const { DEFAULT_GAMEMODE_CONFIGS } = load();
+      const modes: Record<string, string> = {};
+      for (const gamemode of DEFAULT_GAMEMODE_CONFIGS) {
+        for (const queue of gamemode.queues) {
+          modes[queue.id] = queue.mapSelection?.mode ?? 'random';
+          // test-2 is the documented exception: one map, on `ban`, for trying the selection out.
+          if (queue.id !== 'test-2') expect(modes[queue.id]).toBe(queue.mapPool.length > 1 ? 'ban' : 'random');
+        }
+      }
+
+      expect(modes).toEqual({
+        gctf_1v1: 'ban',
+        gctf_2v2: 'ban',
+        gctf_3v3: 'ban',
+        ctf_2v2: 'ban',
+        ctf_3v3: 'random',
+        ctf_4v4: 'random',
+        ctf_5v5: 'random',
+        dm_1v1: 'random',
+        ictf_1v1: 'ban',
+        ictf_2v2: 'random',
+        'test-1': 'random',
+        'test-2': 'ban',
+      });
+    });
   });
 
   describe('src/index.ts', () => {
