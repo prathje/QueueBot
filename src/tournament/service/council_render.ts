@@ -11,6 +11,7 @@ import { isRevertible } from '../reducer';
 import { getSchedule } from '../schedule';
 import type { TournamentRecord } from '../storage/types';
 import type { SettingsPatch, SettingsTarget, TournamentEvent, TournamentState } from '../types';
+import { describeEffect } from './effects';
 import type { CouncilAction, ServiceMeta } from './meta';
 import { buttonId } from './ids';
 import { placeOf } from './running';
@@ -52,6 +53,7 @@ const SETTING_NAMES: Record<string, string> = {
   maxParallelEncounters: 'matches at the same time',
   maxDurationMinutes: 'time cap',
   autoMoveVoice: 'move players in voice',
+  premadeTeams: 'premade teams',
 };
 export const settingName = (key: string): string => SETTING_NAMES[key] ?? key;
 
@@ -69,7 +71,7 @@ export function settingValueText(key: string, value: unknown): string {
   if (value === undefined || value === null) return 'no limit';
   if (key === 'mapSelection') return String((value as { mode?: unknown }).mode ?? '?');
   if (key === 'readyTimeoutSeconds') return `${value} s`;
-  if (key === 'autoMoveVoice') return value ? 'on' : 'off';
+  if (typeof value === 'boolean') return value ? 'on' : 'off';
   if (key === 'onReadyTimeout') return value === 'council' ? 'the council decides' : 'the team forfeits';
   if (key.endsWith('Minutes')) return `${value} min`;
   return String(value).slice(0, 60);
@@ -210,6 +212,8 @@ function describeAction(action: CouncilAction, actions: readonly CouncilAction[]
         `moved the start to ${action.after ? discordTimeWithRelative(action.after.startAt) : '?'}` +
         (action.before ? ` (it was ${discordTime(action.before.startAt, 'f')})` : '')
       );
+    case 'effect':
+      return action.effect ? describeEffect(action.effect) : 'changed something';
     case 'restarted':
       return `started ${inlineName(action.title ?? 'a game', 100)} again with a new match`;
     case 'undo': {

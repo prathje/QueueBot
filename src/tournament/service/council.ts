@@ -25,6 +25,7 @@ import {
   PermissionFlagsBits,
   StringSelectMenuBuilder,
   StringSelectMenuInteraction,
+  UserSelectMenuInteraction,
   TextChannel,
   TextInputBuilder,
   TextInputStyle,
@@ -69,7 +70,11 @@ const AUDIT_WINDOW_MS = 10 * 60 * 1000;
 const FORCE_MS = 20 * 1000;
 const STOP_MS = 10 * 1000;
 
-export type CouncilInteraction = ButtonInteraction | StringSelectMenuInteraction | ModalSubmitInteraction;
+export type CouncilInteraction =
+  | ButtonInteraction
+  | StringSelectMenuInteraction
+  | UserSelectMenuInteraction
+  | ModalSubmitInteraction;
 type Row = ActionRowBuilder<ButtonBuilder> | ActionRowBuilder<StringSelectMenuBuilder>;
 export type Panel = string | { content: string; components: Row[] };
 

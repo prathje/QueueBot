@@ -15,7 +15,8 @@ import { publicLines } from './council_render';
 import { CapacityRules, Enrolment, MAX_SIGN_UPS, RosterView, viewRoster } from './enrolment';
 import { BUTTON_PREFIX, buttonId } from './ids';
 import type { ServiceMeta, ServicePhase } from './meta';
-import { closeCheckIn, standbyInUse } from './running';
+import { teamLines } from './player_render';
+import { closeCheckIn, runSettingsOf, standbyInUse } from './running';
 import { discordTime, discordTimeWithRelative } from './time';
 
 export { BUTTON_PREFIX, buttonId };
@@ -49,6 +50,7 @@ export function capacityRulesFrom(settings: TournamentSettings): CapacityRules {
     teamSize: settings.teamSize,
     minTeams: settings.minTeams,
     ...(settings.maxTeams !== undefined ? { maxTeams: settings.maxTeams } : {}),
+    ...(runSettingsOf(settings).premadeTeams ? {} : { premadeTeams: false }),
   };
 }
 
@@ -326,6 +328,7 @@ export function renderStatus(
       },
     );
   }
+  if (live) embed.addFields(...communityFields(record, meta));
   if (live) {
     embed.addFields({ name: 'To run', value: missingText(view, settings) });
     if (!withImages) embed.addFields({ name: 'Layout', value: layoutPreviewOf(record, capacity.teamCount) });
@@ -334,7 +337,9 @@ export function renderStatus(
         ? 'The teams are being drafted. Whoever checked in gets a DM.'
         : meta.phase === 'checkin'
           ? 'Check in to play: who has not checked in at the start is out. Late sign-ups go to the end of the list.'
-          : 'Sign up alone; the teams are drafted at the start. You can withdraw until the start.',
+          : runSettingsOf(settings).premadeTeams && settings.teamSize > 1
+            ? 'Sign up alone or make a team. Who has no complete team is drafted at the start. You can withdraw until the start.'
+            : 'Sign up alone; the teams are drafted at the start. You can withdraw until the start.',
     });
   }
 
@@ -370,7 +375,33 @@ export function renderStatus(
       .setLabel('🔄 Refresh')
       .setStyle(ButtonStyle.Secondary),
   );
-  return { embeds: [embed], components: [row] };
+  const choices = communityButtons(record, closed);
+  return {
+    embeds: [embed],
+    components: [row, ...(choices.length > 0 ? [new ActionRowBuilder<ButtonBuilder>().addComponents(...choices)] : [])],
+  };
+}
+
+/** What the players decide themselves: the teams they made. Each list has a budget, so that the embed stays small. */
+function communityFields(record: TournamentRecord, meta: ServiceMeta): Array<{ name: string; value: string }> {
+  const settings = settingsOf(record);
+  const { premadeTeams } = runSettingsOf(settings);
+  const fields: Array<{ name: string; value: string }> = [];
+  const teams = premadeTeams && settings.teamSize > 1 ? teamLines(meta, settings.teamSize) : [];
+  if (teams.length > 0) fields.push({ name: `Premade teams (${teams.length})`, value: clipLines(teams, 'team', 700) });
+  return fields;
+}
+
+function communityButtons(record: TournamentRecord, closed: boolean): ButtonBuilder[] {
+  const settings = settingsOf(record);
+  const { premadeTeams } = runSettingsOf(settings);
+  const button = (action: string, label: string): ButtonBuilder =>
+    new ButtonBuilder()
+      .setCustomId(buttonId(record.id, action))
+      .setLabel(label)
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(closed);
+  return [...(premadeTeams && settings.teamSize > 1 ? [button('tm', '👥 Team')] : [])];
 }
 
 /** "Checked in: 5 of 9 (2 teams if it started now)". */

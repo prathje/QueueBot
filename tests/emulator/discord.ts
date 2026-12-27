@@ -225,6 +225,17 @@ function validateSelect(select: Json, what: string): void {
   }
 }
 
+function validateUserSelect(select: Json, what: string): void {
+  assertLength(what, 'components[].components[].custom_id', select.custom_id, 1, 100);
+  assertLength(what, 'components[].components[].placeholder', select.placeholder, 0, 150);
+  if (select.default_values !== undefined) throw new NotEmulatedError('default users of a select menu');
+  const min = select.min_values ?? 1;
+  const max = select.max_values ?? 1;
+  if (min < 0 || max < 1 || min > max || max > 25) {
+    throw invalidFormBody(what, 'components[].components[]: min_values and max_values are out of range');
+  }
+}
+
 /** test-facing: a modal as the user sees it. */
 export interface EmulatedModal {
   customId: string;
@@ -323,9 +334,10 @@ function normalisePayload(input: any, what: string): Payload {
         throw invalidFormBody(what, `components[].components: Must be between 1 and ${LIMITS.componentsPerRow}.`);
       }
       for (const component of children) {
-        if (component.type === ComponentType.StringSelect) {
+        if (component.type === ComponentType.StringSelect || component.type === ComponentType.UserSelect) {
           if (children.length !== 1) throw invalidFormBody(what, 'components[]: A select menu needs a row of its own');
-          validateSelect(component, what);
+          if (component.type === ComponentType.StringSelect) validateSelect(component, what);
+          else validateUserSelect(component, what);
           if (customIds.has(component.custom_id)) {
             throw invalidFormBody(
               what,
@@ -769,6 +781,15 @@ export class EmulatedMessage extends Emulated {
           disabled: component.disabled === true,
           row: rowIndex,
         })),
+    );
+  }
+
+  /** The custom ids of the menus that offer every member of the server. */
+  get userSelects(): string[] {
+    return this.components.flatMap((row) =>
+      (row.components as Json[])
+        .filter((component) => component.type === ComponentType.UserSelect)
+        .map((component) => component.custom_id as string),
     );
   }
 
@@ -1686,6 +1707,37 @@ export class EmulatedSelectInteraction extends EmulatedInteraction {
 
   async showModal(modal: any): Promise<void> {
     await this.openModal(modal);
+  }
+}
+
+/** A pick in a menu that offers the members of the server. Of the resolved data only the ids are emulated. */
+export class EmulatedUserSelectInteraction extends EmulatedInteraction {
+  readonly type = InteractionType.MessageComponent;
+  readonly componentType = ComponentType.UserSelect;
+
+  constructor(
+    discord: EmulatedDiscord,
+    user: EmulatedUser,
+    readonly message: EmulatedMessage,
+    readonly customId: string,
+    readonly values: string[],
+  ) {
+    super(
+      djs.UserSelectMenuInteraction,
+      'UserSelectMenuInteraction',
+      discord,
+      user,
+      message.channel as EmulatedTextChannel,
+      ['isUserSelectMenu', 'isAnySelectMenu', 'isMessageComponent'],
+    );
+  }
+
+  protected get sourceMessage(): EmulatedMessage {
+    return this.message;
+  }
+
+  async deferUpdate(): Promise<{ id: string }> {
+    return this.deferSourceUpdate();
   }
 }
 

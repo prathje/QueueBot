@@ -23,6 +23,7 @@ import {
   OverwriteType,
   PermissionFlagsBits,
   StringSelectMenuBuilder,
+  UserSelectMenuBuilder,
   TextChannel,
   VoiceChannel,
 } from 'discord.js';
@@ -56,7 +57,15 @@ import {
 import { appendToLog, EventBatch, loadLog } from './core_log';
 import { CouncilDesk, CouncilInteraction, LogDecision, MetaDecision, Panel, RefusedError, withAction } from './council';
 import { MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './council_screens';
-import { activeEnrolments, applyEnrolment, EnrolmentResult, isActive, markNotified, pendingNotices } from './enrolment';
+import {
+  activeEnrolments,
+  applyEnrolment,
+  EnrolmentResult,
+  isActive,
+  markNotified,
+  pendingNotices,
+  resettle,
+} from './enrolment';
 import {
   canvasImages,
   ImageFile,
@@ -105,6 +114,8 @@ import {
   TEXT,
   withdrawConfirmRow,
 } from './render';
+import { PlayerDesk } from './player_desk';
+import { PLAYER_TEXT } from './player_render';
 import type { TournamentPorts } from './ports';
 import { howToDecide, TournamentRunner, votesText, WithdrawalResult } from './runner';
 import {
@@ -119,6 +130,7 @@ import {
 } from './running';
 import { EditOutcome, isGone, renderImages, StatusMessage, StatusView, uploadOf } from './status_message';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, formatLocalDateTime, isValidTimeZone } from './time';
+import { settleTeams, teamById } from './teams';
 import { forEachBounded, withTimeout } from './timeout';
 import { DEFAULT_WEEKLY_NAME, enrolVoters, weeklyName } from './weekly';
 import { WeeklyCycle, WeeklyOrder } from './weekly_cycle';
@@ -190,14 +202,24 @@ export interface ButtonAction {
   whenOver?: boolean;
   /** Menus and forms may call it too, not only buttons. */
   anyComponent?: boolean;
+  /** The answer is a panel of whoever clicked: a click on a message only they see edits it instead of adding one. */
+  ownPanel?: boolean;
+  /** A button that opens a form first, see formFor. */
+  form?(tournamentId: string): ModalBuilder;
 }
+
+/** A row of a message only its reader sees. */
+export type PanelRow =
+  | ActionRowBuilder<ButtonBuilder>
+  | ActionRowBuilder<StringSelectMenuBuilder>
+  | ActionRowBuilder<UserSelectMenuBuilder>;
 
 /** The (ephemeral) answer to a click: a text, or a text with buttons under it (a question to confirm). */
 export type ButtonReply =
   | string
   | {
       content: string;
-      components: Array<ActionRowBuilder<ButtonBuilder> | ActionRowBuilder<StringSelectMenuBuilder>>;
+      components: PanelRow[];
     };
 
 export interface ButtonContext {
@@ -430,6 +452,20 @@ export class TournamentService {
       'cf',
       council(({ interaction, tournamentId, arg }) => this.desk.step(interaction, tournamentId, arg)),
     );
+
+    const players = new PlayerDesk({
+      guild: this.guild,
+      now: () => this.clock.now(),
+      change: (tournamentId, change) => this.change(tournamentId, change),
+      read: async (tournamentId) => {
+        const loaded = await this.store.load(tournamentId);
+        return loaded && { record: loaded.record, meta: parseMeta(loaded.record.meta) };
+      },
+      lookUpMember: (playerId) => lookUpMember(this.guild, playerId),
+      lookUpNames: (playerIds) => this.lookUpNames(playerIds),
+      dmLater: (playerIds, content) => this.dmLater(playerIds, content),
+    });
+    for (const [name, action] of Object.entries(players.actions())) this.actions.set(name, action);
 
     const poll = { whenOver: true };
     this.actions.set('pv', {
@@ -709,6 +745,16 @@ export class TournamentService {
     if (!member || !('roles' in member) || !('guild' in member)) return null;
     if (!isCouncilMember(this.councilChannel(), member as GuildMember)) return null;
     return this.desk.modalFor(interaction.user.id, tournamentId, arg);
+  }
+
+  /** The form a player's button opens, null when it opens none. Waits for nothing, like modalFor. */
+  formFor(action: string, tournamentId: string): ModalBuilder | null {
+    return this.actions.get(action)?.form?.(tournamentId) ?? null;
+  }
+
+  /** Whether the answer to this action replaces the message it came from, if only the clicking user sees that. */
+  editsPanel(action: string): boolean {
+    return this.actions.get(action)?.ownPanel === true;
   }
 
   /** The id of the tournament the council's commands are about: the active one, else the newest. */
@@ -2139,13 +2185,14 @@ export class TournamentService {
           alertAdmins(`TOURNAMENT DRAFT WITHOUT RATINGS: ${record.name}, the ratings could not be read`, error);
         }
       }
-      // Stage 4: premade teams go into buildTeams here.
+      const together = runSettingsOf(settings).premadeTeams ? outcome.teams : [];
       const teams = buildTeams({
         seed: record.config.seed,
         settings,
         players: outcome.admitted,
         ordinals,
         names: new Map(Object.entries(names)),
+        premade: together.map(({ id, players }) => ({ id, players, name: teamById(meta, id)?.name ?? id })),
       });
       const appended = await appendToLog(
         this.store,
@@ -2574,8 +2621,15 @@ export class TournamentService {
       if (!loaded) throw new TournamentGoneError(tournamentId);
       const { record } = loaded;
       const meta = parseMeta(record.meta);
-      const next = change(meta, record);
-      if (next === null) return this.remember({ record, meta });
+      const changed = change(meta, record);
+      if (changed === null) return this.remember({ record, meta });
+      // Whoever withdrew, was removed or brought back: the teams follow.
+      const teamed = settleTeams(changed);
+      // A complete team is not torn apart for the last place, so making or leaving one can move other players.
+      const next =
+        teamed.premade && (teamed.phase === 'registration' || teamed.phase === 'checkin')
+          ? resettle(teamed, capacityRulesOf(record), this.clock.now())
+          : teamed;
       const stored = toStoredMeta(next);
       const result = await this.store.updateMeta(tournamentId, record.metaVersion, stored, this.clock.now());
       if (result.ok) {
@@ -2875,6 +2929,8 @@ export class TournamentService {
             ? TEXT.startMovedDm(record.name, meta.startAt, meta.channels.weeklyChannelId, '')
             : TEXT.startMovedLaterDm(record.name, meta.startAt, meta.checkinOpensAt),
         );
+      } else if (action?.effect?.kind === 'teamDissolved') {
+        this.dmLater(action.effect.members, PLAYER_TEXT.takenOutDm(action.effect.team, record.name));
       } else if (action?.type === 'removed' && action.playerId) {
         this.dmLater([action.playerId], TEXT.removedByCouncilDm(record.name));
       }

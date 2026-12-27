@@ -54,10 +54,12 @@ import {
   teamLabel,
   warningLines,
 } from './council_render';
-import { activeEnrolments, applyEnrolment, CapacityRules, restoreEnrolment } from './enrolment';
+import { applyEffect, CouncilEffect, describeEffect, inverseOf, isBeforeStartOnly } from './effects';
+import { activeEnrolments, applyEnrolment, CapacityRules } from './enrolment';
 import { MAX_START_AHEAD_MS } from './limits';
 import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
-import { runSettingsOf, standbyInUse } from './running';
+import { RunSettings, runSettingsOf, standbyInUse } from './running';
+import { allTeams, membersOf, restoreWithTeam, teamById } from './teams';
 import { discordTime, discordTimeWithRelative, parseLocalDateTime, START_FORMAT } from './time';
 
 const MINUTE = 60_000;
@@ -95,7 +97,10 @@ export type Execution =
   /** A change of the meta that is recorded as a CouncilAction; null: not possible (any more). */
   | {
       kind: 'meta';
-      action: Pick<CouncilAction, 'type' | 'playerId' | 'enrolment' | 'before' | 'after' | 'target'>;
+      action: Pick<
+        CouncilAction,
+        'type' | 'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'target' | 'effect'
+      >;
       change(meta: ServiceMeta, now: number): ServiceMeta | null;
     }
   | { kind: 'force'; matchId: string; team: 1 | 2 }
@@ -378,6 +383,29 @@ function gamesScreen(ctx: FlowContext, path: readonly string[]): Screen {
 
 // --- players and teams -------------------------------------------------------------------------------------------
 
+/** A decision about what the players decide themselves, see effects.ts. */
+function effectProposal(
+  ctx: FlowContext,
+  effect: CouncilEffect,
+  shown: Pick<Proposal, 'title' | 'lines' | 'undo' | 'danger'>,
+  undoes?: string,
+): Screen {
+  if (isBeforeStartOnly(effect) && !beforeStart(ctx.meta, ctx.now)) {
+    return text('The tournament has started (or is over): this cannot be changed any more.');
+  }
+  if (!applyEffect(effect, ctx.meta, ctx.rules)) return text(STALE);
+  return confirm({
+    ...shown,
+    fingerprint: `effect:${undoes ?? ''}:${JSON.stringify(effect)}`,
+    execute: {
+      kind: 'meta',
+      action: undoes ? { type: 'undo', target: undoes, effect } : { type: 'effect', effect },
+      change: (current, at) =>
+        isBeforeStartOnly(effect) && !beforeStart(current, at) ? null : applyEffect(effect, current, ctx.rules),
+    },
+  });
+}
+
 const REASONS: Record<string, string> = { noshow: 'no-show', banned: 'banned' };
 
 /** Before the start: the sign-up list. */
@@ -390,6 +418,11 @@ function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
     return menu(
       '**Players** — pick somebody to take off the sign-up list, or somebody who was removed to let them sign up again.',
       [
+        ...allTeams(meta).map((team) => ({
+          value: `team:${team.id}`,
+          label: `Team ${plainName(team.name, 40)}`,
+          description: `premade, ${membersOf(meta, team.id).length} of ${rules.teamSize} players`,
+        })),
         ...active.map((enrolment) => ({
           value: enrolment.playerId,
           label: nameOf(ctx, enrolment.playerId),
@@ -404,6 +437,21 @@ function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
       'Pick a player',
     );
   }
+  if (key.startsWith('team:')) {
+    const team = teamById(meta, key.slice(5));
+    if (!team) return text(STALE);
+    const members = membersOf(meta, team.id).map((member) => member.playerId);
+    return effectProposal(
+      ctx,
+      { kind: 'teamDissolved', team, members },
+      {
+        title: `Dissolve the premade team **${inlineName(team.name, 60)}**`,
+        lines: ['Its players stay signed up, on their own. They can make a new team.'],
+        undo: 'Undo brings the team back, with those of its players who are not in another team by then.',
+        danger: true,
+      },
+    );
+  }
   const enrolment = Object.prototype.hasOwnProperty.call(meta.enrolments, key) ? meta.enrolments[key] : undefined;
   if (!enrolment || enrolment.status === 'withdrawn') return text(STALE);
   const fingerprint = `enrolment:${key}:${enrolment.status}`;
@@ -411,7 +459,12 @@ function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
     fingerprint,
     execute: {
       kind: 'meta',
-      action: { type: type === 'remove' ? 'removed' : 'readmitted', playerId: key, enrolment },
+      action: {
+        type: type === 'remove' ? 'removed' : 'readmitted',
+        playerId: key,
+        enrolment,
+        ...(teamById(meta, enrolment.teamId) ? { team: teamById(meta, enrolment.teamId)! } : {}),
+      },
       change: (current, now) => {
         const result = applyEnrolment(current, { type, playerId: key, at: now }, rules);
         if (!result.changed) return null;
@@ -692,6 +745,11 @@ interface SettingField {
   baseOnly?: boolean;
 }
 
+const ON_OFF = [
+  { value: 'on', patch: true },
+  { value: 'off', patch: false },
+];
+
 const SETTING_FIELDS: readonly SettingField[] = [
   { key: 'mapTimeLimitMinutes', range: [1, 180] },
   { key: 'bestOf', choices: ['1', '3', '5'].map((value) => ({ value, patch: Number(value) })) },
@@ -704,11 +762,9 @@ const SETTING_FIELDS: readonly SettingField[] = [
   { key: 'maxDurationMinutes', range: [10, 1440], baseOnly: true },
   {
     key: 'autoMoveVoice',
-    choices: [
-      { value: 'on', patch: true },
-      { value: 'off', patch: false },
-    ],
+    choices: ON_OFF,
   },
+  { key: 'premadeTeams', extra: true, choices: ON_OFF, baseOnly: true },
 ];
 
 const TARGETS: Record<string, SettingsTarget> = {
@@ -721,7 +777,7 @@ const TARGETS: Record<string, SettingsTarget> = {
 
 const readSetting = (settings: TournamentSettings, field: SettingField): unknown =>
   field.extra
-    ? runSettingsOf(settings)[field.key as 'onReadyTimeout' | 'voteGraceMinutes']
+    ? runSettingsOf(settings)[field.key as keyof RunSettings]
     : settings[field.key as keyof TournamentSettings];
 
 /** The value of a field as typed or picked; an error in plain words when it is not one. */
@@ -1044,6 +1100,11 @@ function undoScreen(ctx: FlowContext, id: string): Screen {
   }
 
   const action = (meta.council?.actions ?? []).find((candidate) => candidate.id === decision.id) as CouncilAction;
+  if (action.effect) {
+    const inverse = inverseOf(action.effect, meta);
+    const lines = [`With this the council ${describeEffect(inverse)}.`];
+    return effectProposal(ctx, inverse, { title, lines, undo: 'This undo can be undone itself.' }, action.id);
+  }
   if (!beforeStart(meta, now)) {
     return text(
       'The tournament has started (or is over): this cannot be undone any more.' +
@@ -1064,11 +1125,14 @@ function undoScreen(ctx: FlowContext, id: string): Screen {
       fingerprint: `${fingerprint}:${JSON.stringify(current?.status)}`,
       execute: {
         kind: 'meta',
-        action: { type: 'undo', target: action.id, playerId, enrolment: current },
-        change: (m, at) => {
-          const roster = restoreEnrolment(m, playerId, action.enrolment ?? null, rules, at);
-          return { ...m, enrolments: roster.enrolments, nextSeq: roster.nextSeq };
+        action: {
+          type: 'undo',
+          target: action.id,
+          playerId,
+          enrolment: current,
+          ...(current && teamById(meta, current.teamId) ? { team: teamById(meta, current.teamId)! } : {}),
         },
+        change: (m, at) => restoreWithTeam(m, playerId, action.enrolment ?? null, action.team, rules, at),
       },
     });
   }

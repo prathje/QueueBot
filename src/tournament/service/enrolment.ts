@@ -7,8 +7,8 @@
  * `computeCapacity` and written back after every change: `enrolled` for the players that fill complete teams,
  * `waitlisted` for the rest. So a change by one player can promote or demote others; `applyEnrolment` says whom.
  *
- * Stage 1 knows free agents only. A premade team (stage 4) sets the same `teamId` on its players' records;
- * `signUpsOf` is the one place that has to turn those into `{ kind: 'team' }` sign-ups for the capacity rules.
+ * Places are per player, whether they come alone or with a premade team (teams.ts, `teamId` on the records of its
+ * members). Teams only matter for who is left over when the players do not fill the last team, see `placesOf`.
  */
 import { CapacityResult, computeCapacity, SignUp } from '../capacity';
 
@@ -42,7 +42,7 @@ export interface Enrolment {
    * sign-up: signing up again starts without it.
    */
   checkedInAt?: number;
-  /** Stage 4: the premade team the player signed up with. Absent for a free agent. */
+  /** The premade team the player is in, see teams.ts. Absent for a free agent. */
   teamId?: string;
 }
 
@@ -56,6 +56,8 @@ export interface CapacityRules {
   teamSize: number;
   minTeams: number;
   maxTeams?: number;
+  /** false: premade teams do not count, everybody is drafted. */
+  premadeTeams?: boolean;
 }
 
 /**
@@ -112,9 +114,35 @@ export function activeEnrolments(roster: Roster): Enrolment[] {
     .sort((a, b) => a.seq - b.seq || a.playerId.localeCompare(b.playerId));
 }
 
-/** The sign-ups as the core's capacity rules take them. Stage 4 groups records with the same `teamId` here. */
+/** The sign-ups as the core's capacity rules take them: every player for themselves. */
 export function signUpsOf(roster: Roster): SignUp[] {
   return activeEnrolments(roster).map((enrolment) => ({ kind: 'player', id: enrolment.playerId }));
+}
+
+/**
+ * Who gets the places among these players (in sign-up order), and which premade teams stay together.
+ *
+ * With `maxTeams`, the places go to those who signed up first, team or not: a team is no way past the waitlist. Among
+ * the players with a chance of a place the last ones are left over when they do not divide into teams; that is always a
+ * player without a complete team, so that nobody tears a team apart by signing up.
+ */
+export function placesOf(
+  players: readonly Enrolment[],
+  rules: CapacityRules,
+): { admitted: Enrolment[]; teams: Array<{ id: string; players: string[] }> } {
+  const teamSize = Math.max(1, rules.teamSize);
+  const inside = players.slice(0, rules.maxTeams === undefined ? players.length : rules.maxTeams * teamSize);
+  const teams: Array<{ id: string; players: string[] }> = [];
+  if (teamSize > 1 && rules.premadeTeams !== false) {
+    for (const id of new Set(inside.map((enrolment) => enrolment.teamId))) {
+      const members = inside.filter((enrolment) => enrolment.teamId === id).map((enrolment) => enrolment.playerId);
+      if (id !== undefined && members.length >= teamSize) teams.push({ id, players: members.slice(0, teamSize) });
+    }
+  }
+  const together = new Set(teams.flatMap((team) => team.players));
+  const alone = inside.filter((enrolment) => !together.has(enrolment.playerId));
+  const out = new Set(alone.slice(alone.length - (inside.length % teamSize)));
+  return { admitted: inside.filter((enrolment) => !out.has(enrolment)), teams };
 }
 
 export interface RosterView {
@@ -127,8 +155,8 @@ export interface RosterView {
 
 export function viewRoster(roster: Roster, rules: CapacityRules): RosterView {
   const capacity = computeCapacity({ signUps: signUpsOf(roster), ...rules });
-  const admitted = new Set(capacity.admittedFreeAgents);
   const active = activeEnrolments(roster);
+  const admitted = new Set(placesOf(active, rules).admitted.map((enrolment) => enrolment.playerId));
   return {
     capacity,
     enrolled: active.filter((enrolment) => admitted.has(enrolment.playerId)),
@@ -206,7 +234,6 @@ export function applyEnrolment(roster: Roster, action: EnrolmentAction, rules: C
         statusSince: at,
         everEnrolled: current?.everEnrolled ?? false,
         signUps: (current?.signUps ?? 0) + 1,
-        ...(current?.teamId !== undefined ? { teamId: current.teamId } : {}),
       };
       outcome = 'enrolled';
       break;
@@ -272,6 +299,17 @@ export function restoreEnrolment(
   if (before) enrolments[playerId] = { ...before, statusSince: at };
   else delete enrolments[playerId];
   return settle(enrolments, roster.nextSeq, rules, at).roster;
+}
+
+/**
+ * The roster with everybody's status as the rules give it now. For changes that are no sign-up but move the places:
+ * a team that got complete, or fell apart. The same object when nothing changes.
+ */
+export function resettle<R extends Roster>(roster: R, rules: CapacityRules, at: number): R {
+  const settled = settle({ ...roster.enrolments }, roster.nextSeq, rules, at);
+  return settled.promoted.length + settled.demoted.length === 0
+    ? roster
+    : { ...roster, enrolments: settled.roster.enrolments };
 }
 
 /** The roster with `notified` set to the current status for these players (those who are signed up). */

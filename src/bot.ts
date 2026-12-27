@@ -28,7 +28,8 @@ import { normaliseMatchIdInput } from './utils';
 import { adminAlerts } from './services/admin_alerts';
 import { MAP_SELECTION_MODES, MapSelectionMode } from './services/map_selection';
 import { InMemoryTournamentStore, TournamentStore } from './tournament/storage';
-import { isTournamentButton, TournamentManager } from './tournament/service/manager';
+import { isTournamentButton, isTournamentComponent, TournamentManager } from './tournament/service/manager';
+import type { CouncilInteraction } from './tournament/service/council';
 import { TEXT } from './tournament/service/render';
 import { RestoredBlock, restoreQueueBlocks } from './tournament/service/restore_block';
 import type { TournamentImageRenderer } from './tournament/service/images';
@@ -287,7 +288,7 @@ export class QueueBot {
 
     this.client.on('interactionCreate', async (interaction) => {
       if (
-        (interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()) &&
+        isTournamentComponent(interaction) &&
         isTournamentButton(interaction.customId) &&
         this.tournamentLayer !== 'up'
       ) {
@@ -452,9 +453,7 @@ export class QueueBot {
     }
   }
 
-  private async answerWithoutTournaments(
-    interaction: ButtonInteraction | StringSelectMenuInteraction | ModalSubmitInteraction,
-  ): Promise<void> {
+  private async answerWithoutTournaments(interaction: CouncilInteraction): Promise<void> {
     try {
       await interaction.reply({ content: this.withoutTournamentsText(), flags: MessageFlags.Ephemeral });
     } catch (error) {

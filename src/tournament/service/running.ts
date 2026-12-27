@@ -11,7 +11,7 @@ import { getPhase, nextActionFor } from '../queries';
 import { createRng, mixSeed } from '../rng';
 import type { TournamentRecord } from '../storage/types';
 import type { EncounterState, TeamInit, TournamentSettings, TournamentState } from '../types';
-import { activeEnrolments, CapacityRules, Roster } from './enrolment';
+import { activeEnrolments, CapacityRules, placesOf, Roster } from './enrolment';
 
 // --- settings of the Discord layer -------------------------------------------------------------------------------
 
@@ -32,6 +32,15 @@ export interface RunSettings {
   maxMissedReadyUps: number;
   /** The start is postponed when the players had less than this many minutes of check-in (the bot was down). */
   minCheckinMinutes: number;
+  /** Players can form teams before the start; off: everybody is drafted. */
+  premadeTeams: boolean;
+  /** The players propose the maps and vote on them; off: the pool of the queue. */
+  mapVoting: boolean;
+  /** So many of the maps with the most votes are played. */
+  mapPoolSize: number;
+  /** The players elect members of the council. */
+  councilElection: boolean;
+  councilSeats: number;
 }
 
 export const DEFAULT_RUN_SETTINGS: Readonly<RunSettings> = Object.freeze({
@@ -40,7 +49,15 @@ export const DEFAULT_RUN_SETTINGS: Readonly<RunSettings> = Object.freeze({
   suspiciousGameMinutes: 3,
   maxMissedReadyUps: 2,
   minCheckinMinutes: 10,
+  premadeTeams: true,
+  mapVoting: true,
+  mapPoolSize: 5,
+  councilElection: true,
+  councilSeats: 3,
 });
+
+export const MAX_MAP_POOL = 15;
+export const MAX_COUNCIL_SEATS = 9;
 
 /** The most minutes a setting can ask for: a day. */
 const MAX_MINUTES = 24 * 60;
@@ -56,6 +73,16 @@ export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunS
       : DEFAULT_RUN_SETTINGS[key];
   };
   const missed = extra.maxMissedReadyUps;
+  const flag = (key: 'premadeTeams' | 'mapVoting' | 'councilElection'): boolean => {
+    const value = extra[key];
+    return typeof value === 'boolean' ? value : DEFAULT_RUN_SETTINGS[key];
+  };
+  const count = (key: 'mapPoolSize' | 'councilSeats', most: number): number => {
+    const value = extra[key];
+    return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= most
+      ? value
+      : DEFAULT_RUN_SETTINGS[key];
+  };
   return {
     onReadyTimeout: rule === 'council' || rule === 'forfeit' ? rule : DEFAULT_RUN_SETTINGS.onReadyTimeout,
     voteGraceMinutes: minutes('voteGraceMinutes'),
@@ -65,6 +92,11 @@ export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunS
         ? missed
         : DEFAULT_RUN_SETTINGS.maxMissedReadyUps,
     minCheckinMinutes: minutes('minCheckinMinutes'),
+    premadeTeams: flag('premadeTeams'),
+    mapVoting: flag('mapVoting'),
+    mapPoolSize: count('mapPoolSize', MAX_MAP_POOL),
+    councilElection: flag('councilElection'),
+    councilSeats: count('councilSeats', MAX_COUNCIL_SEATS),
   };
 }
 
@@ -102,6 +134,8 @@ export interface CheckInOutcome {
   dropped: string[];
   /** Checked in, but not a member of the server any more: dropped, a no-show. */
   gone: string[];
+  /** The premade teams that stay together: complete, checked in and admitted. */
+  teams: Array<{ id: string; players: string[] }>;
   teamCount: number;
   /** Whether there are enough teams to play. */
   canStart: boolean;
@@ -110,7 +144,7 @@ export interface CheckInOutcome {
 /**
  * Who plays when check-in closes. Only who checked in counts, in sign-up order whether they were on the list or
  * the waitlist: the first complete teams' worth of them is admitted (at most `maxTeams` teams), the rest is on
- * standby. Everybody else who was signed up is dropped, and so is who `left` the server since they checked in.
+ * standby (see placesOf for the premade teams). Everybody else who was signed up is dropped, and so is who `left` the server since they checked in.
  */
 export function closeCheckIn(
   roster: Roster,
@@ -119,14 +153,14 @@ export function closeCheckIn(
 ): CheckInOutcome {
   const active = activeEnrolments(roster);
   const confirmed = active.filter((enrolment) => enrolment.checkedInAt != null).map((enrolment) => enrolment.playerId);
-  const checkedIn = confirmed.filter((playerId) => !left.has(playerId));
+  const present = active.filter((enrolment) => enrolment.checkedInAt != null && !left.has(enrolment.playerId));
   const dropped = active.filter((enrolment) => enrolment.checkedInAt == null).map((enrolment) => enrolment.playerId);
-  const teamSize = Math.max(1, rules.teamSize);
-  const teamCount = Math.min(Math.floor(checkedIn.length / teamSize), rules.maxTeams ?? Number.POSITIVE_INFINITY);
-  const admitted = checkedIn.slice(0, teamCount * teamSize);
+  const { admitted, teams } = placesOf(present, rules);
+  const teamCount = admitted.length / Math.max(1, rules.teamSize);
   return {
-    admitted,
-    standby: checkedIn.slice(admitted.length),
+    admitted: admitted.map((enrolment) => enrolment.playerId),
+    standby: present.filter((enrolment) => !admitted.includes(enrolment)).map((enrolment) => enrolment.playerId),
+    teams,
     dropped,
     gone: confirmed.filter((playerId) => left.has(playerId)),
     teamCount,
@@ -161,39 +195,49 @@ export interface DraftRequest {
   defaultOrdinal?: number;
   /** Display name per player, for the team names. */
   names: ReadonlyMap<string, string>;
+  /** Premade teams that play as they are; their players are among `players`. */
+  premade?: ReadonlyArray<{ id: string; name: string; players: readonly string[] }>;
 }
 
 /** Mixed into the tournament seed so that the draft does not share its random numbers with the pairings. */
 const DRAFT_SALT = 0x0d4af7;
 
 /**
- * The teams of a tournament of free agents: drafted with the core's `draftTeams` ('fair' by rating or 'random'),
- * deterministic from the seed, named after their players. Two teams never get the same name.
+ * The teams of a tournament: premade ones as they are, the other players drafted with the core's `draftTeams` ('fair' by
+ * rating or 'random'), deterministic from the seed, named after their players. Two teams never get the same name.
  *
- * Stage 4 (premade teams) passes them as `premadeTeams` here; everything after it takes teams as they come.
+ * Seeding: all teams stand in one list, by the sum of the ratings of their players, whether they were drafted or not. A
+ * strong premade team is therefore a high seed and meets the other high seeds as late as they meet each other; it has
+ * no advantage over a drafted team of the same strength, and no handicap. The draft makes the drafted teams even among
+ * themselves, not against the premade ones. Without ratings (a random draft) the seeds are drawn for all of them.
  */
 export function buildTeams(request: DraftRequest): TeamInit[] {
+  const premade = request.premade ?? [];
+  const together = new Set(premade.flatMap((team) => team.players));
+  const player = (id: string) => ({ id, ordinal: request.ordinals.get(id) ?? null });
   const drafted = draftTeams({
-    premadeTeams: [],
-    freeAgents: request.players.map((id) => ({ id, ordinal: request.ordinals.get(id) ?? null })),
+    premadeTeams: premade.map(({ id, name, players }) => ({ id, name, players: players.map(player) })),
+    freeAgents: request.players.filter((id) => !together.has(id)).map(player),
     teamSize: request.settings.teamSize,
     method: request.settings.draftMethod,
     rng: createRng(mixSeed(request.seed, DRAFT_SALT)),
     ...(request.defaultOrdinal !== undefined ? { defaultOrdinal: request.defaultOrdinal } : {}),
   });
+  // Premade teams first: they keep their names, and a drafted team that would have the same gets a number.
   const taken = new Set<string>();
-  return drafted.teams.map((team) => {
-    const base = teamNameOf(
-      team.players.map((id) => request.names.get(id) ?? ''),
-      team.name,
-    );
+  const unique = (base: string): string => {
     let name = base;
     for (let n = 2; taken.has(name.toLowerCase()); n++) {
       const suffix = ` (${n})`;
       name = cutUnits(base, MAX_TEAM_NAME_LENGTH - suffix.length) + suffix;
     }
     taken.add(name.toLowerCase());
-    return { ...team, name };
+    return name;
+  };
+  const chosen = new Map(premade.map(({ id, name }) => [id, unique(name)]));
+  return drafted.teams.map((team) => {
+    const names = team.players.map((id) => request.names.get(id) ?? '');
+    return { ...team, name: chosen.get(team.id) ?? unique(teamNameOf(names, team.name)) };
   });
 }
 

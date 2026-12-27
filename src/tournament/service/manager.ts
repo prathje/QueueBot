@@ -7,6 +7,7 @@
  * the tournament exists and is active, its phase allows the action, the user may do it.
  */
 import {
+  ButtonInteraction,
   CategoryChannel,
   ChatInputCommandInteraction,
   Client,
@@ -14,8 +15,11 @@ import {
   GuildMember,
   Interaction,
   MessageFlags,
+  ModalSubmitInteraction,
   PermissionFlagsBits,
+  StringSelectMenuInteraction,
   TextChannel,
+  UserSelectMenuInteraction,
   VoiceState,
 } from 'discord.js';
 import { alertAdmins } from '../../services/admin_alerts';
@@ -83,6 +87,19 @@ export function parseButtonId(customId: string): ParsedButtonId | null {
   if (!tournamentId || !action || !TOURNAMENT_ID.test(tournamentId) || !ACTION.test(action)) return null;
   return { tournamentId, action, arg: rest.length > 0 ? rest.join(':') : undefined };
 }
+
+/** Buttons, menus and forms: what the tournament layer handles, going by the prefix of the custom id. */
+export const isTournamentComponent = (
+  interaction: Interaction,
+): interaction is
+  | ButtonInteraction
+  | StringSelectMenuInteraction
+  | UserSelectMenuInteraction
+  | ModalSubmitInteraction =>
+  interaction.isButton() ||
+  interaction.isStringSelectMenu() ||
+  interaction.isUserSelectMenu() ||
+  interaction.isModalSubmit();
 
 export class TournamentManager {
   private readonly client: Client;
@@ -273,7 +290,7 @@ export class TournamentManager {
   // --- buttons -----------------------------------------------------------------------------------------------------
 
   private async onInteraction(interaction: Interaction): Promise<void> {
-    if (!interaction.isButton() && !interaction.isStringSelectMenu() && !interaction.isModalSubmit()) return;
+    if (!isTournamentComponent(interaction)) return;
     if (!isTournamentButton(interaction.customId)) return;
     const parsed = parseButtonId(interaction.customId);
     // The place in the order of the clicks is taken before anything is awaited, see TournamentService.arrive().
@@ -292,6 +309,15 @@ export class TournamentManager {
         }
         return;
       }
+    }
+    const form = parsed && interaction.isButton() ? service?.formFor(parsed.action, parsed.tournamentId) : null;
+    if (form && interaction.isButton()) {
+      try {
+        await interaction.showModal(form);
+      } catch (error) {
+        console.error('Could not show a tournament form:', error);
+      }
+      return;
     }
     const place = service?.arrive() ?? null;
 
@@ -336,6 +362,7 @@ export class TournamentManager {
   private isMenu(interaction: CouncilInteraction, { tournamentId, action, arg }: ParsedButtonId): boolean {
     if (!interaction.message?.flags.has(MessageFlags.Ephemeral)) return false;
     if (action === 'c_log') return true;
+    if (this.getServices().some((service) => service.editsPanel(action))) return true;
     if (action !== 'cf') return false;
     return this.getServices().some((service) => service.ownsMenu(interaction.user.id, tournamentId, arg));
   }

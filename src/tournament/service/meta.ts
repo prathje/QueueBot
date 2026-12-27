@@ -13,7 +13,9 @@
  */
 import type { TournamentMeta } from '../storage/types';
 import type { SettingsOverrides } from '../types';
+import type { CouncilEffect } from './effects';
 import type { Enrolment, Roster } from './enrolment';
+import type { PremadeTeam, TeamsMeta } from './teams';
 import { DEFAULT_TIMEZONE } from './time';
 
 export const META_VERSION = 1;
@@ -131,13 +133,17 @@ export interface CouncilAction {
   at: number;
   /** User id, or 'system' for what the bot decided. */
   by: string;
-  type: 'removed' | 'readmitted' | 'startMoved' | 'restarted' | 'undo';
+  type: 'removed' | 'readmitted' | 'startMoved' | 'restarted' | 'effect' | 'undo';
   reason?: string;
   /** What everybody may read about it. */
   publicNote?: string;
   /** removed / readmitted: the player, and their sign-up as it was before (null: they had none). */
   playerId?: string;
   enrolment?: Enrolment | null;
+  /** removed: the premade team the player was in. */
+  team?: PremadeTeam;
+  /** effect, or the undo of one: what it did to what the players decide themselves. */
+  effect?: CouncilEffect;
   /** startMoved. */
   before?: StartTimes;
   after?: StartTimes;
@@ -195,6 +201,8 @@ export interface ServiceMetaV1 extends Roster {
   settings?: SettingsOverrides;
   /** See CouncilMeta. */
   council?: CouncilMeta;
+  /** The premade teams, see teams.ts. Absent until somebody makes one. */
+  premade?: TeamsMeta;
   // enrolments, nextSeq: see Roster.
 }
 
@@ -284,6 +292,7 @@ export function parseMeta(stored: TournamentMeta): ServiceMeta {
   // Not needed for anything a tournament cannot go on without: what is damaged is dropped.
   if (meta.settings !== undefined && !isObject(meta.settings)) delete meta.settings;
   if (meta.council !== undefined && !isObject(meta.council)) delete meta.council;
+  if (meta.premade !== undefined && !(isObject(meta.premade) && isObject(meta.premade.teams))) delete meta.premade;
   if (typeof meta.statusMessageId !== 'string') meta.statusMessageId = null;
   if (typeof meta.timezone !== 'string') meta.timezone = DEFAULT_TIMEZONE;
   if (typeof meta.createdBy !== 'string') meta.createdBy = 'system';

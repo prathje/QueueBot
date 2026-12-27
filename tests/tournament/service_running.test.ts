@@ -44,6 +44,11 @@ describe('run settings', () => {
       suspiciousGameMinutes: 3,
       maxMissedReadyUps: 2,
       minCheckinMinutes: 10,
+      premadeTeams: true,
+      mapVoting: true,
+      mapPoolSize: 5,
+      councilElection: true,
+      councilSeats: 3,
     });
     expect(runSettingsOf({ extra: {} })).toEqual(DEFAULT_RUN_SETTINGS);
     expect(runSettingsOf({ extra: undefined as any })).toEqual(DEFAULT_RUN_SETTINGS);
@@ -164,6 +169,7 @@ describe('closeCheckIn', () => {
     expect(closeCheckIn(rosterOf('a+', 'b', 'c+', 'd+', 'e+', 'f+', 'g'), rules())).toEqual({
       admitted: ['a', 'c', 'd', 'e'],
       standby: ['f'],
+      teams: [],
       dropped: ['b', 'g'],
       gone: [],
       teamCount: 2,
@@ -181,6 +187,7 @@ describe('closeCheckIn', () => {
     expect(closeCheckIn(roster, rules({ minTeams: 1 }))).toMatchObject({
       admitted: ['first', 'second'],
       standby: ['late'],
+      teams: [],
     });
   });
 
@@ -190,6 +197,7 @@ describe('closeCheckIn', () => {
     expect(closeCheckIn(roster, rules({ minTeams: 1 }))).toEqual({
       admitted: ['a', 'b'],
       standby: [],
+      teams: [],
       dropped: [],
       gone: [],
       teamCount: 1,
@@ -201,6 +209,7 @@ describe('closeCheckIn', () => {
     expect(closeCheckIn(rosterOf('a+', 'b+', 'c+', 'd+', 'e+', 'f+'), rules({ maxTeams: 2 }))).toMatchObject({
       admitted: ['a', 'b', 'c', 'd'],
       standby: ['e', 'f'],
+      teams: [],
       teamCount: 2,
       canStart: true,
     });
@@ -217,6 +226,7 @@ describe('closeCheckIn', () => {
     expect(closeCheckIn(rosterOf('a+', 'b', 'c+', 'd+'), rules({ teamSize: 1, minTeams: 3 }))).toEqual({
       admitted: ['a', 'c', 'd'],
       standby: [],
+      teams: [],
       dropped: ['b'],
       gone: [],
       teamCount: 3,
@@ -228,6 +238,7 @@ describe('closeCheckIn', () => {
     expect(closeCheckIn(rosterOf(), rules())).toEqual({
       admitted: [],
       standby: [],
+      teams: [],
       dropped: [],
       gone: [],
       teamCount: 0,

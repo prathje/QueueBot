@@ -1,0 +1,237 @@
+/**
+ * What the players decide themselves before the start, behind buttons of the status message: premade teams. Every step
+ * is answered with the player's own panel, which only they see.
+ *
+ * Nothing in a click is trusted but who clicked: whether something is allowed is decided from the stored tournament,
+ * under the service's lock, by the pure rules of teams.ts. A button of an old message or a made-up one can therefore
+ * do nothing its sender could not do on the current panel.
+ */
+import { Guild, GuildMember, PermissionFlagsBits } from 'discord.js';
+import type { TournamentRecord } from '../storage/types';
+import { isActive, markNotified } from './enrolment';
+import type { ServiceMeta } from './meta';
+import { PLAYER_TEXT, teamNameForm, teamPanel } from './player_render';
+import { capacityRulesOf, settingsOf, signUpOpen, TEXT } from './render';
+import { RunSettings, runSettingsOf } from './running';
+import type { ButtonAction, ButtonContext, ButtonReply } from './service';
+import {
+  acceptInvite,
+  createTeam,
+  declineInvite,
+  disbandTeam,
+  dismissMember,
+  invite,
+  leaveTeam,
+  membersOf,
+  teamOfPlayer,
+  TeamResult,
+} from './teams';
+
+const PLAYER_ID = /^\d{1,20}$/;
+
+export interface PlayerDeskHost {
+  guild: Guild;
+  now(): number;
+  /** Changes the meta under the lock and shows the result on the status message. */
+  change(
+    tournamentId: string,
+    change: (meta: ServiceMeta, record: TournamentRecord) => ServiceMeta | null,
+  ): Promise<{ record: TournamentRecord; meta: ServiceMeta }>;
+  read(tournamentId: string): Promise<{ record: TournamentRecord; meta: ServiceMeta } | null>;
+  lookUpMember(playerId: string): Promise<GuildMember | 'gone' | 'unknown'>;
+  lookUpNames(playerIds: readonly string[]): Promise<Record<string, string>>;
+  dmLater(playerIds: readonly string[], content: string): void;
+}
+
+type Feature = keyof Pick<RunSettings, 'premadeTeams'>;
+
+export class PlayerDesk {
+  constructor(private readonly host: PlayerDeskHost) {}
+
+  /** The actions by name, for the service's table. `t…` is about teams. */
+  actions(): Record<string, ButtonAction> {
+    const any = (run: ButtonAction['run'], form?: ButtonAction['form']): ButtonAction => ({
+      anyComponent: true,
+      ownPanel: true,
+      run,
+      ...(form ? { form } : {}),
+    });
+    const team = (step: (context: ButtonContext, playerId: string) => Promise<string | null>): ButtonAction =>
+      any(async (context) => {
+        const notice = await step(context, context.interaction.user.id);
+        return this.teamPanel(context, notice);
+      });
+    return {
+      tm: team(async () => null),
+      // Opens the form; run() is only reached when that did not work.
+      tc: any(
+        async () => TEXT.failed,
+        (tournamentId) => teamNameForm(tournamentId),
+      ),
+      tn: team(async (context, playerId) => {
+        const { interaction } = context;
+        if (!interaction.isModalSubmit()) return TEXT.unknownAction;
+        const name = interaction.fields.getTextInputValue('name');
+        return this.changeTeam(context, (meta) => createTeam(meta, playerId, name, this.host.now()), PLAYER_TEXT.made);
+      }),
+      ti: team((context, playerId) => this.invite(context, playerId)),
+      ta: team(async (context, playerId) => {
+        if (!context.interaction.member) return TEXT.notMember;
+        let captain: string | null = null;
+        const answer = await this.changeTeam(
+          context,
+          (meta, record) => {
+            const wasIn = isActive(meta.enrolments[playerId]);
+            const result = acceptInvite(meta, playerId, context.arg ?? '', capacityRulesOf(record), this.host.now());
+            captain = result.ok ? result.team.captain : null;
+            // The answer tells them their status, as for a click on Enrol.
+            return result.ok && !wasIn
+              ? { ...result, meta: { ...result.meta, ...markNotified(result.meta, [playerId]) } }
+              : result;
+          },
+          (joined) => {
+            if (captain) this.host.dmLater([captain], PLAYER_TEXT.joinedDm(playerId, joined));
+            return PLAYER_TEXT.joinedTeam(joined);
+          },
+        );
+        return answer;
+      }),
+      td: team((context, playerId) =>
+        this.changeTeam(
+          context,
+          (meta) => declineInvite(meta, playerId, context.arg ?? ''),
+          PLAYER_TEXT.declinedInvite,
+        ),
+      ),
+      tl: team((context, playerId) =>
+        this.changeTeam(context, (meta) => leaveTeam(meta, playerId), PLAYER_TEXT.leftTeam),
+      ),
+      tk: team((context, playerId) => {
+        const member = context.arg ?? '';
+        return this.changeTeam(
+          context,
+          (meta) => dismissMember(meta, playerId, member),
+          (from, record) => {
+            this.host.dmLater([member], PLAYER_TEXT.takenOutDm(from, record.name));
+            return PLAYER_TEXT.tookOut(member);
+          },
+        );
+      }),
+      tx: team((context, playerId) => {
+        let others: string[] = [];
+        return this.changeTeam(
+          context,
+          (meta) => {
+            const own = teamOfPlayer(meta, playerId);
+            others = own ? membersOf(meta, own.id).map((member) => member.playerId) : [];
+            return disbandTeam(meta, playerId);
+          },
+          (from, record) => {
+            this.host.dmLater(
+              others.filter((other) => other !== playerId),
+              PLAYER_TEXT.takenOutDm(from, record.name),
+            );
+            return PLAYER_TEXT.disbanded(from);
+          },
+        );
+      }),
+    };
+  }
+
+  /** Why nothing can be changed (any more), null when it can. */
+  private refusal(meta: ServiceMeta, record: TournamentRecord, feature: Feature): string | null {
+    if (record.status !== 'active' || meta.phase === 'cancelled' || meta.phase === 'completed') {
+      return TEXT.over(record.name, record.status === 'active' ? meta.phase : record.status);
+    }
+    if (!signUpOpen(meta, this.host.now())) return PLAYER_TEXT.closed;
+    const settings = settingsOf(record);
+    if (!runSettingsOf(settings)[feature]) return PLAYER_TEXT.off;
+    return feature === 'premadeTeams' && settings.teamSize < 2 ? PLAYER_TEXT.off : null;
+  }
+
+  /** One change by a player, checked and stored under the lock. Returns what to tell them. */
+  private async store(
+    context: ButtonContext,
+    feature: Feature,
+    change: (meta: ServiceMeta, record: TournamentRecord) => ServiceMeta | string,
+  ): Promise<{ refusal: string } | { record: TournamentRecord; meta: ServiceMeta }> {
+    const found: { refusal: string | null } = { refusal: null };
+    try {
+      const stored = await this.host.change(context.tournamentId, (meta, record) => {
+        found.refusal = this.refusal(meta, record, feature);
+        if (found.refusal) return null;
+        const next = change(meta, record);
+        if (typeof next !== 'string') return next;
+        found.refusal = next;
+        return null;
+      });
+      return found.refusal === null ? stored : { refusal: found.refusal };
+    } catch (error) {
+      if ((error as Error).name === 'TournamentGoneError') return { refusal: TEXT.unknownTournament };
+      console.error(`Could not store a change of ${context.interaction.user.id} (${context.tournamentId}):`, error);
+      return { refusal: TEXT.notStored };
+    }
+  }
+
+  private async changeTeam(
+    context: ButtonContext,
+    change: (meta: ServiceMeta, record: TournamentRecord) => TeamResult,
+    done: (team: Extract<TeamResult, { ok: true }>['team'], record: TournamentRecord) => string,
+  ): Promise<string> {
+    let team: Extract<TeamResult, { ok: true }>['team'] | null = null;
+    const stored = await this.store(context, 'premadeTeams', (meta, record) => {
+      const result = change(meta, record);
+      team = result.ok ? result.team : null;
+      return result.ok ? result.meta : PLAYER_TEXT.teamRefusal(result.refusal);
+    });
+    if ('refusal' in stored) return stored.refusal;
+    return team ? done(team, stored.record) : TEXT.failed;
+  }
+
+  private async invite(context: ButtonContext, playerId: string): Promise<string> {
+    const { interaction, tournamentId } = context;
+    if (!interaction.isUserSelectMenu()) return TEXT.unknownAction;
+    const [target] = interaction.values;
+    if (!PLAYER_ID.test(target ?? '')) return PLAYER_TEXT.unknownPlayer;
+    // Looked up first: Discord is not asked while others wait for the lock. A player without a team asks for nothing.
+    const before = await this.host.read(tournamentId);
+    if (!before) return TEXT.unknownTournament;
+    if (teamOfPlayer(before.meta, playerId)?.captain !== playerId) return PLAYER_TEXT.teamRefusal('notCaptain');
+    const member = await this.host.lookUpMember(target);
+    if (member === 'gone') return PLAYER_TEXT.notInServer;
+    if (member === 'unknown') return PLAYER_TEXT.unknownPlayer;
+    if (member.user.bot) return PLAYER_TEXT.isBot;
+    const channel = this.host.guild.channels.cache.get(before.meta.channels.weeklyChannelId);
+    if (!channel?.permissionsFor(member)?.has(PermissionFlagsBits.ViewChannel)) return PLAYER_TEXT.cannotSee;
+
+    let tell = false;
+    return this.changeTeam(
+      context,
+      (meta, record) => {
+        const result = invite(meta, playerId, target, settingsOf(record).teamSize, this.host.now());
+        tell = result.tell === true;
+        return result;
+      },
+      (team, record) => {
+        if (tell) {
+          const text = PLAYER_TEXT.inviteDm(playerId, team, record.name, before.meta.channels.weeklyChannelId);
+          this.host.dmLater([target], text);
+        }
+        return PLAYER_TEXT.invited(target, tell);
+      },
+    );
+  }
+
+  private async teamPanel(context: ButtonContext, notice: string | null): Promise<ButtonReply> {
+    const { interaction, tournamentId } = context;
+    const playerId = interaction.user.id;
+    const found = await this.host.read(tournamentId);
+    if (!found) return TEXT.unknownTournament;
+    const refusal = this.refusal(found.meta, found.record, 'premadeTeams');
+    if (refusal) return refusal;
+    const team = teamOfPlayer(found.meta, playerId);
+    const others = team ? membersOf(found.meta, team.id).map((member) => member.playerId) : [];
+    const names = new Map(Object.entries(await this.host.lookUpNames(others)));
+    return teamPanel(tournamentId, found.meta, playerId, settingsOf(found.record).teamSize, notice, names);
+  }
+}

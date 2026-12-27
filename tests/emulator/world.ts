@@ -51,6 +51,7 @@ import {
   EmulatedModal,
   EmulatedModalSubmitInteraction,
   EmulatedSelectInteraction,
+  EmulatedUserSelectInteraction,
   EmulatedTextChannel,
   EmulatedUser,
   EmulatedVoiceChannel,
@@ -311,6 +312,23 @@ export class ScriptedPlayer {
     const interaction = new EmulatedSelectInteraction(this.world.discord, this.user, message, customId, values);
     interaction.ackDelayMs = options.ackDelayMs ?? 0;
     return this.world.interact(interaction);
+  }
+
+  /** Picks a member in the menu of the message that offers all of them. */
+  async selectUser(message: EmulatedMessage, picked: { id: string }): Promise<InteractionResult> {
+    const [customId, ...more] = message.userSelects;
+    if (!customId || more.length > 0) throw new Error(`Expected one user menu, found ${message.userSelects.length}`);
+    return this.world.assertHandled(
+      await this.sendUserSelect(message, customId, [picked.id]),
+      `${this.name} picking a member`,
+    );
+  }
+
+  /** A crafted request: any ids for any custom id. */
+  async sendUserSelect(message: EmulatedMessage, customId: string, ids: string[]): Promise<InteractionResult> {
+    return this.world.interact(
+      new EmulatedUserSelectInteraction(this.world.discord, this.user, message, customId, ids),
+    );
   }
 
   /** A crafted request: a click on a button with any custom id. */

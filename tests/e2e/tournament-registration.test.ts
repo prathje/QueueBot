@@ -918,7 +918,7 @@ describe('the status message', () => {
 
   afterEach(() => world.dispose());
 
-  it('is the one message in the weekly channel, with the tournament and three buttons', async () => {
+  it('is the one message in the weekly channel, with the tournament and its buttons', async () => {
     await createTournament(world, { name: 'Test Cup' });
 
     const weekly = weeklyChannel(world);
@@ -951,12 +951,13 @@ describe('the status message', () => {
         '0 teams -> no layout yet, at least 4 teams are needed\nWith 4 teams: round robin, 3 rounds + final, about 1 h 31',
     });
     expect(message.embed?.footer?.text).toBe(
-      'Sign up alone; the teams are drafted at the start. You can withdraw until the start.',
+      'Sign up alone or make a team. Who has no complete team is drafted at the start. You can withdraw until the start.',
     );
     expect(message.buttons.map((button) => [button.label, button.customId, button.disabled])).toEqual([
       ['Enrol', `t:${record.id}:enrol`, false],
       ['Withdraw', `t:${record.id}:withdraw`, false],
       ['🔄 Refresh', `t:${record.id}:refresh`, false],
+      ['👥 Team', `t:${record.id}:tm`, false],
     ]);
   });
 
