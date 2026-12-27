@@ -125,9 +125,9 @@ All rating writes of a gamemode go through one lock (`RatingLock` in rating.ts, 
 ## Tournaments
 Two layers:
 - `src/tournament/` is the pure core (no Discord, no database, no clock): settings in levels (`settings.ts`), capacity (`capacity.ts`), layout planning (`planning.ts`), draft, commands that turn a state and an input into events, `replay`, queries and formatting.
-- `src/tournament/service/` is the Discord-facing layer on top of it. It is built in stages; stage 1 (creation, registration, the transition into check-in, cancel), stage 2 (check-in, the draft, running the encounters, results, withdrawal, completion, restart recovery) and stage 3 (the council's tools, voice moves) exist.
+- `src/tournament/service/` is the Discord-facing layer on top of it. It is built in stages; stage 1 (creation, registration, the transition into check-in, cancel), stage 2 (check-in, the draft, running the encounters, results, withdrawal, completion, restart recovery), stage 3 (the council's tools, voice moves) and stage 4 (the weekly cycle, premade teams, map vote, council election) exist.
 
-Rules: one active tournament per gamemode. Kinds are `manual` (an administrator, free name) and `weekly` ("<short name> Weekly #N", the number from the store's counter; the automatic cycle is stage 4). `rated: false` marks a test.
+Rules: one active tournament per gamemode. Kinds are `manual` (an administrator, free name) and `weekly` ("<short name> Weekly #N", the number from the store's counter; made by the weekly cycle only). `rated: false` marks a test.
 
 ### Structure of the service layer
 - `manager.ts` `TournamentManager`: one per bot, created by `QueueBot.initializeTournaments()` after the gamemodes. It owns the ONE `interactionCreate` listener for tournament buttons, select menus and forms, the `voiceStateUpdate` listener, the tick timer (every 30 s plus once at startup) and the routing of `/tournament_create`, `/tournament_cancel`, `/tournament_info`, `/tournament_start_now`, `/tournament_log`, `/tournament_undo` (`QueueBot.handleSlashCommand` hands them over). If the layer fails to start, the bot runs without it and alerts (`TOURNAMENTS UNAVAILABLE`).
@@ -139,6 +139,8 @@ Rules: one active tournament per gamemode. Kinds are `manual` (an administrator,
 - `council.ts` `CouncilDesk`: console, menus, audit posts, council membership; `council_screens.ts`: every menu and confirm step as a pure function of the tournament and the path of picks (`screenOf`); `council_render.ts`: console, audit texts, the log; `voice.ts` `VoiceMover`; `ids.ts`: custom ids.
 - `render.ts`: status embed, announcements and every text (`renderOverview` is the running overview as text; with `withImages` the lists and tables are left out); `time.ts`: `YYYY-MM-DD HH:mm` in a time zone, Discord timestamps; `slash_commands.ts`: the command definitions; `limits.ts`.
 
+- `weekly.ts` (pure: times, counting, the decision), `cycle_data.ts` (what is stored per gamemode), `weekly_cycle.ts` `WeeklyCycle`, `weekly_render.ts`: the weekly cycle.
+- `player_desk.ts` `PlayerDesk` and `player_render.ts`: what players decide before the start; the rules are the pure `teams.ts`, `map_vote.ts` and `election.ts`. `effects.ts`: what the council can do about it, each effect with its inverse. `seats.ts`: the access of elected council members.
 - `restore_block.ts`: the queue block of running tournaments at the start of the bot, see "The queue block".
 - `images.ts`: the pictures of the status message as `ImageSet`s (inputs, change key, `render()`), drawn through the port `TournamentImageRenderer` (default node-canvas; `QueueBotOptions.tournamentImages` replaces it); `status_message.ts` `StatusMessage`: the edits and uploads of the status message; `timeout.ts`: bounded waiting.
 
@@ -155,7 +157,7 @@ The council is whoever has access to the council text channel through an overwri
 ### Phases and the tick
 `registration` -> `checkin` -> `running` -> `completed` | `cancelled`. The phase and the absolute deadlines (`startAt`, `checkinOpensAt`) are stored; no timer is a source of truth. The tick (`TournamentService.tick`, serialised with every other change of the gamemode's tournament) reads the active tournament from the store and performs what is due, each step idempotent: repair channels -> finish a decided cancellation -> store changed channel ids -> advance the phase -> ensure the status message -> post missing announcements -> sync the store's cached phase -> send due DMs -> render. Every step stands on its own: one that fails does not stop the others and is retried by the next tick (`TOURNAMENT TICK FAILED`; `TOURNAMENT CHANNEL PROBLEM` for channels). The same holds for the steps of a cancellation, a completion and the runner (one encounter that cannot get its match does not stop the others). Whatever became due while the bot was down happens in the tick at startup, once.
 
-Sign-up (buttons `Enrol` / `Withdraw`) is open during `registration` and `checkin` until `startAt`; late sign-ups go to the end of the list. Capacity counts complete teams; who is beyond them waits in sign-up order and is promoted automatically; signing up again after a withdrawal goes to the back. `everEnrolled` on an enrolment stays true once the player had a place. Players sign up alone in stage 1; `Enrolment.teamId` and `signUpsOf()` are the seam for premade teams.
+Sign-up (buttons `Enrol` / `Withdraw`) is open during `registration` and `checkin` until `startAt`; late sign-ups go to the end of the list. Capacity counts complete teams; who is beyond them waits in sign-up order and is promoted automatically; signing up again after a withdrawal goes to the back. `everEnrolled` on an enrolment stays true once the player had a place. Places are per player, also for premade teams.
 
 Changes with an outside effect store the intent first and then finish idempotently: a cancellation writes `meta.phase = 'cancelled'`, then edits the status message, announces, DMs (at most once), removes the match category and at last closes the record (`tournamentCancelled` event, status `cancelled`); the record is not closed before the status message shows it and it is announced (what Discord refuses five times is given up with an alert). Announcements are tracked per kind and channel in `meta.announcements` (message id, `null` = skipped, absent = to do). An id that cannot be stored is kept in memory and stored later, the post is not repeated. Calls to sign up or check in are only posted before the start.
 
@@ -189,7 +191,7 @@ Changes with an outside effect store the intent first and then finish idempotent
 **The lock.** `ServiceLock` is not reentrant and says so: a `runExclusive` from inside it rejects with `LockReentryError` instead of hanging. Code inside the lock uses the inner methods (`mutate`, `ensureCategoryLocked`, `runTick`, `play`); work that outlives the locked section (a match, background DMs via `dmLater`, the kick) is started with `lock.detached()`. It is first come, first served (unlike `utils/mutex`), and a click takes its place before it is acknowledged (`TournamentService.arrive`), so clicks count in the order they arrive. The shutdown waits for clicks and commands in progress, at most 10 s. No DM loop is awaited under the lock. Gamemodes tick independently.
 
 ### The council's tools (stage 3)
-**Console.** One message per tournament in the council channel (`meta.council.consoleMessageId`; found again after a restart, posted again when deleted, edited only when it changes). Its buttons open menus only the clicker sees: `Matches & results`, `Players & teams`, `Settings`, `Pause` / `Resume`, `Postpone the start`, `Warnings`, `Log`, `Cancel the tournament`.
+**Console.** One message per tournament in the council channel (`meta.council.consoleMessageId`; found again after a restart, posted again when deleted, edited only when it changes). Its buttons open menus only the clicker sees: `Matches & results`, `Players & teams`, `Settings`, `Maps & election`, `Pause` / `Resume`, `Postpone the start`, `Warnings`, `Log`, `Cancel the tournament`.
 
 **A menu** (`Flow`) is a path of picks in memory, bound to one person and one tournament, valid for 15 minutes and gone after a restart (its buttons then say so); at most 10 per person. Custom ids are `t:<tournamentId>:cf:<token>:<step>:<revision>`; council membership is checked at every step, only offered options are accepted, and only the newest state of the menu. A form must be the first answer to a click, so `modalFor` works from memory; everything is checked when it is sent. Nothing changes before the confirm step.
 
@@ -217,6 +219,24 @@ A decision is one of four kinds (`Execution`):
 
 **Membership.** Each tick compares who has access to the council channel with `meta.council.members` and posts who was added or removed; by whom only if the bot has View Audit Log. Roles are reported as roles.
 
+### The weekly cycle (stage 4)
+Per gamemode, `tournament.weekly` in its config, off by default. Exactly one poll is current (`CycleData.poll`), and it always ends in one of: `decided` (its tournament exists), `skipped`, `off`. `WeeklyCycle.step` runs in every tick after the steps of the tournament and does what is due from what is stored, so a restart needs nothing special:
+- **Open** when there is no current poll and no active weekly: after a final, a cancellation, a skipped week, or when the weekly is switched on. A poll is open for at least 12 hours; if the next close is nearer, it closes a week later.
+- **Decide** after the close (plus `lockDelayMinutes`): the time with the most voters among those still ahead, the earliest where equal. Who left the server does not count. Not enough for `minTeams`: skipped, with a post. While another tournament is active the decision waits, with a post, and the votes are kept.
+- **Create**: the id of the tournament is fixed when the poll opens, so a poll leads to one tournament however often the bot dies. The number is read, the tournament created, then the number used up; a number that is taken already is skipped. So only a weekly that exists uses one.
+- **Council**: closes a poll early (decided 10 minutes later, so that another member can undo it); with too few votes it goes on to its regular end. After the decision the way back is cancelling the tournament; the next poll opens then.
+
+### What the players decide before the start (stage 4)
+Three buttons on the status message open a panel only the player sees. Settings (`settings.extra`, base level, also on the console until the start): `premadeTeams`, `mapVoting`, `mapPoolSize` (5), `councilElection`, `councilSeats` (3). Everything closes at `startAt`, checked under the lock, not by the tick.
+
+**Premade teams** (`teams.ts`, `meta.premade`). A team is a name, a captain and open invitations; membership is `Enrolment.teamId`. Invitations go to members who can see the weekly channel; accepting signs up if there is a place. Limits per player and tournament: 5 teams made, 10 invitations sent, 5 DMs received about invitations; a declined invitation is final for that captain. At the start a team stays together if `teamSize` of its members checked in and have a place; everybody else is drafted.
+- *Places*: with `maxTeams` they go by sign-up order, so a team is no way past the waitlist. When the players do not divide into teams, the last player *without a complete team* is left over (`placesOf`).
+- *Seeding*: all teams are in one list, by the summed rating of their players, premade or drafted. A strong premade team is a high seed and gets no other advantage or handicap. With the random draft the seeds are drawn.
+
+**Maps** (`map_vote.ts`, `meta.mapVote`). One proposal per player, from all maps of the gamemode; votes for any number of proposals. At the start the first `mapPoolSize` by votes (then by age) are frozen in `meta.run.mapPool`; with fewer than 3 the pool of the queue is played. Votes of players who withdrew count, those of removed players and of accounts that left the server do not.
+
+**Election** (`election.ts`, `meta.election`). One vote each, counted at the start among voters and candidates who checked in and are still in the server; a candidate needs a vote of somebody else. `seats.ts` then gives the winners an overwrite (View Channel) on the council channel, which makes them council members like any other. `CycleData.seats` remembers the overwrites of the bot, stored before they are written. They last until the next election that elects somebody; a seat ends earlier when its holder withdraws from the running tournament, leaves the server (looked up every 5 minutes) or is taken out by the council. Whoever has access already is not remembered and never loses it; an overwrite an administrator changed is theirs from then on, one they deleted is not put back for this election.
+
 ### Voice moves
 Setting `autoMoveVoice` (default on; every level, `Settings` on the console). When the voice channels of a match are ready, its players who are in the lounge are moved to their team; who joins the lounge later is moved at once (`voiceStateUpdate`), and the tick catches what was missed. Before the channels are deleted (`onVoiceClosing`, bounded to 15 s) the players in them are moved back. If the encounter goes on at once (best of N, a game started again), the voice channels are kept for the next match and nobody moves; if it does not follow within 60 s they are released.
 
@@ -240,7 +260,7 @@ Only in the `TournamentStore` (`src/tournament/storage`): `MongoTournamentStore`
 - the record: identity, the core `config`, and the cached `status` / `phase` for lists;
 - the event log of the core: `replay(record.config, events)` is the tournament; it is also the audit log. Appends are atomic and conditional on the log length;
 - `meta`: what the Discord layer needs across restarts, opaque to the store, replaced as a whole under an optimistic `metaVersion`;
-- and per gamemode a counter for the weekly number.
+- and per gamemode a counter for the weekly number and one versioned document (`loadGamemodeData` / `saveGamemodeData`): the current poll and the seats of the council.
 
 Only plain JSON crosses that boundary. The guarantees (atomic append, ordering, unique event ids, optimistic meta, uniqueness of ids / active slugs / weekly numbers, the counter, read-your-writes, isolation, fidelity) are listed in `storage/types.ts` and checked by `tests/tournament/storage_contract.ts`.
 
@@ -249,5 +269,7 @@ Service data (phase, deadlines, enrolments, channel and message ids, announcemen
 `record.phase` is a cache of `meta.phase`: every `appendEvents` of the service layer must pass `phase: meta.phase`.
 
 ### Seams for the next stages
-- Stage 4 (weekly cycle, votes, premade teams): `create({ kind: 'weekly', startAt, createdBy })`; "currently enrolled" is `status === 'enrolled'`, "was enrolled" is `everEnrolled`; premade teams set `Enrolment.teamId`, extend `signUpsOf()` and `closeCheckIn`, and are passed to `buildTeams` (`premadeTeams`). Optional score entry is not built (winner only): it would be a second step on the match result feeding `reportGame`'s score.
+- A vote on the team size (not built): the poll carries `teamSize` and `minTeams` from its opening (`Poll`), `decidePoll` counts the players needed from them, and the weekly tournament is created with them. A vote would be a second menu on the poll whose winner replaces `Poll.teamSize` before `decidePoll` runs. To settle first: which of the two votes goes first when a time has enough players for one size only.
+- Optional score entry is not built (winner only): it would be a second step on the match result feeding `reportGame`'s score.
+- Another decision for the players before the start: a pure module like `map_vote.ts` with an optional key in the meta, actions in `PlayerDesk`, a panel in `player_render.ts`, and for the council a `CouncilEffect` with its inverse (audit post and undo follow).
 - Extending the meta: a new optional top-level key needs no version bump (`parseMeta` keeps unknown keys); a change of shape is `v + 1` with a migration in `MIGRATIONS` (`meta.ts`). A tournament whose meta is newer than the bot is left alone (`TOURNAMENT NOT LOADED`).

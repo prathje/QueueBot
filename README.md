@@ -13,6 +13,7 @@ This project runs on Node.js and uses MongoDB for persistent storage. The discor
 - **Voice Channels**: Automatic team voice channel creation
 - **Startup Reset**: Automatically cancels all matches and clears player states on restart
 - **Database**: MongoDB integration for persistent state management
+- **Tournaments**: created by administrators, or every week by a poll; with premade teams, a map vote and an elected council
 
 ## Setup
 
@@ -57,6 +58,34 @@ npm run dev
 - **players.ts**: Player state management service
 - **matchmaking.ts**: Match creation algorithms
 
+## Weekly Tournaments
+
+A gamemode runs a tournament every week when its config (`src/bot.ts`) has a `weekly` block. Everything but `enabled` is optional; these are the defaults:
+
+```ts
+tournament: {
+  weekly: {
+    enabled: true, // off without this
+    timezone: 'Europe/Berlin',
+    pollClose: { weekday: 'monday', time: '20:00' },
+    slots: [ // 1 to 25 start times
+      { weekday: 'friday', time: '19:00' }, // ... 20:00 and 21:00, the same on saturday and sunday
+    ],
+    lockDelayMinutes: 0, // between the close of the poll and the decision
+    minTeams: 4, // fewer players for the best time: no tournament this week
+    autoEnrolVoters: true, // who voted for the winning time is signed up
+    checkInMinutes: 30,
+    nameTemplate: '{mode} Weekly #{number}',
+  },
+  // What players decide before a tournament starts, for weekly and manual ones
+  settings: { extra: { premadeTeams: true, mapVoting: true, mapPoolSize: 5, councilElection: true, councilSeats: 3 } },
+}
+```
+
+The poll is in `<gamemode>-weekly`. When it closes, the tournament is created there and announced in the LFG channel; after the final, or a skipped week, the next poll opens. There are no commands for players: they use the buttons on the poll and on the tournament message (**Enrol**, **Team**, **Maps**, **Council**).
+
+The council (whoever can see `<gamemode>-weekly-council`, and administrators) uses the console in that channel, where every decision can be undone by any member. Commands: `/tournament_create`, `/tournament_cancel`, `/tournament_info`, `/tournament_start_now`, `/tournament_log`, `/tournament_undo`. A manual tournament uses up no weekly number; while it is on, the weekly waits.
+
 ## Discord Bot Permissions
 
 The bot requires the following permissions:
@@ -71,3 +100,5 @@ The bot requires the following permissions:
 - Move Members (Voice; tournament players between the lounge and their match)
 - View Audit Log (optional; names who changed the tournament council)
 - Use Slash Commands
+
+`Manage Roles` is also what lets the bot give elected council members access to the council channel.

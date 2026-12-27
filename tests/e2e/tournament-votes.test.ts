@@ -87,7 +87,8 @@ describe('the maps', () => {
     await start();
     expect(pool()).toEqual(['dm_one', 'dm_two', 'ctf_three']);
     expect(startedPost()).toMatch(/Maps, by vote: dm/);
-    for (const match of liveMatches(world)) expect(JSON.stringify(match.channel.history.map((message) => message.content))).not.toContain('ctf_one');
+    for (const match of liveMatches(world))
+      expect(JSON.stringify(match.channel.history.map((message) => message.content))).not.toContain('ctf_one');
     expect(world.logs.error).toEqual([]);
   });
 

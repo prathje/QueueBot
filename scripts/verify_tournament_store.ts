@@ -19,7 +19,11 @@
  */
 import mongoose, { Connection } from 'mongoose';
 import { MongoTournamentStore } from '../src/tournament/storage/mongo';
-import { TournamentCounterModel, TournamentGamemodeModel, TournamentModel } from '../src/tournament/storage/mongo_models';
+import {
+  TournamentCounterModel,
+  TournamentGamemodeModel,
+  TournamentModel,
+} from '../src/tournament/storage/mongo_models';
 import { T0 } from '../tests/tournament/helpers';
 import {
   AWKWARD_JSON,
