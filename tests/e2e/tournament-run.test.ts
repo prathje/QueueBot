@@ -702,7 +702,8 @@ describe('timeouts in a tournament game', () => {
     expect(penaltyOf(world, lazy).misses).toBe(0);
     expect(isBlocked(world, lazy)).toBe(false);
     const council = contents(councilChannel(world));
-    expect(council).toHaveLength(1);
+    expect(council).toHaveLength(2);
+    expect(council[1]).toContain('has missed 1 of at most 2 ready-ups');
     expect(council[0]).toContain('Ready-up timed out');
     expect(council[0]).toContain(`<@${lazy.id}>`);
     expect(council[0]).toContain('forfeits');
@@ -780,32 +781,33 @@ describe('timeouts in a tournament game', () => {
     state = coreState(activeTournament(world));
     expect(state.encounters[match.encounterId].games[0].result).toMatchObject({ winner: 'B' });
     expect(lastTournament(world).events.find((event) => event.type === 'gameReported')).toMatchObject({
-      actor: 'forced',
+      actor: world.admin().id,
       role: 'council',
       winner: 'B',
     });
   });
 
-  it('keeps a game without a result open after the map time and the grace, tells the council once, and takes a forced result', async () => {
+  it('keeps a game without a result open after the map time and the grace, reminds the council, and takes a forced result', async () => {
     const [match, other] = liveMatches(world);
     await playMatch(world, other, 'red');
     await readyMatch(world, match);
     // Each team claims the win: no majority.
     for (const player of match.red) await player.clickIn(match.channel, 'Red Wins');
     for (const player of match.blue) await player.clickIn(match.channel, 'Blue Wins');
-    await world.advance(24 * MINUTE);
-    expect(contents(councilChannel(world))).toEqual([]);
+    await world.advance(14 * MINUTE);
+    // Only the result of the other match so far.
+    expect(contents(councilChannel(world))).toEqual([expect.stringContaining('wins against')]);
     await world.advance(1 * MINUTE + TICK_MS);
 
     expect(match.doc().state).toBe('in_progress');
     let council = contents(councilChannel(world));
-    expect(council).toHaveLength(1);
-    expect(council[0]).toContain('has no result although its time is up');
-    expect(council[0]).toContain(`<#${match.channel.id}>`);
-    await world.advance(2 * 60 * MINUTE);
-    // Never cancelled by the clock, and the council is not told again.
+    expect(council).toHaveLength(2);
+    expect(council[1]).toContain('has no result although its time is up');
+    expect(council[1]).toContain(`<#${match.channel.id}>`);
+    await world.advance(5 * 60 * MINUTE);
+    // Never cancelled by the clock; the council is reminded six times and then left alone.
     expect(match.doc().state).toBe('in_progress');
-    expect(contents(councilChannel(world))).toHaveLength(1);
+    expect(contents(councilChannel(world))).toHaveLength(8);
 
     const reply = await world.admin().slash('match_force_result', {
       in: weeklyChannel(world),
@@ -821,8 +823,9 @@ describe('timeouts in a tournament game', () => {
       rated: false,
     });
     council = contents(councilChannel(world));
-    expect(council).toHaveLength(2);
-    expect(council[1]).toContain('was set by an administrator');
+    expect(council).toHaveLength(9);
+    expect(council[8]).toContain('was set by an administrator');
+    expect(council[8]).toContain('Votes: Red 2, Blue 2');
   });
 
   it('starts the game again with a new match when an administrator cancels the match', async () => {
@@ -900,7 +903,7 @@ describe('withdrawing while the tournament runs', () => {
     expect(lastTournament(world).record.status).toBe('completed');
   });
 
-  it('with a standby player substitutes them in list order: the match starts again with the new player', async () => {
+  it('with a standby player substitutes them in list order: a match that has not begun starts again with the new player', async () => {
     // Teams of three: fourteen players are four teams and two on standby.
     const players = world.players(...names(14));
     await runTournament(world, players, { options: { team_size: 3, rated: false } });
@@ -910,7 +913,6 @@ describe('withdrawing while the tournament runs', () => {
     const mates = before.teams[0].players.slice(1).map((id) => world.playerById(id));
     const substitute = world.player('p13');
     const match = liveMatchOf(world, quitter);
-    await readyMatch(world, match);
 
     expect(await withdrawFromRun(world, quitter)).toMatch(/A standby player takes your place/);
     await world.advance(MESSAGE_UPDATE_MS);

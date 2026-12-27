@@ -25,6 +25,8 @@ import {
   placeText,
   readyTimeoutMsOf,
   runSettingsOf,
+  canStillBeDecided,
+  gameDurationText,
   shortTournamentName,
   teamNameOf,
   voteTimeoutMsOf,
@@ -35,19 +37,26 @@ import { council, makeConfig, run, started, system } from './helpers';
 const characters = (text: string): number => Array.from(text).length;
 
 describe('run settings', () => {
-  it('are a forfeit on a missed ready-up and 15 minutes of grace unless the tournament says otherwise', () => {
-    expect(DEFAULT_RUN_SETTINGS).toEqual({ onReadyTimeout: 'forfeit', voteGraceMinutes: 15 });
+  it('are a forfeit on a missed ready-up and 5 minutes of grace unless the tournament says otherwise', () => {
+    expect(DEFAULT_RUN_SETTINGS).toEqual({
+      onReadyTimeout: 'forfeit',
+      voteGraceMinutes: 5,
+      suspiciousGameMinutes: 3,
+      maxMissedReadyUps: 2,
+      minCheckinMinutes: 10,
+    });
     expect(runSettingsOf({ extra: {} })).toEqual(DEFAULT_RUN_SETTINGS);
     expect(runSettingsOf({ extra: undefined as any })).toEqual(DEFAULT_RUN_SETTINGS);
     expect(runSettingsOf(DEFAULT_SETTINGS)).toEqual(DEFAULT_RUN_SETTINGS);
   });
 
   it('are read from the extra bag, each on its own', () => {
-    expect(runSettingsOf({ extra: { onReadyTimeout: 'council', voteGraceMinutes: 5 } })).toEqual({
+    expect(runSettingsOf({ extra: { onReadyTimeout: 'council', voteGraceMinutes: 7 } })).toEqual({
+      ...DEFAULT_RUN_SETTINGS,
       onReadyTimeout: 'council',
-      voteGraceMinutes: 5,
+      voteGraceMinutes: 7,
     });
-    expect(runSettingsOf({ extra: { onReadyTimeout: 'council' } }).voteGraceMinutes).toBe(15);
+    expect(runSettingsOf({ extra: { onReadyTimeout: 'council' } }).voteGraceMinutes).toBe(5);
     expect(runSettingsOf({ extra: { voteGraceMinutes: 5 } }).onReadyTimeout).toBe('forfeit');
   });
 
@@ -56,9 +65,9 @@ describe('run settings', () => {
   });
 
   it.each([-1, Number.NaN, Number.POSITIVE_INFINITY, 24 * 60 + 1, '5', null])(
-    'fall back to 15 minutes for the grace %p',
+    'fall back to 5 minutes for the grace %p',
     (voteGraceMinutes) => {
-      expect(runSettingsOf({ extra: { voteGraceMinutes } }).voteGraceMinutes).toBe(15);
+      expect(runSettingsOf({ extra: { voteGraceMinutes } }).voteGraceMinutes).toBe(5);
     },
   );
 
@@ -67,9 +76,47 @@ describe('run settings', () => {
   });
 });
 
+describe('the settings of the council rules', () => {
+  it('are read from the extra bag', () => {
+    const extra = { suspiciousGameMinutes: 0, maxMissedReadyUps: 1, minCheckinMinutes: 0 };
+    expect(runSettingsOf({ extra })).toEqual({ ...DEFAULT_RUN_SETTINGS, ...extra });
+  });
+
+  it.each([null, '4', -1, NaN, 1.5, 0])('a team is never out after %p missed ready-ups: the default holds', (value) => {
+    expect(runSettingsOf({ extra: { maxMissedReadyUps: value } }).maxMissedReadyUps).toBe(2);
+  });
+
+  it.each([null, '4', -1, NaN, 1441])('%p minutes are not accepted for the other two', (value) => {
+    expect(runSettingsOf({ extra: { suspiciousGameMinutes: value, minCheckinMinutes: value } })).toEqual(
+      DEFAULT_RUN_SETTINGS,
+    );
+  });
+});
+
+describe('whether the votes can still decide a game', () => {
+  const four = ['a', 'b', 'c', 'd'];
+  it('is counted over everybody who started it; who left has only the vote they cast', () => {
+    expect(canStillBeDecided({ team1: [], team2: [] }, four, [])).toBe(true);
+    expect(canStillBeDecided({ team1: [], team2: [] }, four, ['a'])).toBe(true);
+    expect(canStillBeDecided({ team1: [], team2: [] }, four, ['a', 'b'])).toBe(false);
+    expect(canStillBeDecided({ team1: ['a'], team2: [] }, four, ['a', 'b'])).toBe(true);
+    expect(canStillBeDecided({ team1: [], team2: [] }, ['a', 'b'], ['a'])).toBe(false);
+    expect(canStillBeDecided({ team1: [], team2: ['a'] }, ['a', 'b'], ['a'])).toBe(true);
+  });
+});
+
+describe('gameDurationText', () => {
+  it.each([
+    [0, '0 s'],
+    [59_400, '59 s'],
+    [60_000, '1 min 0 s'],
+    [432_000, '7 min 12 s'],
+  ])('%p ms are %p', (ms, text) => expect(gameDurationText(ms)).toBe(text));
+});
+
 describe('timeouts of a game', () => {
   it('waits for a result for the map time limit plus the grace', () => {
-    expect(voteTimeoutMsOf({ ...DEFAULT_SETTINGS, mapTimeLimitMinutes: 10 })).toBe(25 * 60_000);
+    expect(voteTimeoutMsOf({ ...DEFAULT_SETTINGS, mapTimeLimitMinutes: 10 })).toBe(15 * 60_000);
     expect(voteTimeoutMsOf({ ...DEFAULT_SETTINGS, mapTimeLimitMinutes: 10, extra: { voteGraceMinutes: 2.5 } })).toBe(
       12.5 * 60_000,
     );
@@ -118,6 +165,7 @@ describe('closeCheckIn', () => {
       admitted: ['a', 'c', 'd', 'e'],
       standby: ['f'],
       dropped: ['b', 'g'],
+      gone: [],
       teamCount: 2,
       canStart: true,
     });
@@ -143,6 +191,7 @@ describe('closeCheckIn', () => {
       admitted: ['a', 'b'],
       standby: [],
       dropped: [],
+      gone: [],
       teamCount: 1,
       canStart: true,
     });
@@ -169,6 +218,7 @@ describe('closeCheckIn', () => {
       admitted: ['a', 'c', 'd'],
       standby: [],
       dropped: ['b'],
+      gone: [],
       teamCount: 3,
       canStart: true,
     });
@@ -179,6 +229,7 @@ describe('closeCheckIn', () => {
       admitted: [],
       standby: [],
       dropped: [],
+      gone: [],
       teamCount: 0,
       canStart: false,
     });

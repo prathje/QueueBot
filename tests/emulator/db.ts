@@ -12,7 +12,7 @@
  * Supported, because src/ uses it:
  *   new Model(doc), doc.save(), doc.toObject()
  *   Model.findOne / find (awaitable, with .sort() .limit() .lean() .exec()), exists, countDocuments
- *   Model.updateOne / updateMany (plain fields or $set, dotted paths), insertMany, deleteOne / deleteMany
+ *   Model.updateOne / updateMany (plain fields, $set with dotted paths, $unset), insertMany, deleteOne / deleteMany
  *   Model.aggregate with $match, $sort, $limit, $unwind, $group ($first, $sum), $project (1, '$ref', $cond/$eq)
  *   Model.createIndexes
  *   filters: equality (on an array field: contains), $in, $nin, $ne, $gt(e), $lt(e), $exists, $or, $and, dotted paths
@@ -301,14 +301,20 @@ class Collection {
   /** Applies an update the way mongoose sends it: plain fields are a $set, unknown paths are dropped. */
   update(doc: Doc, update: Doc): void {
     const changes: Doc = {};
+    const removed: string[] = [];
     for (const [key, value] of Object.entries(update)) {
       if (key === '$set') Object.assign(changes, value);
+      else if (key === '$unset') removed.push(...Object.keys(value));
       else if (key.startsWith('$')) throw new NotEmulatedError(`update operator ${key}`);
       else changes[key] = value;
     }
 
     const merged = clone(doc);
     for (const [path, value] of Object.entries(changes)) setPath(merged, path, clone(value));
+    for (const path of removed) {
+      if (path.includes('.')) throw new NotEmulatedError(`$unset of a nested path (${path})`);
+      delete merged[path];
+    }
     const next: Doc = { ...this.hydrate(merged, false), _id: doc._id };
     if (this.timestamps) {
       next.createdAt = doc.createdAt;

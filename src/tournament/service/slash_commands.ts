@@ -1,6 +1,6 @@
 /** The slash commands of the tournament layer. They are deployed with the others (src/commands/index.ts). */
 import { PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
-import { MAX_CHECKIN_MINUTES, MAX_NAME_LENGTH, MAX_TEAM_SIZE } from './limits';
+import { MAX_CHECKIN_MINUTES, MAX_NAME_LENGTH, MAX_TEAM_SIZE, MAX_START_NOW_MINUTES } from './limits';
 import { START_FORMAT } from './time';
 
 const gamemodeOption = (option: import('discord.js').SlashCommandStringOption) =>
@@ -72,7 +72,7 @@ export const tournamentCommands = [
         .setName('minutes')
         .setDescription('Minutes from now until the start (default: 5)')
         .setMinValue(1)
-        .setMaxValue(24 * 60)
+        .setMaxValue(MAX_START_NOW_MINUTES)
         .setRequired(false),
     )
     .addStringOption(gamemodeOption)

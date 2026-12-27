@@ -50,9 +50,16 @@ export interface LiveMatch {
     outcome?: 'completed' | 'cancelled' | null;
     winningTeam?: 1 | 2 | null;
     resultSource?: 'votes' | 'forced' | null;
+    forcedBy?: string | null;
+    votes: { team1: string[]; team2: string[] };
+    /** When everybody was ready and the map was known; null before. */
+    startedAt: Date | null;
   };
   forceCancel(reason?: string): Promise<void>;
   setExtraAccess(extra: readonly MatchExtraAccess[]): Promise<boolean>;
+  /** A player left while the game goes on: a vote they cast stands, they cast no other. Only while it is played. */
+  retirePlayer(playerId: string): boolean;
+  getRetiredPlayers(): string[];
 }
 
 /** A stored result of a tournament game (a MatchResult with a tournament context). */
@@ -62,7 +69,12 @@ export interface StoredGameResult {
   gameNumber: number;
   winningTeam: 1 | 2;
   resultSource: 'votes' | 'forced';
+  /** Discord id of who forced it. */
+  forcedBy?: string;
 }
+
+/** What becomes of a stored result: it counts for the tournament (and the ratings, if those are on), or not at all. */
+export type ResultVerdict = { accepted: true; rated: boolean } | { accepted: false; reason: string };
 
 export interface TournamentPorts {
   /**
@@ -79,8 +91,19 @@ export interface TournamentPorts {
   syncQueueBlock(tournament: { id: string; name: string }, playerIds: readonly string[]): Promise<void>;
   /** Rating ordinal of each player in this gamemode; a player without a rating is left out. */
   ratingOrdinals(playerIds: readonly string[]): Promise<Map<string, number>>;
-  /** The results of this tournament's games that are stored, oldest first. Used to recover after a crash. */
+  /**
+   * The stored results of this tournament's games that were not settled yet, oldest first. Used to recover after a
+   * crash. A result that was accepted or refused once is never in here again, whatever happens to the log later.
+   */
   storedResults(tournamentId: string): Promise<StoredGameResult[]>;
+  /**
+   * Says what becomes of the stored result of a match. Until then it is stored as unrated; accepted, it is rated (and
+   * posted to the results webhook) in the background, refused it is marked and never offered again. Does nothing for
+   * a result that is not stored or already settled. Rejects when that could not be stored: ask again.
+   */
+  settleResult(matchId: string, verdict: ResultVerdict): Promise<void>;
+  /** Resolves when the background work of settled results (the ratings) is done. */
+  drain(): Promise<void>;
   /** The gamemode's results channel, null when it has none. */
   resultsChannel(): TextChannel | null;
 }

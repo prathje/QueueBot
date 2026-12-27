@@ -66,14 +66,14 @@ describe('slash command definitions', () => {
     expect(definition(name).options ?? []).toEqual([]);
   });
 
-  test('tournament_start_now takes an optional number of minutes (1 to a day) and an optional gamemode', () => {
+  test('tournament_start_now takes an optional number of minutes (1 to 120) and an optional gamemode', () => {
     const options = definition('tournament_start_now').options as any[];
 
     expect(options.map((option) => [option.name, option.type, option.required ?? false])).toEqual([
       ['minutes', ApplicationCommandOptionType.Integer, false],
       ['gamemode', ApplicationCommandOptionType.String, false],
     ]);
-    expect(options[0]).toMatchObject({ min_value: 1, max_value: 24 * 60 });
+    expect(options[0]).toMatchObject({ min_value: 1, max_value: 120 });
   });
 
   test('queue_unban takes one required user option "user"', () => {

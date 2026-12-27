@@ -67,8 +67,8 @@ import {
 const NOT_IN_MATCH = 'You are not in this match!';
 const VOTING_OVER = 'Voting is no longer available for this match!';
 const NOT_ADMIN = 'You need to be an administrator to use this command.';
-/** Map time limit (10 minutes) plus the grace (15 minutes): then the council hears about a game without a result. */
-const VOTE_TIMEOUT_MS = 25 * MINUTE;
+/** Map time limit (10 minutes) plus the grace (5 minutes): then the council hears about a game without a result. */
+const VOTE_TIMEOUT_MS = 15 * MINUTE;
 
 const names = (count: number, prefix = 'p'): string[] =>
   Array.from({ length: count }, (_, index) => `${prefix}${index + 1}`);
@@ -417,7 +417,7 @@ describe('both teams claim the win', () => {
 
     expect(reply.content).toContain('the result has been set');
     expect(reportsOf(match)).toHaveLength(1);
-    expect(reportsOf(match)[0]).toMatchObject({ winner: 'B', actor: 'forced' });
+    expect(reportsOf(match)[0]).toMatchObject({ winner: 'B', actor: world.admin().id });
     expect(world.results({ matchId: match.id })).toMatchObject([{ winningTeam: 2, resultSource: 'forced' }]);
     expect(council('was set by an administrator')).toHaveLength(1);
     await expectPlayableToTheEnd();

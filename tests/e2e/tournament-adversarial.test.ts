@@ -919,9 +919,8 @@ describe('a store that fails or is slow', () => {
 
     await world.boot({
       prepareTournamentStore: (store) => {
-        // Both gamemodes ask at startup.
-        store.failNext('findActiveByGamemode');
-        store.failNext('findActiveByGamemode');
+        // Both gamemodes ask at startup: three times each for the queue block, and once in the first tick.
+        for (let i = 0; i < 8; i++) store.failNext('findActiveByGamemode');
       },
     });
     expect(service(world).getActive()).toBeNull();

@@ -347,6 +347,33 @@ export async function fetchMember(
   }
 }
 
+/** Discord: no member with this user id in the guild. */
+const UNKNOWN_MEMBER = 10007;
+
+/**
+ * The member as Discord knows it right now; 'gone' only when Discord says that there is no such member. 'unknown'
+ * when it could not say (a timeout, an outage): nothing may be concluded from that.
+ */
+export async function lookUpMember(guild: Guild, userId: string): Promise<GuildMember | 'gone' | 'unknown'> {
+  try {
+    return await guild.members.fetch({ user: userId, force: true });
+  } catch (error) {
+    if ((error as { code?: unknown } | null)?.code === UNKNOWN_MEMBER) return 'gone';
+    console.error(`Could not look up member ${userId}:`, error);
+    return 'unknown';
+  }
+}
+
+/** Discord: at most this many channels in a category. */
+const MAX_CHANNELS_PER_CATEGORY = 50;
+/** A match has a text channel and two voice channels. */
+const CHANNELS_PER_MATCH = 3;
+
+/** Whether the channels of one more match fit into the category. */
+export const hasRoomForMatch = (guild: Guild, categoryId: string): boolean =>
+  guild.channels.cache.filter((channel) => channel.parentId === categoryId).size + CHANNELS_PER_MATCH <=
+  MAX_CHANNELS_PER_CATEGORY;
+
 /**
  * Creates the temporary category for the match channels of one tournament, below the guild's root. Everyone can
  * see it (spectators read along); the match channels inside set their own permissions.

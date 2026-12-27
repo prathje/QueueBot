@@ -1,4 +1,5 @@
 import {
+  ButtonInteraction,
   Client,
   GatewayIntentBits,
   Guild,
@@ -25,7 +26,9 @@ import { normaliseMatchIdInput } from './utils';
 import { adminAlerts } from './services/admin_alerts';
 import { MAP_SELECTION_MODES, MapSelectionMode } from './services/map_selection';
 import { InMemoryTournamentStore, TournamentStore } from './tournament/storage';
-import { TournamentManager } from './tournament/service/manager';
+import { isTournamentButton, TournamentManager } from './tournament/service/manager';
+import { TEXT } from './tournament/service/render';
+import { RestoredBlock, restoreQueueBlocks } from './tournament/service/restore_block';
 import type { TournamentImageRenderer } from './tournament/service/images';
 import { TOURNAMENT_COMMAND_NAMES } from './tournament/service/slash_commands';
 
@@ -215,6 +218,10 @@ export class QueueBot {
   private gamemodes: Map<string, Gamemode> = new Map();
   /** The tournament layer; null until it is up, and when it could not be brought up. */
   private tournaments: TournamentManager | null = null;
+  /** 'starting' until the tournament layer is up (then it answers its buttons itself) or has failed to come up. */
+  private tournamentLayer: 'starting' | 'up' | 'unavailable' = 'starting';
+  /** The queue blocks that were put back at the start, see restoreTournamentBlocks. */
+  private restoredBlocks: RestoredBlock[] = [];
   /** Per gamemode: what its tournaments use from the queue side, and the live tournament matches. */
   private readonly tournamentBridges = new Map<string, TournamentBridge>();
   private tournamentStore: TournamentStore | null;
@@ -277,6 +284,10 @@ export class QueueBot {
     });
 
     this.client.on('interactionCreate', async (interaction) => {
+      if (interaction.isButton() && isTournamentButton(interaction.customId) && this.tournamentLayer !== 'up') {
+        await this.answerWithoutTournaments(interaction);
+        return;
+      }
       if (!interaction.isChatInputCommand()) return;
       await this.handleSlashCommand(interaction);
     });
@@ -330,6 +341,8 @@ export class QueueBot {
       // Reset all matches and players on startup
       await StartupResetService.performStartupReset(this.guild);
 
+      // Before the queues accept joins.
+      await this.restoreTournamentBlocks();
       await this.initializeGamemodes();
       await this.initializeTournaments();
       this.resolveInitialized();
@@ -363,26 +376,11 @@ export class QueueBot {
    */
   private async initializeTournaments(): Promise<void> {
     try {
-      if (!this.tournamentStore) {
-        if (this.ownsProcess) {
-          // Loaded here and not at the top: an embedded bot never touches mongoose.
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          const { MongoTournamentStore } =
-            require('./tournament/storage/mongo') as typeof import('./tournament/storage/mongo');
-          const store = new MongoTournamentStore();
-          // Builds the unique indexes the store's guarantees rest on.
-          await store.init();
-          this.tournamentStore = store;
-        } else {
-          console.log('No tournament store was given: tournaments are kept in memory only');
-          this.tournamentStore = new InMemoryTournamentStore();
-        }
-      }
-
+      const store = await this.openTournamentStore();
       const manager = new TournamentManager({
         client: this.client,
         guild: this.guild!,
-        store: this.tournamentStore,
+        store,
         images: this.tournamentImages,
       });
       await manager.initialize(
@@ -396,11 +394,68 @@ export class QueueBot {
           })),
       );
       this.tournaments = manager;
+      this.tournamentLayer = 'up';
       console.log('Tournament layer initialized');
     } catch (error) {
       console.error('Error initializing the tournament layer, the bot runs without tournaments:', error);
       adminAlerts.alert('TOURNAMENTS UNAVAILABLE: the tournament layer could not be started', error);
+      this.tournamentLayer = 'unavailable';
     }
+    // Nobody would ever lift the block of a tournament that is not looked after.
+    for (const { tournamentId, gamemodeId } of this.restoredBlocks) {
+      if (!this.tournaments?.getService(gamemodeId)) {
+        PlayerService.getInstance().clearTournamentBlocksOf(tournamentId);
+      }
+    }
+  }
+
+  private async openTournamentStore(): Promise<TournamentStore> {
+    if (this.tournamentStore) return this.tournamentStore;
+    if (!this.ownsProcess) {
+      console.log('No tournament store was given: tournaments are kept in memory only');
+      return (this.tournamentStore = new InMemoryTournamentStore());
+    }
+    // Loaded here and not at the top: an embedded bot never touches mongoose.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { MongoTournamentStore } =
+      require('./tournament/storage/mongo') as typeof import('./tournament/storage/mongo');
+    const store = new MongoTournamentStore();
+    // Builds the unique indexes the store's guarantees rest on.
+    await store.init();
+    return (this.tournamentStore = store);
+  }
+
+  /**
+   * Keeps the players of the tournaments that are being played out of the queues from the first moment on: the
+   * queues come up before the tournament layer does. Never throws, the queues do not depend on tournaments.
+   */
+  private async restoreTournamentBlocks(): Promise<void> {
+    const failed = (what: string, error: unknown): void => {
+      console.error(`Could not restore the queue block of ${what}:`, error);
+      adminAlerts.alert(`TOURNAMENT PLAYERS NOT BLOCKED from the queues yet (${what})`, error);
+    };
+    try {
+      this.restoredBlocks = await restoreQueueBlocks(
+        await this.openTournamentStore(),
+        this.gamemodeConfigs.map((gamemode) => gamemode.id),
+        (playerIds, block) => PlayerService.getInstance().setTournamentBlock(playerIds, block),
+        (gamemodeId, error) => failed(`gamemode ${gamemodeId}`, error),
+      );
+    } catch (error) {
+      failed('the tournaments', error);
+    }
+  }
+
+  private async answerWithoutTournaments(interaction: ButtonInteraction): Promise<void> {
+    try {
+      await interaction.reply({ content: this.withoutTournamentsText(), flags: MessageFlags.Ephemeral });
+    } catch (error) {
+      console.error('Could not answer a tournament button:', error);
+    }
+  }
+
+  private withoutTournamentsText(): string {
+    return this.tournamentLayer === 'starting' ? TEXT.startingUp : 'Tournaments are not available right now.';
   }
 
   /** What a tournament of this gamemode uses from the queue side of the bot (matches, queue block, ratings). */
@@ -474,7 +529,7 @@ export class QueueBot {
 
       if (TOURNAMENT_COMMAND_NAMES.has(commandName)) {
         if (!this.tournaments) {
-          await interaction.reply({ content: 'Tournaments are not available right now.', ephemeral: true });
+          await interaction.reply({ content: this.withoutTournamentsText(), ephemeral: true });
           return;
         }
         await this.tournaments.handleCommand(interaction);
@@ -697,7 +752,7 @@ export class QueueBot {
         `/match_force_result by ${interaction.user.id}: match ${handler.getId()}, team ${winningTeam}` +
           (reason ? `, reason: ${reason}` : ''),
       );
-      const forced = await handler.forceResult(winningTeam, reason);
+      const forced = await handler.forceResult(winningTeam, reason, interaction.user.id);
       await interaction.editReply({
         content: forced
           ? `${label}: the result has been set, **${getTeamName(winningTeam)}** wins. The players were told in ` +
@@ -716,7 +771,11 @@ export class QueueBot {
     await interaction.editReply({
       content:
         outcome === 'cancelled'
-          ? `${label} has been cancelled and closed. Its players can queue again right away.`
+          ? `${label} has been cancelled and closed. ` +
+            (handler.getMatch().tournamentId
+              ? 'If the game still has to be played, the tournament starts it again with a new match in a moment; ' +
+                'its players stay out of the queues until the tournament is over for them.'
+              : 'Its players can queue again right away.')
           : `${label} was already over (${outcome ?? 'closed'}); it has only been closed.`,
     });
   }

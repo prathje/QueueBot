@@ -13,7 +13,7 @@ import type { TournamentRecord } from '../storage/types';
 import type { SettingsLevels, TournamentSettings, TournamentState } from '../types';
 import { CapacityRules, Enrolment, MAX_SIGN_UPS, RosterView, viewRoster } from './enrolment';
 import type { ServiceMeta, ServicePhase } from './meta';
-import { closeCheckIn } from './running';
+import { closeCheckIn, standbyInUse } from './running';
 import { discordTime, discordTimeWithRelative } from './time';
 
 /** `t:<tournamentId>:<action>[:<arg>]`, the custom id of every tournament button. */
@@ -414,7 +414,7 @@ function renderRunStatus(
       live.push(`${name(encounter.teamA)} v ${name(encounter.teamB)}: <#${channelId}>`);
     }
     if (live.length > 0) embed.addFields({ name: 'Matches', value: clipLines(live, 'match') });
-    if (state.standby.length > 0) {
+    if (state.standby.length > 0 && standbyInUse(state)) {
       embed.addFields({
         name: `Standby (${state.standby.length})`,
         value: clipLines(state.standby.map(mention), 'player'),
@@ -458,6 +458,9 @@ export function nextActionText(state: TournamentState, playerId: string, now: nu
     case 'notEnrolled':
       return 'You are not playing in this tournament.';
     case 'standby':
+      if (!standbyInUse(state)) {
+        return 'You were on standby. Only the final is left, and nobody is replaced in it: you can join queues again.';
+      }
       return (
         `You are on standby (place ${state.standby.indexOf(playerId) + 1}): if a player drops out, you take the ` +
         'place and get a DM. Stay around!'
@@ -538,11 +541,22 @@ export function checkinAnnouncement(record: TournamentRecord, meta: ServiceMeta,
   return lines.join('\n');
 }
 
+/** The bot was down during check-in, so the start was moved: for the weekly channel and the LFG channel, no pings. */
+export function postponedAnnouncement(record: TournamentRecord, meta: ServiceMeta, where: 'weekly' | 'lfg'): string {
+  return (
+    `⏰ **${inlineName(record.name, 100)} starts later**: ${discordTimeWithRelative(meta.startAt)}. The bot was not ` +
+    'available during check-in, so everybody gets more time for it. Check-in is open: press **Check in** ' +
+    `${where === 'lfg' ? `in ${channelLink(meta.channels.weeklyChannelId)}` : 'on the tournament message'}. Who has ` +
+    'checked in already stays checked in.'
+  );
+}
+
 /** The post at the start of the play: the teams as they were drafted, the standby players and who was dropped. */
 export function startedAnnouncement(
   record: TournamentRecord,
   state: TournamentState,
   dropped: readonly string[],
+  gone: readonly string[] = [],
 ): string {
   const lines = [`▶️ **${inlineName(record.name, 100)} has started** with ${plural(state.teams.length, 'team')}:`];
   for (const team of [...state.teams].sort((a, b) => a.seed - b.seed)) {
@@ -553,6 +567,7 @@ export function startedAnnouncement(
   }
   if (state.standby.length > 0) lines.push(`Standby: ${state.standby.map(mention).join(' ')}`);
   if (dropped.length > 0) lines.push(`Not checked in (out): ${dropped.map(mention).join(' ')}`);
+  if (gone.length > 0) lines.push(`Left the server (out): ${gone.map(mention).join(' ')}`);
   const plan = state.layout?.plan;
   if (plan) lines.push(formatLayoutPreview(plan, state.teams.length));
   const text = lines.join('\n');
@@ -585,6 +600,8 @@ export function waitlistText(position: number | null, view: RosterView): string 
 
 export const TEXT = {
   notMember: 'You have to be a member of this server to take part in a tournament.',
+  /** During the first moments after a restart of the bot. */
+  startingUp: '⏳ The bot is starting up, try again in a moment.',
   malformed: 'This button does not belong to a tournament the bot knows.',
   unknownTournament: 'This tournament does not exist (any more).',
   unknownAction: 'The bot does not know this button. It may be from an older version of this message.',
@@ -622,6 +639,11 @@ export const TEXT = {
     `🟡 Check-in is open for **${inlineName(name, 100)}** (start ${discordTimeWithRelative(start)}). ` +
     `Press **Check in** in <#${weeklyChannelId}> to confirm that you are there: who has not checked in at the ` +
     'start is out.',
+  /** An administrator moved the start (or the bot did, because it had been down). */
+  startMovedDm: (name: string, start: number, weeklyChannelId: string, why: string): string =>
+    `⏰ **${inlineName(name, 100)}** now starts ${discordTimeWithRelative(start)}${why}. Check-in is open: press ` +
+    `**Check in** in <#${weeklyChannelId}>, who has not checked in at the start is out. If you have checked in ` +
+    'already, you do not have to do it again.',
   checkedIn: (name: string): string =>
     `✅ You are checked in for **${inlineName(name, 100)}**. Be there at the start; the teams are drafted then.`,
   alreadyCheckedIn: (name: string): string => `You are already checked in for **${inlineName(name, 100)}**.`,
@@ -638,10 +660,15 @@ export const TEXT = {
   notParticipant: 'You are not playing in this tournament.',
   withdrawConfirm: (name: string): string =>
     `Do you really want to **withdraw from ${inlineName(name, 100)}**? You cannot come back. If no standby ` +
-    'player can take your place, **your team is out** and forfeits its match.',
+    'player can take your place, **your team is out** and forfeits its match. In the final nobody is replaced. A ' +
+    'game that is being played goes on: a vote you have cast counts, but you cannot vote any more.',
   droppedStandby: (name: string): string => `You are off the standby list of **${inlineName(name, 100)}**.`,
-  droppedSubstituted: (name: string): string =>
-    `You have withdrawn from **${inlineName(name, 100)}**. A standby player takes your place. You can join queues again.`,
+  droppedSubstituted: (name: string, gameGoesOn: boolean): string =>
+    `You have withdrawn from **${inlineName(name, 100)}**. ` +
+    (gameGoesOn
+      ? 'The game that is being played goes on without a vote from you (one you have cast counts); a standby player ' +
+        'takes your place from the next game on. You can join queues again when this game is over.'
+      : 'A standby player takes your place. You can join queues again.'),
   droppedTeamOut: (name: string): string =>
     `You have withdrawn from **${inlineName(name, 100)}**. There was no standby player, so your team is out. ` +
     'You can join queues again.',
@@ -652,13 +679,15 @@ export const TEXT = {
     '. You get the link to each of your matches by DM; until the tournament is over for you, you cannot join queues.',
   standbyDm: (name: string, place: number): string =>
     `▶️ **${inlineName(name, 100)}** has started. You are on **standby** (place ${place}): the checked-in players ` +
-    'did not fill another team. If somebody drops out you take the place and get a DM. Until then you cannot join queues; ' +
+    'did not fill another team. If somebody drops out you take the place and get a DM. Until only the final is left ' +
+    'you cannot join queues; ' +
     'press Withdraw on the tournament message if you do not want to wait.',
   droppedNoCheckinDm: (name: string): string =>
     `**${inlineName(name, 100)}** has started without you: you did not check in.`,
-  substitutedInDm: (name: string, teamName: string): string =>
+  substitutedInDm: (name: string, teamName: string, gameGoesOn: boolean): string =>
     `🔁 A player of **${inlineName(teamName, 60)}** dropped out of **${inlineName(name, 100)}**: you take the ` +
-    'place. You get the link to your match by DM.',
+    `place${gameGoesOn ? ' from their next game on (the one being played ends without you)' : ''}. You get the link ` +
+    'to your match by DM.',
   teamOutDm: (name: string, teamName: string): string =>
     `Your team **${inlineName(teamName, 60)}** is out of **${inlineName(name, 100)}**: a player withdrew and there ` +
     'was no standby player. You can join queues again.',

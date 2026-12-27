@@ -612,22 +612,28 @@ describe('restart', () => {
       expect(world.logs.error).toEqual([]);
     });
 
-    it('also when the bot was down from before check-in until after the start: nobody could check in, it is cancelled', async () => {
+    it('also when the bot was down from before check-in until after the start: nobody checks in after two postponements, it is cancelled', async () => {
       const message = statusMessage(world);
-      await world.killBot();
-      await advanceTo(world, SOON_AT + HOUR);
-
-      await world.boot();
+      for (let round = 0; round < 3; round++) {
+        await world.killBot();
+        await advanceTo(world, activeTournament(world).meta.startAt + HOUR);
+        await world.boot();
+      }
       await world.advance(MESSAGE_UPDATE_MS);
 
       expect(storedTournaments(world)[0]).toMatchObject({
         record: { status: 'cancelled', phase: 'cancelled' },
         meta: { phase: 'cancelled', cancellation: { by: 'system', reason: tooFew('0 teams') } },
       });
-      // Only the cancellation is posted: no call to check in for a tournament that is over.
+      // The two new times and the cancellation are posted: no call to check in for a tournament that is over.
       const post = `🚫 **Test Cup has been cancelled.** Reason: ${tooFewPosted('0 teams')}`;
-      expect(weeklyChannel(world).history.map((entry) => entry.content)).toEqual(['', post]);
-      expect(dmTexts(world.player('alice')).join('\n')).not.toContain('Check-in is open');
+      const posts = weeklyChannel(world).history.map((entry) => entry.content);
+      expect(posts).toEqual([
+        '',
+        expect.stringContaining('starts later'),
+        expect.stringContaining('starts later'),
+        post,
+      ]);
       expect(dmTexts(world.player('alice')).at(-1)).toContain('has been cancelled');
       expect(message.buttons).toEqual([]);
     });

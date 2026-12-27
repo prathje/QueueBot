@@ -9,12 +9,23 @@
 import { Client, Guild, TextChannel } from 'discord.js';
 import { ordinal } from 'openskill';
 import { MatchResult } from '../models/MatchResult';
-import type { LiveMatch, StoredGameResult, TournamentMatchSpec, TournamentPorts } from '../tournament/service/ports';
+import type {
+  LiveMatch,
+  ResultVerdict,
+  StoredGameResult,
+  TournamentMatchSpec,
+  TournamentPorts,
+} from '../tournament/service/ports';
+import { withTimeout } from '../tournament/service/timeout';
 import { IMatch, IMatchResult, MatchState, tournamentQueueId } from '../types';
 import { alertAdmins } from './admin_alerts';
 import { MatchHandler, MatchMapSelectionOptions } from './match_handler';
 import { PlayerService } from './players';
 import type { RatingService } from './rating';
+import { postMatchResultToWebhook } from './results_webhook';
+
+/** The rating update of one result may take this long before the next one is started. */
+const RATING_TIMEOUT_MS = 30 * 1000;
 
 export interface TournamentBridgeOptions {
   client: Client;
@@ -31,6 +42,8 @@ export class TournamentBridge implements TournamentPorts {
   private readonly playerService = PlayerService.getInstance();
   /** The tournament matches of this gamemode that are not closed yet, by match id. */
   private readonly live = new Map<string, MatchHandler>();
+  /** The rating updates of accepted results, one after the other. Never rejects. */
+  private background: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: TournamentBridgeOptions) {}
 
@@ -65,6 +78,15 @@ export class TournamentBridge implements TournamentPorts {
       gameNumber: spec.gameNumber,
     };
 
+    // What the match reports while it is being set up is passed on once it is, and dropped when it never is: the
+    // caller hears of a match that could not be created from the rejection, and only from that.
+    let created = false;
+    const early: Array<() => void> = [];
+    const report = (call: () => void): void => {
+      if (created) call();
+      else early.push(call);
+    };
+
     let handler: MatchHandler | null = null;
     try {
       // Everybody is known to the player service (a tournament player may never have joined a queue).
@@ -91,12 +113,15 @@ export class TournamentBridge implements TournamentPorts {
         onPlayersJoinQueue: null,
         onMatchClose: (matchId) => {
           this.live.delete(matchId);
-          spec.onClose();
+          report(() => spec.onClose());
         },
-        onMatchResult: this.options.onMatchResult,
+        // Whether the result counts is for the tournament to say: settleResult rates it.
+        resultNeedsAcceptance: true,
         // No queue penalty ever follows from a tournament match: the event only goes to the tournament.
-        onMatchEnd: (event) => spec.onEnd(event),
-        onStalled: (event) => spec.onStalled(event),
+        onMatchEnd: (event) => report(() => spec.onEnd(event)),
+        onStalled: (event) => report(() => spec.onStalled(event)),
+        // The tournament tells its players itself, once, when the match is there.
+        notifyPlayers: false,
         display: {
           title: spec.title,
           textChannelName: spec.textChannelName,
@@ -118,13 +143,14 @@ export class TournamentBridge implements TournamentPorts {
       });
       this.live.set(match.id, handler);
       await handler.initialize();
+      created = true;
+      for (const call of early) call();
       return handler;
     } catch (error) {
       console.error(
         `TOURNAMENT MATCH CREATION FAILED: match ${match.id} (${spec.title}) could not be set up, rolling it back:`,
         error,
       );
-      alertAdmins(`TOURNAMENT MATCH CREATION FAILED: ${spec.title} could not be set up; it is tried again`, error);
       this.live.delete(match.id);
       if (handler) {
         try {
@@ -197,7 +223,10 @@ export class TournamentBridge implements TournamentPorts {
   }
 
   async storedResults(tournamentId: string): Promise<StoredGameResult[]> {
-    const results = await MatchResult.find({ tournamentId }).sort({ completedAt: 1 });
+    const results = await MatchResult.find({
+      tournamentId,
+      acceptance: { $nin: ['accepted', 'refused'] },
+    }).sort({ completedAt: 1 });
     const stored: StoredGameResult[] = [];
     for (const result of results) {
       if (!result.encounterId || typeof result.gameNumber !== 'number') continue;
@@ -208,9 +237,51 @@ export class TournamentBridge implements TournamentPorts {
         gameNumber: result.gameNumber,
         winningTeam: result.winningTeam,
         resultSource: result.resultSource === 'forced' ? 'forced' : 'votes',
+        ...(result.forcedBy ? { forcedBy: result.forcedBy } : {}),
       });
     }
     return stored;
+  }
+
+  /**
+   * See TournamentPorts. The mark is stored before the ratings are touched: should the bot die in between, the result
+   * is an ordinary rated one, and the ratings are computed again from the results at the next start.
+   */
+  async settleResult(matchId: string, verdict: ResultVerdict): Promise<void> {
+    const stored = await MatchResult.findOne({ matchId });
+    if (!stored || stored.acceptance === 'accepted' || stored.acceptance === 'refused') return;
+    if (!verdict.accepted) {
+      await MatchResult.updateOne(
+        { matchId },
+        { $set: { acceptance: 'refused', refusedReason: verdict.reason.slice(0, 500), rated: false } },
+      );
+      console.log(`Result of tournament match ${matchId} refused, it is not rated: ${verdict.reason}`);
+      return;
+    }
+    await MatchResult.updateOne(
+      { matchId },
+      { $set: { acceptance: 'accepted' }, ...(verdict.rated ? { $unset: { rated: 1 } } : {}) },
+    );
+    // Stored by an older version of the bot, which rated (and posted) every result right away.
+    if (stored.acceptance !== 'pending') return;
+    const settled = await MatchResult.findOne({ matchId });
+    if (!settled) return;
+    this.background = this.background.then(async () => {
+      void postMatchResultToWebhook(settled);
+      try {
+        await withTimeout(this.options.onMatchResult(settled), RATING_TIMEOUT_MS, `the rating update of ${matchId}`);
+      } catch (error) {
+        console.error(`Error updating the ratings after tournament match ${matchId}:`, error);
+        alertAdmins(
+          `RATINGS NOT UPDATED after tournament match ${matchId.slice(0, 8)}; the next start of the bot does it`,
+          error,
+        );
+      }
+    });
+  }
+
+  drain(): Promise<void> {
+    return this.background;
   }
 
   resultsChannel(): TextChannel | null {

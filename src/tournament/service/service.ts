@@ -40,8 +40,10 @@ import {
   ensurePermanentChannel,
   ensurePermanentChannels,
   fetchMember,
+  hasRoomForMatch,
   isCouncilMember,
   KnownChannelIds,
+  lookUpMember,
   openToEveryone,
   PermanentChannelKey,
   PermanentChannels,
@@ -65,11 +67,14 @@ import {
   MAX_CHECKIN_MINUTES,
   MAX_NAME_LENGTH,
   MAX_START_AHEAD_MS,
+  MAX_START_NOW_MINUTES,
   MAX_TEAM_SIZE,
 } from './limits';
 import {
   AnnouncementKind,
   AnnouncementState,
+  CheckinRecord,
+  matchCategoryIds,
   MetaVersionError,
   newMeta,
   parseMeta,
@@ -85,6 +90,7 @@ import {
   createdAnnouncement,
   nextActionText,
   plural,
+  postponedAnnouncement,
   renderStatus,
   rosterOf,
   RunView,
@@ -95,8 +101,17 @@ import {
   withdrawConfirmRow,
 } from './render';
 import type { TournamentPorts } from './ports';
-import { TournamentRunner, WithdrawalResult } from './runner';
-import { buildTeams, closeCheckIn, participantsOf } from './running';
+import { howToDecide, TournamentRunner, votesText, WithdrawalResult } from './runner';
+import {
+  buildTeams,
+  canStillBeDecided,
+  closeCheckIn,
+  gameDurationText,
+  hasSomethingLeft,
+  participantsOf,
+  queueBlockedOf,
+  runSettingsOf,
+} from './running';
 import { EditOutcome, isGone, renderImages, StatusMessage, StatusView, uploadOf } from './status_message';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, formatLocalDateTime, isValidTimeZone } from './time';
 import { forEachBounded, withTimeout } from './timeout';
@@ -185,6 +200,20 @@ export const CLICK_TURN_MS = 2500;
 /** Looking up the display names of the players: this many at a time, and no longer than this in total. */
 const NAME_LOOKUPS = 8;
 const NAME_LOOKUP_MS = 5 * 1000;
+/** While check-in is open the bot notes this often that it is there, see CheckinRecord. */
+const CHECKIN_NOTE_MS = 60 * 1000;
+/** No such note for longer than this: the bot was not there (or could not store a check-in, which is the same). */
+const CHECKIN_GAP_MS = 2 * 60 * 1000;
+/** The tick opens check-in a little late; that is not worth a postponement. */
+const CHECKIN_TOLERANCE_MS = 60 * 1000;
+/** A postponed start is on a full five minutes. */
+const POSTPONED_STEP_MS = 5 * 60 * 1000;
+/** After this many automatic postponements the tournament starts with whoever has checked in. */
+export const MAX_POSTPONEMENTS = 2;
+
+/** The note of the no-show of a player who checked in and was not in the server any more at the start. */
+const LEFT_SERVER = 'left the server before the start';
+
 /** The shutdown waits this long for whoever holds the lock. */
 const SHUTDOWN_LOCK_MS = 30 * 1000;
 
@@ -222,6 +251,13 @@ class Steps {
   throwFailure(): void {
     if (this.failed) throw this.failure;
   }
+}
+
+/** The record of the check-in with the time up to `at` accounted for: a long silence of the bot is time it was away. */
+function noteCheckin(checkin: CheckinRecord, at: number): CheckinRecord {
+  const silent = at - checkin.seenAt;
+  if (silent <= 0) return checkin;
+  return { ...checkin, seenAt: at, downMs: checkin.downMs + (silent > CHECKIN_GAP_MS ? silent : 0) };
 }
 
 class TournamentGoneError extends Error {
@@ -279,6 +315,8 @@ export class TournamentService {
   private readonly goneMessages = new Set<string>();
   /** A status message that is posted but not stored yet, see ensureStatusMessage. */
   private unsavedStatusMessage: { tournamentId: string; message: Message } | null = null;
+  /** A match category that is created but not stored yet: used (and stored) the next time, not created again. */
+  private unsavedCategory: { tournamentId: string; id: string } | null = null;
   private readonly actions = new Map<string, ButtonAction>();
   /** Failed attempts at things that are given up at some point, see MAX_ATTEMPTS. Only spares retries. */
   private readonly attempts = new Map<string, number>();
@@ -346,6 +384,9 @@ export class TournamentService {
         syncQueueBlock: (tournament, playerIds) => this.ports.syncQueueBlock(tournament, playerIds),
         ratingOrdinals: (playerIds) => this.ports.ratingOrdinals(playerIds),
         storedResults: (tournamentId) => this.ports.storedResults(tournamentId),
+        // The rating update that follows goes on in the background, after the step.
+        settleResult: (matchId, verdict) => this.lock.detached(() => this.ports.settleResult(matchId, verdict)),
+        drain: () => this.ports.drain(),
         resultsChannel: () => this.ports.resultsChannel(),
       },
       councilChannel: () => this.councilChannel(),
@@ -441,6 +482,8 @@ export class TournamentService {
         this.lock.runExclusive(async () => {
           const active = this.active?.meta.phase === 'running' ? this.active : null;
           await this.runner.shutdown(active);
+          // Nobody would find it again after the restart.
+          if (this.unsavedCategory) await removeMatchCategory(this.guild, this.unsavedCategory.id);
         }),
         SHUTDOWN_LOCK_MS,
         `stopping the tournament of ${this.gamemode.id}`,
@@ -674,6 +717,7 @@ export class TournamentService {
       const meta = parseMeta(loaded.record.meta);
       if (loaded.record.status !== 'active' || meta.phase !== 'running') return TEXT.notRunning(loaded.record.name);
       if (!participantsOf(loaded.state).includes(playerId)) return TEXT.notParticipant;
+      if (!hasSomethingLeft(loaded.state, playerId)) return TEXT.dropOver;
       return { content: TEXT.withdrawConfirm(loaded.record.name), components: [withdrawConfirmRow(tournamentId)] };
     }
     try {
@@ -709,21 +753,25 @@ export class TournamentService {
             answer = TEXT.droppedStandby(record.name);
             await this.tellCouncil(`↩️ <@${playerId}> left the standby list of **${inlineName(record.name, 100)}**.`);
             break;
-          case 'substituted':
-            answer = TEXT.droppedSubstituted(record.name);
+          case 'substituted': {
+            const goesOn = result.match?.then === 'goesOn';
+            answer = TEXT.droppedSubstituted(record.name, goesOn);
             await this.tellCouncil(
               `🔁 <@${playerId}> withdrew from **${inlineName(teamName, 60)}** (${inlineName(record.name, 100)}). ` +
-                `Standby player <@${result.substitute}> takes the place automatically; a match of the team that ` +
-                'was running starts again with the new player. Recorded as a mid-event drop.',
+                `Standby player <@${result.substitute}> takes the place automatically. ${this.matchNote(result)}` +
+                'Recorded as a mid-event drop.',
             );
-            if (result.substitute) this.dmLater([result.substitute], TEXT.substitutedInDm(record.name, teamName));
+            if (result.substitute) {
+              this.dmLater([result.substitute], TEXT.substitutedInDm(record.name, teamName, goesOn));
+            }
             break;
+          }
           default:
             answer = TEXT.droppedTeamOut(record.name);
             await this.tellCouncil(
               `🚪 <@${playerId}> withdrew from **${inlineName(teamName, 60)}** (${inlineName(record.name, 100)}) and ` +
-                'there is no standby player: the team is out and forfeits what it was playing. Recorded as a ' +
-                'mid-event drop.',
+                `nobody can take the place: the team is out and forfeits what it was playing. ${this.matchNote(result)}` +
+                'Recorded as a mid-event drop.',
             );
             this.dmLater(
               (result.team?.players ?? []).filter((mate) => mate !== playerId),
@@ -745,6 +793,28 @@ export class TournamentService {
       console.error(`Could not store the withdrawal of ${playerId} from tournament ${tournamentId}:`, error);
       return TEXT.notStored;
     }
+  }
+
+  /** What a withdrawal meant for the match of the team: how it stood at that moment, and how it goes on. */
+  private matchNote(result: WithdrawalResult): string {
+    const { match } = result;
+    if (!match) return '';
+    const { game, then } = match;
+    const link = game.channelId ? ` (<#${game.channelId}>)` : '';
+    if (game.playedMs === null) {
+      return then === 'restarts'
+        ? `Their match${link} had not begun: it starts again with the new player. `
+        : `Their match${link} had not begun. `;
+    }
+    const stood = `At that moment their game${link} had been running for ${gameDurationText(game.playedMs)}, votes: ${votesText(game)}. `;
+    if (then !== 'goesOn') return stood;
+    return (
+      `${stood}It is played to its end by the players who started it; who withdrew casts no more vote, and the new ` +
+      'player joins from the next game on. ' +
+      (canStillBeDecided(game.votes, game.players, game.retired)
+        ? ''
+        : `⚠️ **The remaining votes cannot make a majority any more.** ${howToDecide(match.matchId)} `)
+    );
   }
 
   private async handleRefresh(context: ButtonContext): Promise<string> {
@@ -999,7 +1069,9 @@ export class TournamentService {
     const known = await steps.run('log', async () => {
       if (!snapshot.meta.run) return;
       played = (await loadLog(this.store, id))?.state ?? null;
-      if (played) this.runState = { tournamentId: id, state: played };
+      if (!played) return;
+      this.runState = { tournamentId: id, state: played };
+      await this.runner.settleRest(id, played);
     });
 
     await steps.run('status message', () => this.finishStatusMessage(current, null));
@@ -1109,41 +1181,81 @@ export class TournamentService {
   }
 
   /**
-   * ensureMatchCategory for callers that hold the lock (the runner). A category somebody deleted is created again;
-   * the matches that were in it are noticed by the runner (their channels are gone) and start again.
+   * ensureMatchCategory for callers that hold the lock (the runner): a category with room for one more match. When
+   * those there are are full, one more is created. A category somebody deleted is created again; the matches that were
+   * in it are noticed by the runner (their channels are gone) and start again.
    */
   private async ensureCategoryLocked(
     snapshot: TournamentSnapshot,
   ): Promise<{ category: CategoryChannel; snapshot: TournamentSnapshot }> {
-    const stored = snapshot.meta.channels.matchCategoryId;
-    const existing = stored ? this.guild.channels.cache.get(stored) : undefined;
-    if (existing) return { category: existing as CategoryChannel, snapshot };
-    const category = await createMatchCategory(this.client, this.guild, snapshot.record.name);
-    const next = await this.mutate(snapshot.record.id, (meta) => ({
-      ...meta,
-      channels: { ...meta.channels, matchCategoryId: category.id },
-    }));
+    const { id, name } = snapshot.record;
+    const { cache } = this.guild.channels;
+    const stored = matchCategoryIds(snapshot.meta.channels);
+    const free = stored.find((categoryId) => cache.has(categoryId) && hasRoomForMatch(this.guild, categoryId));
+    if (free) return { category: cache.get(free) as CategoryChannel, snapshot };
+
+    let category: CategoryChannel | undefined;
+    if (this.unsavedCategory?.tournamentId === id && !stored.includes(this.unsavedCategory.id)) {
+      category = cache.get(this.unsavedCategory.id) as CategoryChannel | undefined;
+    }
+    if (!category) {
+      category = await createMatchCategory(this.client, this.guild, name);
+      this.unsavedCategory = { tournamentId: id, id: category.id };
+    }
+    const categoryId = category.id;
+    const next = await this.mutate(id, (meta) => {
+      const { extraMatchCategoryIds: _extra, ...channels } = meta.channels;
+      // The ids of categories that are gone are dropped.
+      const [first, ...more] = [
+        ...matchCategoryIds(meta.channels).filter((known) => known !== categoryId && cache.has(known)),
+        categoryId,
+      ];
+      return {
+        ...meta,
+        channels: {
+          ...channels,
+          matchCategoryId: first,
+          ...(more.length > 0 ? { extraMatchCategoryIds: more } : {}),
+        },
+      };
+    });
+    this.unsavedCategory = null;
     return { category, snapshot: next };
   }
 
   /**
-   * Removes the match category. Rejects while something in it cannot be deleted, a few times; then the
+   * Removes the match categories. Rejects while something in them cannot be deleted, a few times; then the
    * administrators are told and the tournament is closed all the same.
    */
   private async removeMatchCategory(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
-    const categoryId = snapshot.meta.channels.matchCategoryId;
-    const key = `category:${snapshot.record.id}`;
-    if (!categoryId || (this.attempts.get(key) ?? 0) >= MAX_ATTEMPTS) return snapshot;
-    if (!(await removeMatchCategory(this.guild, categoryId))) {
-      const alert = `TOURNAMENT MATCH CATEGORY NOT REMOVED: the channels of ${snapshot.record.name}, delete them by hand`;
+    const { id, name } = snapshot.record;
+    const key = `category:${id}`;
+    const stored = matchCategoryIds(snapshot.meta.channels);
+    const unsaved = this.unsavedCategory?.tournamentId === id ? this.unsavedCategory.id : null;
+    if ((stored.length === 0 && !unsaved) || (this.attempts.get(key) ?? 0) >= MAX_ATTEMPTS) return snapshot;
+    let complete = true;
+    for (const categoryId of new Set([...stored, ...(unsaved ? [unsaved] : [])])) {
+      if (!(await removeMatchCategory(this.guild, categoryId))) complete = false;
+    }
+    if (!complete) {
+      const alert = `TOURNAMENT MATCH CATEGORY NOT REMOVED: the channels of ${name}, delete them by hand`;
       if (this.giveUp(key, alert)) return snapshot;
       throw new Error('the match category is not removed yet');
     }
-    return this.mutate(snapshot.record.id, (meta) =>
-      meta.channels.matchCategoryId === categoryId
-        ? { ...meta, channels: { ...meta.channels, matchCategoryId: null } }
-        : null,
-    );
+    this.unsavedCategory = null;
+    if (stored.length === 0) return snapshot;
+    return this.mutate(id, (meta) => {
+      const left = matchCategoryIds(meta.channels).filter((categoryId) => !stored.includes(categoryId));
+      const { extraMatchCategoryIds: _extra, ...channels } = meta.channels;
+      return {
+        ...meta,
+        channels: {
+          ...channels,
+          matchCategoryId: left[0] ?? null,
+          ...(left.length > 1 ? { extraMatchCategoryIds: left.slice(1) } : {}),
+        },
+      };
+    });
   }
 
   // --- the tick ----------------------------------------------------------------------------------------------------
@@ -1357,6 +1469,7 @@ export class TournamentService {
     const closing = this.runner.liveMatches().length > 0;
     if (!closing) {
       await steps.run('matches', () => this.runner.endAll(id, 'The tournament is over'));
+      await steps.run('results', () => this.runner.settleRest(id, state));
       await steps.run('match category', async () => {
         current = await this.removeMatchCategory(current);
       });
@@ -1457,8 +1570,8 @@ export class TournamentService {
   async startNow(input: { by: string; minutes: number }): Promise<ServiceResult<TournamentSnapshot>> {
     return this.lock.runExclusive(async () => {
       const minutes = Math.floor(input.minutes);
-      if (!Number.isFinite(minutes) || minutes < 1 || minutes > 24 * 60) {
-        return { ok: false, error: 'The start must be between 1 minute and 24 hours from now.' };
+      if (!Number.isFinite(minutes) || minutes < 1 || minutes > MAX_START_NOW_MINUTES) {
+        return { ok: false, error: `The start must be between 1 and ${MAX_START_NOW_MINUTES} minutes from now.` };
       }
       const found: { refusal: string | null } = { refusal: null };
       let snapshot: TournamentSnapshot;
@@ -1480,8 +1593,16 @@ export class TournamentService {
           const checkinOpensAt = Math.min(now, meta.checkinOpensAt);
           return {
             ...meta,
+            phase: 'checkin',
             startAt,
             checkinOpensAt,
+            // The players get the new time (and that check-in is open) by the DM below.
+            checkinNotified: true,
+            checkin: {
+              ...(meta.checkin && meta.phase === 'checkin' ? meta.checkin : { openedAt: now, seenAt: now, downMs: 0 }),
+              // The administrator decided on this time: it is not postponed for being short.
+              shortenedTo: minutes,
+            },
             checkinMinutes: Math.max(1, Math.round((startAt - checkinOpensAt) / 60000)),
           };
         });
@@ -1507,6 +1628,10 @@ export class TournamentService {
       } catch (error) {
         console.error('Could not announce the new start time:', error);
       }
+      this.dmLater(
+        activeEnrolments(snapshot.meta).map((enrolment) => enrolment.playerId),
+        TEXT.startMovedDm(snapshot.record.name, snapshot.meta.startAt, snapshot.meta.channels.weeklyChannelId, ''),
+      );
       await this.runTick();
       return { ok: true, value: this.active ?? snapshot };
     });
@@ -1594,7 +1719,7 @@ export class TournamentService {
     if (!differs(snapshot.meta)) return snapshot;
     return this.mutate(snapshot.record.id, (meta) => {
       if (!differs(meta)) return null;
-      const channels = this.channelIds(meta.channels.matchCategoryId);
+      const channels = { ...meta.channels, ...this.channelIds(meta.channels.matchCategoryId) };
       // The status message went with its channel.
       const moved = channels.weeklyChannelId !== meta.channels.weeklyChannelId;
       return { ...meta, channels, statusMessageId: moved ? null : meta.statusMessageId };
@@ -1607,16 +1732,78 @@ export class TournamentService {
     let current = snapshot;
     if (current.meta.phase === 'registration' && now >= current.meta.checkinOpensAt) {
       current = await this.mutate(current.record.id, (meta) =>
-        meta.phase === 'registration' && now >= meta.checkinOpensAt ? { ...meta, phase: 'checkin' } : null,
+        meta.phase === 'registration' && now >= meta.checkinOpensAt
+          ? { ...meta, phase: 'checkin', checkin: { ...meta.checkin, openedAt: now, seenAt: now, downMs: 0 } }
+          : null,
       );
       if (current.meta.phase === 'checkin') {
         console.log(`Tournament ${current.record.name} (${current.record.id}): check-in is open`);
       }
     }
-    if (current.meta.phase === 'checkin' && now >= current.meta.startAt) {
-      current = await this.onStartDue(current);
-    }
-    return current;
+    if (current.meta.phase !== 'checkin') return current;
+    if (now >= current.meta.startAt) return this.onStartDue(current);
+    const seenAt = current.meta.checkin?.seenAt;
+    if (seenAt === undefined || now - seenAt < CHECKIN_NOTE_MS) return current;
+    return this.mutate(current.record.id, (meta) =>
+      meta.phase === 'checkin' && meta.checkin ? { ...meta, checkin: noteCheckin(meta.checkin, now) } : null,
+    );
+  }
+
+  /**
+   * The start is due, but the bot was not there while the players should have checked in: they get the time they
+   * missed, and the start moves. Goes only by when the bot was there; nothing a player does can cause it. Null when
+   * the tournament is to start now: the players had their time, an administrator wanted it this short, or it was
+   * postponed often enough.
+   */
+  private async postponeStart(snapshot: TournamentSnapshot): Promise<TournamentSnapshot | null> {
+    const { record, meta } = snapshot;
+    if (!meta.checkin) return null;
+    const now = this.clock.now();
+    const { minCheckinMinutes } = runSettingsOf(settingsOf(record));
+    const isDue = ({ checkin, startAt, checkinOpensAt }: ServiceMeta): boolean => {
+      if (!checkin || (checkin.postponements ?? 0) >= MAX_POSTPONEMENTS) return false;
+      const { openedAt, downMs } = noteCheckin(checkin, startAt);
+      const real = Math.max(0, startAt - openedAt - downMs);
+      // Never more than was planned: check-in may be shorter than the minimum on purpose.
+      const planned = startAt - Math.max(checkinOpensAt, record.createdAt);
+      const owed = Math.min(minCheckinMinutes * 60_000, planned, (checkin.shortenedTo ?? Infinity) * 60_000);
+      return real + CHECKIN_TOLERANCE_MS < owed;
+    };
+    if (!isDue(meta)) return null;
+    const startAt = Math.ceil((now + minCheckinMinutes * 60_000) / POSTPONED_STEP_MS) * POSTPONED_STEP_MS;
+    const postponed = await this.mutate(record.id, (current) => {
+      if (current.phase !== 'checkin' || !isDue(current)) return null;
+      const count = (current.checkin?.postponements ?? 0) + 1;
+      return {
+        ...current,
+        startAt,
+        checkinMinutes: Math.max(1, Math.round((startAt - current.checkinOpensAt) / 60000)),
+        checkinNotified: true,
+        checkin: { openedAt: now, seenAt: now, downMs: 0, postponements: count },
+        announcements: {
+          ...current.announcements,
+          // The post about the new time says that check-in is open.
+          checkin: { weeklyMessageId: null, lfgMessageId: null, ...current.announcements.checkin },
+        },
+      };
+    });
+    if (postponed.meta.startAt !== startAt) return postponed;
+    console.log(
+      `Tournament ${record.name} (${record.id}): the bot was down during check-in, start moved to ${startAt}`,
+    );
+    alertAdmins(
+      `TOURNAMENT POSTPONED: ${record.name} starts ${discordTime(startAt, 'f')}, the bot was down during check-in`,
+    );
+    this.dmLater(
+      activeEnrolments(postponed.meta).map((enrolment) => enrolment.playerId),
+      TEXT.startMovedDm(
+        record.name,
+        startAt,
+        postponed.meta.channels.weeklyChannelId,
+        ', because the bot was not available during check-in',
+      ),
+    );
+    return postponed;
   }
 
   /**
@@ -1637,7 +1824,13 @@ export class TournamentService {
     const loaded = await loadLog(this.store, record.id);
     if (!loaded) throw new TournamentGoneError(record.id);
 
-    const outcome = closeCheckIn(meta, capacityRulesOf(record));
+    if (!loaded.state.layout) {
+      const postponed = await this.postponeStart(snapshot);
+      if (postponed) return postponed;
+    }
+
+    const left = loaded.state.layout ? new Set<string>() : await this.checkedInButGone(meta);
+    const outcome = closeCheckIn(meta, capacityRulesOf(record), left);
     const names: Record<string, string> = {};
     let state = loaded.state;
     if (!state.layout) {
@@ -1680,6 +1873,9 @@ export class TournamentService {
           for (const playerId of outcome.dropped) {
             batch.run((before) => recordNoShow(before, { kind: 'missedCheckIn', playerId }, system));
           }
+          for (const playerId of outcome.gone) {
+            batch.run((before) => recordNoShow(before, { kind: 'other', playerId, note: LEFT_SERVER }, system));
+          }
           const steps = [
             batch.run((before) => finaliseTeams(before, { teams, standby: outcome.standby }, system)),
             batch.run((before) => freezeLayout(before, system)),
@@ -1707,11 +1903,11 @@ export class TournamentService {
     if (started.meta.phase !== 'running') return started;
     console.log(
       `Tournament ${record.name} (${record.id}): started with ${state.teams.length} teams, ` +
-        `${state.standby.length} standby, ${outcome.dropped.length} dropped`,
+        `${state.standby.length} standby, ${outcome.dropped.length} dropped, ${outcome.gone.length} left the server`,
     );
 
     // Out of the queues before anything else; the DMs go out in the background.
-    await this.ports.syncQueueBlock({ id: record.id, name: record.name }, participantsOf(state));
+    await this.ports.syncQueueBlock({ id: record.id, name: record.name }, queueBlockedOf(state));
     const started_state = state;
     this.dmLater(participantsOf(state), (playerId) => {
       const team = started_state.teams.find((candidate) => candidate.players.includes(playerId));
@@ -1747,6 +1943,24 @@ export class TournamentService {
       },
     );
     return Object.fromEntries(playerIds.map((playerId) => [playerId, this.displayNames.get(playerId) ?? '']));
+  }
+
+  /**
+   * Who checked in but is not a member of the server any more. Discord is asked for each of them, for a limited time;
+   * only its clear "no such member" counts. Nobody is out because a lookup failed.
+   */
+  private async checkedInButGone(meta: ServiceMeta): Promise<Set<string>> {
+    const gone = new Set<string>();
+    await forEachBounded(
+      activeEnrolments(meta).filter((enrolment) => enrolment.checkedInAt != null),
+      { limit: NAME_LOOKUPS, ms: NAME_LOOKUP_MS, what: 'checking that the players are still in the server' },
+      async ({ playerId }) => {
+        const member = await lookUpMember(this.guild, playerId);
+        if (member === 'gone') gone.add(playerId);
+        else if (member !== 'unknown') this.displayNames.set(playerId, member.displayName ?? member.user.username);
+      },
+    );
+    return gone;
   }
 
   /** Keeps `record.phase` (the store's cache, which lists read) equal to the phase in the meta. */
@@ -1886,6 +2100,9 @@ export class TournamentService {
     const due: AnnouncementKind[] = ['created', 'checkin'];
     const open = signUpOpen(meta, this.clock.now());
     if (open && meta.phase === 'registration') due.pop();
+    // Only the last one still says when it starts.
+    const postponements = meta.checkin?.postponements ?? 0;
+    if (open && postponements > 0) due.push(postponements === 1 ? 'postponed1' : 'postponed2');
     if (meta.phase === 'cancelled') due.push('cancelled');
     const state = this.runState?.tournamentId === record.id ? this.runState.state : null;
     if (meta.phase === 'running' && state) due.push('started');
@@ -1943,12 +2160,18 @@ export class TournamentService {
       } else if (kind === 'checkin') {
         await post(kind, 'weeklyMessageId', weeklyChannelId, () => checkinAnnouncement(record, meta, 'weekly'));
         await post(kind, 'lfgMessageId', lfgChannelId, () => checkinAnnouncement(record, meta, 'lfg'));
+      } else if (kind === 'postponed1' || kind === 'postponed2') {
+        await post(kind, 'weeklyMessageId', weeklyChannelId, () => postponedAnnouncement(record, meta, 'weekly'));
+        await post(kind, 'lfgMessageId', lfgChannelId, () => postponedAnnouncement(record, meta, 'lfg'));
       } else if (kind === 'started') {
         if (!state) continue;
+        const gone = state.noShows
+          .filter((noShow) => noShow.kind === 'other' && noShow.note === LEFT_SERVER && noShow.playerId !== undefined)
+          .map((noShow) => noShow.playerId as string);
         const dropped = state.noShows
           .filter((noShow) => noShow.kind === 'missedCheckIn' && noShow.playerId !== undefined)
           .map((noShow) => noShow.playerId as string);
-        await post(kind, 'weeklyMessageId', weeklyChannelId, () => startedAnnouncement(record, state, dropped));
+        await post(kind, 'weeklyMessageId', weeklyChannelId, () => startedAnnouncement(record, state, dropped, gone));
       } else if (kind === 'completed') {
         if (!state) continue;
         // No pings anywhere: the players get a DM.
@@ -2133,6 +2356,8 @@ export class TournamentService {
     const kinds: Array<[AnnouncementKind, string]> = [
       ['created', 'created'],
       ['checkin', 'check-in'],
+      ['postponed1', 'postponed'],
+      ['postponed2', 'postponed again'],
       ['started', 'started'],
       ['completed', 'completed'],
       ['cancelled', 'cancelled'],
@@ -2157,7 +2382,11 @@ export class TournamentService {
       `channels: weekly <#${meta.channels.weeklyChannelId}> · council <#${meta.channels.councilChannelId}> · ` +
         `voice <#${meta.channels.loungeVoiceId}> / <#${meta.channels.councilVoiceId}> · ` +
         `lfg ${meta.channels.lfgChannelId ? `<#${meta.channels.lfgChannelId}>` : 'none'} · ` +
-        `match category ${meta.channels.matchCategoryId ? `\`${meta.channels.matchCategoryId}\`` : 'none'}`,
+        `match category ${
+          matchCategoryIds(meta.channels)
+            .map((id) => `\`${id}\``)
+            .join(' ') || 'none'
+        }`,
       `status message: ${meta.statusMessageId ? `\`${meta.statusMessageId}\`` : 'not posted'}`,
       ...(meta.cancellation
         ? [

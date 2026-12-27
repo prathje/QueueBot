@@ -7,6 +7,7 @@ import type { GamemodeConfig } from '../../types';
 import { MAX_TEAM_NAME_LENGTH } from '../commands';
 import { draftTeams } from '../draft';
 import { plainName } from '../format';
+import { getPhase, nextActionFor } from '../queries';
 import { createRng, mixSeed } from '../rng';
 import type { TournamentRecord } from '../storage/types';
 import type { EncounterState, TeamInit, TournamentSettings, TournamentState } from '../types';
@@ -25,27 +26,45 @@ export interface RunSettings {
   onReadyTimeout: ReadyTimeoutRule;
   /** Minutes after the map time limit before the council is told that a game has no result. */
   voteGraceMinutes: number;
+  /** A game decided in less than this many minutes is flagged in the council channel. 0 flags none. */
+  suspiciousGameMinutes: number;
+  /** A team without a standby player to help it is withdrawn after this many missed ready-ups of its players. */
+  maxMissedReadyUps: number;
+  /** The start is postponed when the players had less than this many minutes of check-in (the bot was down). */
+  minCheckinMinutes: number;
 }
 
 export const DEFAULT_RUN_SETTINGS: Readonly<RunSettings> = Object.freeze({
   onReadyTimeout: 'forfeit',
-  voteGraceMinutes: 15,
+  voteGraceMinutes: 5,
+  suspiciousGameMinutes: 3,
+  maxMissedReadyUps: 2,
+  minCheckinMinutes: 10,
 });
 
-/** Longest grace a setting can ask for: a day. */
-const MAX_VOTE_GRACE_MINUTES = 24 * 60;
+/** The most minutes a setting can ask for: a day. */
+const MAX_MINUTES = 24 * 60;
 
 /** The run settings out of `settings.extra`; anything missing or unusable is the default. */
 export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunSettings {
   const extra = settings.extra ?? {};
   const rule = extra.onReadyTimeout;
-  const grace = extra.voteGraceMinutes;
+  const minutes = (key: 'voteGraceMinutes' | 'suspiciousGameMinutes' | 'minCheckinMinutes'): number => {
+    const value = extra[key];
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_MINUTES
+      ? value
+      : DEFAULT_RUN_SETTINGS[key];
+  };
+  const missed = extra.maxMissedReadyUps;
   return {
     onReadyTimeout: rule === 'council' || rule === 'forfeit' ? rule : DEFAULT_RUN_SETTINGS.onReadyTimeout,
-    voteGraceMinutes:
-      typeof grace === 'number' && Number.isFinite(grace) && grace >= 0 && grace <= MAX_VOTE_GRACE_MINUTES
-        ? grace
-        : DEFAULT_RUN_SETTINGS.voteGraceMinutes,
+    voteGraceMinutes: minutes('voteGraceMinutes'),
+    suspiciousGameMinutes: minutes('suspiciousGameMinutes'),
+    maxMissedReadyUps:
+      typeof missed === 'number' && Number.isInteger(missed) && missed >= 1
+        ? missed
+        : DEFAULT_RUN_SETTINGS.maxMissedReadyUps,
+    minCheckinMinutes: minutes('minCheckinMinutes'),
   };
 }
 
@@ -81,6 +100,8 @@ export interface CheckInOutcome {
   standby: string[];
   /** Signed up (list or waitlist) but not checked in: dropped, a no-show. */
   dropped: string[];
+  /** Checked in, but not a member of the server any more: dropped, a no-show. */
+  gone: string[];
   teamCount: number;
   /** Whether there are enough teams to play. */
   canStart: boolean;
@@ -89,11 +110,16 @@ export interface CheckInOutcome {
 /**
  * Who plays when check-in closes. Only who checked in counts, in sign-up order whether they were on the list or
  * the waitlist: the first complete teams' worth of them is admitted (at most `maxTeams` teams), the rest is on
- * standby. Everybody else who was signed up is dropped.
+ * standby. Everybody else who was signed up is dropped, and so is who `left` the server since they checked in.
  */
-export function closeCheckIn(roster: Roster, rules: CapacityRules): CheckInOutcome {
+export function closeCheckIn(
+  roster: Roster,
+  rules: CapacityRules,
+  left: ReadonlySet<string> = new Set(),
+): CheckInOutcome {
   const active = activeEnrolments(roster);
-  const checkedIn = active.filter((enrolment) => enrolment.checkedInAt != null).map((enrolment) => enrolment.playerId);
+  const confirmed = active.filter((enrolment) => enrolment.checkedInAt != null).map((enrolment) => enrolment.playerId);
+  const checkedIn = confirmed.filter((playerId) => !left.has(playerId));
   const dropped = active.filter((enrolment) => enrolment.checkedInAt == null).map((enrolment) => enrolment.playerId);
   const teamSize = Math.max(1, rules.teamSize);
   const teamCount = Math.min(Math.floor(checkedIn.length / teamSize), rules.maxTeams ?? Number.POSITIVE_INFINITY);
@@ -102,6 +128,7 @@ export function closeCheckIn(roster: Roster, rules: CapacityRules): CheckInOutco
     admitted,
     standby: checkedIn.slice(admitted.length),
     dropped,
+    gone: confirmed.filter((playerId) => left.has(playerId)),
     teamCount,
     canStart: teamCount >= rules.minTeams,
   };
@@ -173,6 +200,50 @@ export function buildTeams(request: DraftRequest): TeamInit[] {
 /** Everybody who takes part right now: the players of the teams that are still in, and the standby players. */
 export function participantsOf(state: TournamentState): string[] {
   return [...state.teams.filter((team) => !team.withdrawn).flatMap((team) => team.players), ...state.standby];
+}
+
+/**
+ * Whether a standby player can still be needed. Only while the main stage is played: the final is played by the
+ * teams as they are, so that the standby players do not have to wait for nothing until the very end.
+ */
+export function standbyInUse(state: TournamentState): boolean {
+  const phase = getPhase(state);
+  return phase !== 'final' && phase !== 'completed' && phase !== 'cancelled';
+}
+
+/** Whether this player still has something to play (or to wait for) in the tournament. */
+export function hasSomethingLeft(state: TournamentState, playerId: string): boolean {
+  if (state.standby.includes(playerId)) return standbyInUse(state);
+  const action = nextActionFor(state, playerId).kind;
+  return action !== 'finished' && action !== 'withdrawn' && action !== 'notEnrolled' && action !== 'cancelled';
+}
+
+/**
+ * Who is kept out of the queues: the participants who still have something to play or to wait for. During the final
+ * that is only the finalists. When the main stage opens again (the council took a result back) it is everybody again.
+ */
+export function queueBlockedOf(state: TournamentState): string[] {
+  return participantsOf(state).filter((playerId) => hasSomethingLeft(state, playerId));
+}
+
+/**
+ * Whether the votes of a match can still decide it. Strictly more than half of ALL players have to agree (see
+ * evaluateVotes); who left during the game keeps the vote they cast but casts no other.
+ */
+export function canStillBeDecided(
+  votes: { team1: readonly string[]; team2: readonly string[] },
+  players: readonly string[],
+  retired: readonly string[],
+): boolean {
+  const free = players.filter((id) => !retired.includes(id)).length;
+  const most = [votes.team1, votes.team2].map((side) => free + side.filter((id) => retired.includes(id)).length);
+  return Math.max(...most) > players.length / 2;
+}
+
+/** "7 min 12 s", "45 s". */
+export function gameDurationText(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  return seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`;
 }
 
 // --- naming the matches ------------------------------------------------------------------------------------------

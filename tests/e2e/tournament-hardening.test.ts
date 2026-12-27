@@ -150,13 +150,12 @@ describe('one failing step does not stop the others (A1)', () => {
     const allow = world.discord.refuse('channels.create', (options) => /-r1-m1$/.test(options.name));
     await passStart(world);
     expect(liveMatches(world).map((match) => match.channel.name)).toEqual(['duel-test-cup-r1-m2']);
-    // One attempt per tick: the rollback of the failed match does not ask for the next attempt at once.
-    const attempts = count(alerts(), 'TOURNAMENT MATCH CREATION FAILED');
+    // It is tried again with growing waits; the administrators are told once.
     await world.advance(4 * TICK_MS);
-    expect(count(alerts(), 'TOURNAMENT MATCH CREATION FAILED') - attempts).toBeLessThanOrEqual(4);
+    expect(count(alerts(), 'TOURNAMENT MATCH CREATION FAILED')).toBeLessThanOrEqual(1);
     allow();
-    await world.advance(TICK_MS);
-    expect(liveMatches(world)).toHaveLength(2);
+    await world.advance(5 * MINUTE + TICK_MS);
+    expect(liveMatches(world).map((match) => match.channel.name)).toContain('duel-test-cup-r1-m1');
   });
 });
 
@@ -348,6 +347,8 @@ describe('calls to sign up or check in are only posted while they are true (A5)'
     await startNow(world);
     await checkIn(world, players);
     expect([count(weekly(), 'Check-in is open'), count(lfg(), 'Check-in is open')]).toEqual([0, 0]);
+    // The players had their time to check in: the start is not postponed for the downtime.
+    await world.advance(4 * MINUTE);
     await world.killBot();
     await world.advance(20 * MINUTE);
     refused();
@@ -373,6 +374,7 @@ describe('calls to sign up or check in are only posted while they are true (A5)'
     await enrol(world, eight);
     await startNow(world);
     await checkIn(world, eight);
+    await world.advance(4 * MINUTE);
     // p9 moves up; the DM about it waits for things to settle when the bot goes down.
     await eight[0].click(statusMessage(world), 'Withdraw');
     expect(roster(world).in).toContain('p9');

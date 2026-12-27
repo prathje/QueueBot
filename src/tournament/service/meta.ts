@@ -37,6 +37,31 @@ export interface TournamentChannelIds {
   lfgChannelId: string | null;
   /** The temporary category for the match channels of this tournament (stage 2), null while there is none. */
   matchCategoryId: string | null;
+  /** More of those, while a round has more matches than fit into one category (Discord: 50 channels). */
+  extraMatchCategoryIds?: string[];
+}
+
+/** Every match category of the tournament, in the order they were created. */
+export const matchCategoryIds = (channels: TournamentChannelIds): string[] => [
+  ...(channels.matchCategoryId ? [channels.matchCategoryId] : []),
+  ...(channels.extraMatchCategoryIds ?? []),
+];
+
+/**
+ * How long the players really could check in, see TournamentService.realCheckinMs. Absent before check-in opens (and
+ * in a tournament whose check-in was opened by a bot that did not record it: that one is never postponed).
+ */
+export interface CheckinRecord {
+  /** When the bot opened check-in, which is later than `checkinOpensAt` when it was down at that time. */
+  openedAt: number;
+  /** The last time the bot is known to have been there while check-in was open (written once a minute). */
+  seenAt: number;
+  /** How long it was away since `openedAt`. */
+  downMs: number;
+  /** An administrator chose to start after this many minutes: no more check-in than that is owed to the players. */
+  shortenedTo?: number;
+  /** How often the start was postponed because the bot had been down, see MAX_POSTPONEMENTS. */
+  postponements?: number;
 }
 
 /**
@@ -50,7 +75,14 @@ export interface AnnouncementState {
   resultsMessageId?: string | null;
 }
 
-export type AnnouncementKind = 'created' | 'checkin' | 'started' | 'completed' | 'cancelled';
+export type AnnouncementKind =
+  | 'created'
+  | 'checkin'
+  | 'postponed1'
+  | 'postponed2'
+  | 'started'
+  | 'completed'
+  | 'cancelled';
 
 /**
  * What the Discord layer keeps about a tournament that is being played (stage 2). Everything about the play itself
@@ -98,6 +130,8 @@ export interface ServiceMetaV1 extends Roster {
   cancellation?: Cancellation;
   /** Whether the players who are signed up were told by DM that check-in is open. */
   checkinNotified?: boolean;
+  /** Present once check-in has opened. */
+  checkin?: CheckinRecord;
   /** Present from the start of the play, see RunMeta. */
   run?: RunMeta;
   // enrolments, nextSeq: see Roster.
