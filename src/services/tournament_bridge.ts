@@ -153,6 +153,7 @@ export class TournamentBridge implements TournamentPorts {
         ...(spec.voiceChannelIds ? { voiceChannelIds: spec.voiceChannelIds } : {}),
         onVoiceClosing: (channelIds) => spec.onVoiceClosing(channelIds),
         rated: spec.rated,
+        ...(spec.standIns ? { standIns: spec.standIns } : {}),
         options: {
           readyTimeoutMs: spec.readyTimeoutMs,
           voteTimeoutMs: spec.voteTimeoutMs,
@@ -197,6 +198,8 @@ export class TournamentBridge implements TournamentPorts {
   }
 
   private async lowerRatedTeam(teams: { team1: string[]; team2: string[] }): Promise<1 | 2 | null> {
+    // A team of stand-ins only has no ratings.
+    if (teams.team1.length === 0 || teams.team2.length === 0) return null;
     try {
       const { ratingService } = this.options;
       const ratings = (players: string[]) => Promise.all(players.map((id) => ratingService.getPlayerRating(id)));
@@ -335,7 +338,7 @@ export class TournamentBridge implements TournamentPorts {
       })) !== null;
     this.unrated.delete(matchId);
     this.background = this.background.then(async () => {
-      void postMatchResultToWebhook(settled);
+      if (!verdict.test) void postMatchResultToWebhook(settled);
       if (isLate) return;
       try {
         await withTimeout(this.options.onMatchResult(settled), RATING_TIMEOUT_MS, `the rating update of ${matchId}`);
@@ -450,7 +453,7 @@ export class TournamentBridge implements TournamentPorts {
       if (game.rated) this.ratingsOutdated = true;
       await result.save();
       console.log(`Result of tournament match ${matchId} was missing, stored again from the log`);
-      void postMatchResultToWebhook(result);
+      if (!game.test) void postMatchResultToWebhook(result);
     }
     this.refreshRatings();
   }

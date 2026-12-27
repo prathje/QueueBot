@@ -32,9 +32,9 @@ import {
 } from './teams';
 import type { RunSettings } from './running';
 import type { PanelRow } from './service';
+import { mention } from '../../utils/test_players';
 import { plural, safeCut, wholeLines } from '../../utils/text';
 
-const mention = (playerId: string): string => `<@${playerId}>`;
 const bold = (name: string): string => `**${inlineName(name, 60)}**`;
 /** The panel shows so many invitations at a time (a row of buttons each). */
 const SHOWN_INVITATIONS = 3;

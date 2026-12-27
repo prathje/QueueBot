@@ -153,7 +153,9 @@ import { PlayerDesk } from './player_desk';
 import { PLAYER_TEXT } from './player_render';
 import { keptOutOf } from './queue_hold';
 import type { TournamentPorts } from './ports';
-import { howToDecide, TournamentRunner, votesText, WithdrawalResult } from './runner';
+import { howToDecide, TournamentRunner, votesText, WithdrawalKind, WithdrawalResult } from './runner';
+import { withSimPorts } from './sim_ports';
+import { activeSims, addSims, isUnrated, MAX_SIMS, orderMiss, playAlong, SimsMeta, simsOf, withdrawSims } from './sims';
 import {
   buildTeams,
   canStillBeDecided,
@@ -167,6 +169,7 @@ import {
 import { EditOutcome, isGone, renderImages, StatusMessage, StatusView, uploadOf } from './status_message';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, formatLocalDateTime, isValidTimeZone } from './time';
 import { settleTeams, teamById } from './teams';
+import { isTestPlayer, mention, testPlayerId, testPlayerName } from '../../utils/test_players';
 import { forEachBounded, withTimeout } from '../../utils/timeout';
 import { DEFAULT_WEEKLY_NAME, enrolVoters, weeklyName } from './weekly';
 import { WATCH_MS, WeeklyCycle, WeeklyOrder } from './weekly_cycle';
@@ -200,6 +203,8 @@ export interface TournamentServiceOptions {
   ports: TournamentPorts;
   /** Draws the pictures of the status message. Default: node-canvas, where it is installed. */
   images?: TournamentImageRenderer;
+  /** Administrators may fill unrated tournaments with simulated players, see sims.ts. Default: they may not. */
+  testPlayers?: boolean;
 }
 
 export interface CreateTournamentInput {
@@ -225,6 +230,41 @@ interface WeeklyExtras {
   voters?: string[];
   base?: SettingsPatch;
 }
+
+/** What `/tournament_test_sim` can make a simulated player do. */
+export const SIM_ACTIONS = ['miss_ready', 'refuse_vote', 'vote_again', 'withdraw', 'remove'] as const;
+export type SimAction = (typeof SIM_ACTIONS)[number];
+
+const simLabel = (who: string): string => (isTestPlayer(who) ? mention(who) : who);
+const SIM_TEXT = {
+  off:
+    'Simulated players are switched off on this bot. For a test server: set `TOURNAMENT_TEST_PLAYERS=1` in its ' +
+    'environment and start it again.',
+  rated: (name: string): string =>
+    `**${inlineName(name, 100)}** is rated: simulated players only play in an unrated tournament. Create one with ` +
+    '`/tournament_create … rated:False`.',
+  closed: (name: string): string =>
+    `The sign-up of **${inlineName(name, 100)}** is over: simulated players can only join or be removed before the start.`,
+  tooMany: (known: number): string =>
+    `A tournament has at most ${MAX_SIMS} simulated players, and this one had ${known} already.`,
+  filled: (added: readonly string[], enrolled: number, teams: number, canStart: boolean): string =>
+    `${plural(added.length, 'simulated player')} signed up: ${mention(added[0])}` +
+    `${added.length > 1 ? ` to ${mention(added[added.length - 1])}` : ''}. That makes ${plural(enrolled, 'player')} in ` +
+    `${plural(teams, 'team')}${canStart ? '.' : ', not enough to start yet.'}\n` +
+    'They check in, ready up and vote by themselves. Sign up yourself, then use `/tournament_start_now`. ' +
+    '`/tournament_test_sim` makes one of them misbehave.',
+  which: 'Say which one with `sim`: the number in its name.',
+  unknown: (number: number): string => `There is no ${mention(testPlayerId(number))} in this tournament.`,
+  none: 'This tournament has no simulated players. `/tournament_test_fill` signs some up.',
+  notAll: 'The tournament is being played: take them out one by one (`sim`), or end it with `/tournament_cancel`.',
+  notPlaying: (who: string): string => `${simLabel(who)}: not playing in this tournament (any more).`,
+  withdrawn: (who: string): string => `${simLabel(who)}: withdrawn from the tournament.`,
+  willMiss: (who: string): string =>
+    `${simLabel(who)} will not ready up for its next match that is created. A match that is there already is not affected.`,
+  refuses: (who: string): string =>
+    `${simLabel(who)}: no votes for a winner until you say \`vote_again\`. A result needs more than half of all players of a match.`,
+  votesAgain: (who: string): string => `${simLabel(who)}: voting again.`,
+};
 
 export type ServiceResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
@@ -436,6 +476,7 @@ export class TournamentService {
   private finalImages: { tournamentId: string; drawn?: ImageFile[] | null } | null = null;
   /** The display names the bot has seen last (from clicks and lookups). Only for texts and pictures. */
   private readonly displayNames = new Map<string, string>();
+  private readonly testPlayers: boolean;
   /** The clicks that are being worked on: their order, and what has to be waited for at a deadline. */
   readonly clicks = new Clicks();
   private stopped = false;
@@ -644,7 +685,8 @@ export class TournamentService {
     });
     for (const [name, action] of Object.entries(this.access.actions())) this.actions.set(name, action);
 
-    this.ports = options.ports;
+    this.ports = withSimPorts(options.ports);
+    this.testPlayers = options.testPlayers === true;
     this.desk = new CouncilDesk({
       guild: this.guild,
       store: this.store,
@@ -1176,6 +1218,15 @@ export class TournamentService {
       if (!hasSomethingLeft(loaded.state, playerId)) return TEXT.dropOver;
       return { content: TEXT.withdrawConfirm(loaded.record.name), components: [withdrawConfirmRow(tournamentId)] };
     }
+    return this.withdrawRunning(tournamentId, playerId);
+  }
+
+  /** The withdrawal itself; the answer is for the player. `onDone` is told what it was, once it is in the log. */
+  private async withdrawRunning(
+    tournamentId: string,
+    playerId: string,
+    onDone: (kind: WithdrawalKind) => void = () => undefined,
+  ): Promise<string> {
     try {
       return await this.lock.runExclusive(async () => {
         const loaded = await this.store.load(tournamentId);
@@ -1209,7 +1260,7 @@ export class TournamentService {
             answer = TEXT.droppedStandby(record.name);
             await this.desk.tell(
               record.id,
-              `↩️ <@${playerId}> left the standby list of **${inlineName(record.name, 100)}**.`,
+              `↩️ ${mention(playerId)} left the standby list of **${inlineName(record.name, 100)}**.`,
               result.decision,
             );
             break;
@@ -1217,7 +1268,7 @@ export class TournamentService {
             answer = TEXT.droppedShort(record.name, result.match?.then === 'goesOn');
             await this.desk.tell(
               record.id,
-              `🚪 <@${playerId}> withdrew from **${inlineName(teamName, 60)}** (${inlineName(record.name, 100)}): the ` +
+              `🚪 ${mention(playerId)} withdrew from **${inlineName(teamName, 60)}** (${inlineName(record.name, 100)}): the ` +
                 `team is short of a player. ${this.matchNote(result)}Recorded as a mid-event drop.`,
               result.decision,
             );
@@ -1231,13 +1282,14 @@ export class TournamentService {
             answer = TEXT.droppedTeamOut(record.name);
             await this.desk.tell(
               record.id,
-              `🚪 <@${playerId}> withdrew from **${inlineName(teamName, 60)}** (${inlineName(record.name, 100)}). ` +
+              `🚪 ${mention(playerId)} withdrew from **${inlineName(teamName, 60)}** (${inlineName(record.name, 100)}). ` +
                 `Nobody is left in the team: it is out and forfeits what it was playing. ${this.matchNote(result)}` +
                 'Recorded as a mid-event drop.',
               result.decision,
             );
         }
         console.log(`Tournament ${record.id}: ${playerId} withdrew (${result.kind})`);
+        onDone(result.kind);
         // The match of the team ends right away should it not have begun, and the queue block follows.
         try {
           snapshot = await this.play(snapshot);
@@ -1590,7 +1642,7 @@ export class TournamentService {
       played = (await loadLog(this.store, id))?.state ?? null;
       if (!played) return;
       this.runState = { tournamentId: id, state: played };
-      await this.runner.settleRest(id, played);
+      await this.runner.settleRest(snapshot, played);
       await this.runner.correctResults(id, played);
     });
 
@@ -2074,7 +2126,7 @@ export class TournamentService {
     if (!closing) {
       await steps.run('matches', () => this.runner.endAll(id, 'The tournament is over'));
       await steps.run('results', async () => {
-        await this.runner.settleRest(id, state);
+        await this.runner.settleRest(current, state);
         await this.runner.correctResults(id, state);
       });
       await steps.run('match category', async () => {
@@ -2660,6 +2712,11 @@ export class TournamentService {
       playerIds,
       { limit: NAME_LOOKUPS, ms: NAME_LOOKUP_MS, what: 'looking up the names of the players' },
       async (playerId) => {
+        const simulated = testPlayerName(playerId);
+        if (simulated) {
+          this.displayNames.set(playerId, simulated);
+          return;
+        }
         const member = await fetchMember(this.guild, playerId);
         const name = member?.displayName ?? member?.user.username;
         if (name) this.displayNames.set(playerId, name);
@@ -3039,6 +3096,7 @@ export class TournamentService {
 
   /** A DM, best effort: closed DMs or a user who is gone are only logged. Never throws. */
   private async dm(userId: string, content: string): Promise<boolean> {
+    if (isTestPlayer(userId)) return false;
     try {
       const user = await this.client.users.fetch(userId);
       await user.send({ content, allowedMentions: { parse: [] } });
@@ -3104,10 +3162,11 @@ export class TournamentService {
       // Whoever withdrew, was removed or brought back: the teams follow.
       const teamed = settleTeams(changed);
       // A complete team is not torn apart for the last place, so making or leaving one can move other players.
-      const next =
+      const settled =
         teamed.premade && (teamed.phase === 'registration' || teamed.phase === 'checkin')
           ? resettle(teamed, capacityRulesOf(record), this.clock.now())
           : teamed;
+      const next = settled.sims ? this.withSimsMoves(settled, record) : settled;
       const stored = toStoredMeta(next);
       const result = await this.store.updateMeta(tournamentId, record.metaVersion, stored, this.clock.now());
       if (result.ok) {
@@ -3135,6 +3194,130 @@ export class TournamentService {
     const snapshot = await this.lock.runExclusive(() => this.mutate(tournamentId, change));
     this.render();
     return snapshot;
+  }
+
+  // --- simulated players, see sims.ts ------------------------------------------------------------------------------
+
+  private withSimsMoves(meta: ServiceMeta, record: TournamentRecord): ServiceMeta {
+    const settings = settingsOf(record);
+    return playAlong(meta, {
+      seed: record.config.seed,
+      settings: runSettingsOf(settings),
+      knownMaps: knownMapsOf(this.gamemode, settings.teamSize),
+      rules: capacityRulesOf(record),
+      at: this.clock.now(),
+    });
+  }
+
+  /** The active tournament if it may have simulated players, else why not. Asked again under the lock. */
+  private async trialTournament(): Promise<{ record: TournamentRecord } | { refusal: string }> {
+    if (!this.testPlayers) return { refusal: SIM_TEXT.off };
+    const record = await this.store.findActiveByGamemode(this.gamemode.id);
+    if (!record) return { refusal: 'This gamemode has no active tournament.' };
+    return isUnrated(record) ? { record } : { refusal: SIM_TEXT.rated(record.name) };
+  }
+
+  /** Signs simulated players up for the active tournament. For administrators; the caller checks that. */
+  async fillWithSims(input: { count: number; premade: boolean; options: SimsMeta }): Promise<string> {
+    try {
+      return await this.lock.runExclusive(async () => {
+        const found = await this.trialTournament();
+        if ('refusal' in found) return found.refusal;
+        const { record } = found;
+        const { teamSize } = settingsOf(record);
+        let refusal: string | null = null;
+        let added: string[] = [];
+        const snapshot = await this.mutate(record.id, (meta) => {
+          refusal = null;
+          if (!signUpOpen(meta, this.clock.now())) refusal = SIM_TEXT.closed(record.name);
+          else if (simsOf(meta).length + input.count > MAX_SIMS) refusal = SIM_TEXT.tooMany(simsOf(meta).length);
+          if (refusal !== null) return null;
+          const filled = addSims(meta, { ...input, teamSize }, capacityRulesOf(record), this.clock.now());
+          added = filled.added;
+          return filled.meta;
+        });
+        if (refusal !== null) return refusal;
+        console.log(`Tournament ${record.id}: ${added.length} simulated players signed up`);
+        const view = rosterOf(snapshot.record, snapshot.meta);
+        return SIM_TEXT.filled(added, view.enrolled.length, view.capacity.teamCount, view.capacity.canStart);
+      });
+    } catch (error) {
+      console.error(`Could not fill the tournament of ${this.gamemode.id}:`, error);
+      return TEXT.notStored;
+    } finally {
+      this.render();
+    }
+  }
+
+  /** Makes a simulated player do something else than play along. Without a number: all of them, where that makes sense. */
+  async directSim(action: SimAction, number: number | null): Promise<string> {
+    if (number === null && (action === 'miss_ready' || action === 'withdraw')) return SIM_TEXT.which;
+    try {
+      const found = await this.trialTournament();
+      if ('refusal' in found) return found.refusal;
+      const { record } = found;
+      const meta = parseMeta(record.meta);
+      const wanted = number === null ? null : testPlayerId(number);
+      if (wanted !== null && !simsOf(meta).includes(wanted)) return SIM_TEXT.unknown(number as number);
+      if (wanted === null && simsOf(meta).length === 0) return SIM_TEXT.none;
+      if (meta.phase === 'running' && (action === 'withdraw' || action === 'remove')) {
+        if (wanted === null) return SIM_TEXT.notAll;
+        let done = false;
+        const answer = await this.withdrawRunning(record.id, wanted, () => (done = true));
+        return done ? SIM_TEXT.withdrawn(wanted) : answer === TEXT.notStored ? answer : SIM_TEXT.notPlaying(wanted);
+      }
+      return await this.lock.runExclusive(() => this.directSimLocked(record.id, action, wanted));
+    } catch (error) {
+      console.error(`Could not direct a simulated player of ${this.gamemode.id}:`, error);
+      return TEXT.notStored;
+    } finally {
+      this.render();
+    }
+  }
+
+  private async directSimLocked(tournamentId: string, action: SimAction, wanted: string | null): Promise<string> {
+    const loaded = await loadLog(this.store, tournamentId);
+    if (!loaded) return TEXT.unknownTournament;
+    let answer = TEXT.failed;
+    const snapshot = await this.mutate(tournamentId, (meta, record) => {
+      if (record.status !== 'active' || !meta.sims || meta.phase === 'completed' || meta.phase === 'cancelled') {
+        answer = SIM_TEXT.none;
+        return null;
+      }
+      const who = wanted ?? 'All simulated players';
+      switch (action) {
+        case 'miss_ready':
+          answer = SIM_TEXT.willMiss(who);
+          return { ...meta, sims: orderMiss(meta.sims, loaded.state, who) };
+        case 'refuse_vote':
+        case 'vote_again': {
+          const about = wanted === null ? simsOf(meta) : [wanted];
+          const others = (meta.sims.refuseVote ?? []).filter((playerId) => !about.includes(playerId));
+          answer = action === 'refuse_vote' ? SIM_TEXT.refuses(who) : SIM_TEXT.votesAgain(who);
+          return {
+            ...meta,
+            sims: { ...meta.sims, refuseVote: action === 'refuse_vote' ? [...others, ...about] : others },
+          };
+        }
+        case 'withdraw':
+        case 'remove': {
+          if (!signUpOpen(meta, this.clock.now())) {
+            answer = SIM_TEXT.closed(record.name);
+            return null;
+          }
+          const about = activeSims(meta).filter((playerId) => wanted === null || playerId === wanted);
+          if (about.length === 0) {
+            answer = SIM_TEXT.notPlaying(who);
+            return null;
+          }
+          answer = SIM_TEXT.withdrawn(who);
+          return withdrawSims(meta, about, action === 'withdraw', capacityRulesOf(record), this.clock.now());
+        }
+      }
+    });
+    // A game that waits for a vote hears of it at once.
+    if (snapshot.meta.phase === 'running') await this.play(snapshot);
+    return answer;
   }
 
   // --- the council's decisions -------------------------------------------------------------------------------------

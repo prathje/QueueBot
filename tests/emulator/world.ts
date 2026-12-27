@@ -104,6 +104,8 @@ export interface WorldOptions {
   quiet?: boolean;
   /** Sets RESULTS_WEBHOOK_URL; the posts end up in world.webhookPosts. Without it any use of fetch() throws. */
   resultsWebhookUrl?: string;
+  /** Sets TOURNAMENT_TEST_PLAYERS=1: administrators can use simulated players. */
+  testPlayers?: boolean;
   /**
    * What draws the pictures of the tournament messages. Default: `world.images`, a fake that records what it is
    * asked to draw. 'none': the bot cannot draw and shows text. 'real': node-canvas (where it is installed).
@@ -171,7 +173,13 @@ class FakeChartCanvas {
   }
 }
 
-const ENV_KEYS = ['DISCORD_TOKEN', 'GUILD_ID', 'MONGODB_URI', 'RESULTS_WEBHOOK_URL'] as const;
+const ENV_KEYS = [
+  'DISCORD_TOKEN',
+  'GUILD_ID',
+  'MONGODB_URI',
+  'RESULTS_WEBHOOK_URL',
+  'TOURNAMENT_TEST_PLAYERS',
+] as const;
 
 export class ScriptedPlayer {
   constructor(
@@ -488,6 +496,8 @@ export class World {
     delete process.env.MONGODB_URI;
     if (options.resultsWebhookUrl) process.env.RESULTS_WEBHOOK_URL = options.resultsWebhookUrl;
     else delete process.env.RESULTS_WEBHOOK_URL;
+    if (options.testPlayers) process.env.TOURNAMENT_TEST_PLAYERS = '1';
+    else delete process.env.TOURNAMENT_TEST_PLAYERS;
 
     jest.spyOn(globalThis, 'fetch').mockImplementation((async (url: unknown, init?: { body?: string }) => {
       if (!options.resultsWebhookUrl || String(url) !== options.resultsWebhookUrl) {
@@ -525,9 +535,9 @@ export class World {
 
       /* eslint-disable @typescript-eslint/no-require-imports */
       const { QueueBot: Bot } = require('../../src/bot');
-      const { commands } = require('../../src/commands');
+      const { commandsToDeploy } = require('../../src/commands');
       /* eslint-enable @typescript-eslint/no-require-imports */
-      loaded = { QueueBot: Bot, commands };
+      loaded = { QueueBot: Bot, commands: commandsToDeploy() };
     });
     return loaded;
   }

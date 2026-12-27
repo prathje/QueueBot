@@ -17,6 +17,7 @@ import type { CouncilEffect } from './effects';
 import type { Enrolment, Roster } from './enrolment';
 import type { Election } from './election';
 import type { MapVote } from './map_vote';
+import type { SimsMeta } from './sims';
 import type { PremadeTeam, TeamsMeta } from './teams';
 import { DEFAULT_TIMEZONE } from './time';
 
@@ -219,6 +220,8 @@ export interface ServiceMetaV1 extends Roster {
   mapVote?: MapVote;
   /** The council election, see election.ts. */
   election?: Election;
+  /** Simulated players, see sims.ts. Absent in every tournament that never had any. */
+  sims?: SimsMeta;
   // enrolments, nextSeq: see Roster.
 }
 
@@ -315,6 +318,7 @@ export function parseMeta(stored: TournamentMeta): ServiceMeta {
   if (meta.election !== undefined && !(isObject(meta.election) && isObject(meta.election.candidates))) {
     delete meta.election;
   }
+  if (meta.sims !== undefined && !(isObject(meta.sims) && isTime(meta.sims.gameSeconds))) delete meta.sims;
   if (typeof meta.statusMessageId !== 'string') meta.statusMessageId = null;
   if (typeof meta.timezone !== 'string') meta.timezone = DEFAULT_TIMEZONE;
   if (typeof meta.createdBy !== 'string') meta.createdBy = 'system';

@@ -104,6 +104,7 @@ import { allTeams, membersOf, teamById } from './teams';
 import { discordTime, discordTimeWithRelative, parseLocalDateTime, START_FORMAT } from './time';
 import { takeBack } from './undo';
 import { settingsOf } from './render';
+import { mention, testPlayerName } from '../../utils/test_players';
 import { plural } from '../../utils/text';
 
 const MINUTE = 60_000;
@@ -504,7 +505,7 @@ function gamesScreen(ctx: FlowContext, path: readonly string[]): Screen {
     const lineUp = [red, blue].map((id) => {
       const players = state.teams.find((team) => team.id === id)?.players ?? [];
       const short = isShort(state, id) ? ' and **an open place**' : '';
-      return `**${teamLabel(state, id)}**: ${players.map((playerId) => `<@${playerId}>`).join(' ')}${short}`;
+      return `**${teamLabel(state, id)}**: ${players.map((playerId) => mention(playerId)).join(' ')}${short}`;
     });
     return confirm({
       title: `Start ${gameLabel(state, encounter.id, live.gameNumber)} again`,
@@ -594,7 +595,7 @@ function votesScreen(ctx: FlowContext, path: readonly string[]): Screen {
     if (!seats || !holdersOf(ctx.cycle).includes(playerId)) return text(STALE);
     const action = { type: 'out' as const, playerId, tournamentId: seats.tournamentId };
     return confirm({
-      title: `Take <@${playerId}> out of the council election: they lose their seat`,
+      title: `Take ${mention(playerId)} out of the council election: they lose their seat`,
       lines: changeLines(ctx.cycle, withSeatAction(ctx.cycle, { ...action, at: 0, by: '' }), playerId),
       undo: 'Undo gives the seat back, until the next election. Access an administrator took away is not given back.',
       danger: true,
@@ -619,7 +620,7 @@ function votesScreen(ctx: FlowContext, path: readonly string[]): Screen {
       ctx,
       { kind: 'candidateOut', playerId },
       {
-        title: `Take <@${playerId}> out of the council election`,
+        title: `Take ${mention(playerId)} out of the council election`,
         lines: ['They cannot stand again. The votes for them do not count.'],
         undo: 'Undo lets them back in, with their votes.',
         danger: true,
@@ -633,7 +634,7 @@ function votesScreen(ctx: FlowContext, path: readonly string[]): Screen {
     { kind: 'mapRemoved', map: proposal.map },
     {
       title: `Take the map **${inlineName(proposal.map, 60)}** out of the vote`,
-      lines: [`Proposed by <@${proposal.by}>. It cannot be proposed again.`],
+      lines: [`Proposed by ${mention(proposal.by)}. It cannot be proposed again.`],
       undo: 'Undo puts it back, with its votes.',
       danger: true,
     },
@@ -737,7 +738,7 @@ function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
   });
   if (enrolment.status === 'removed') {
     return confirm({
-      title: `Allow <@${key}> to sign up again`,
+      title: `Allow ${mention(key)} to sign up again`,
       lines: ['They are not signed up by this; they have to press Enrol.'],
       undo: 'Undo bars them again.',
       ...proposal('reinstate'),
@@ -745,7 +746,7 @@ function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
   }
   if (why === undefined) {
     return menu(
-      `<@${key}> is ${enrolment.status}.`,
+      `${mention(key)} is ${enrolment.status}.`,
       [
         { value: 'banned', label: 'Remove: banned' },
         { value: 'other', label: 'Remove: another reason…' },
@@ -755,7 +756,7 @@ function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
   }
   if (why !== 'banned' && why !== 'other') return text(STALE);
   return confirm({
-    title: `Remove <@${key}> from the sign-up list`,
+    title: `Remove ${mention(key)} from the sign-up list`,
     lines: ['They cannot sign up again, and get a DM.'],
     undo: 'Undo puts them back in the place they had, with their check-in. The DM cannot be taken back.',
     danger: true,
@@ -805,7 +806,7 @@ function queuesScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const hold = holdOf(actions, playerId);
   if (what === undefined) {
     return menu(
-      `<@${playerId}>: ${status(playerId)}.${hold ? ' **Undo** of that decision lets the rule decide again.' : ''}`,
+      `${mention(playerId)}: ${status(playerId)}.${hold ? ' **Undo** of that decision lets the rule decide again.' : ''}`,
       [
         ...(hold === 'locked' ? [] : [{ value: 'lock', label: 'Lock: no queues until the tournament is over' }]),
         ...(hold === 'released'
@@ -820,8 +821,8 @@ function queuesScreen(ctx: FlowContext, path: readonly string[]): Screen {
   return confirm({
     title:
       what === 'lock'
-        ? `Lock <@${playerId}> out of the queues until the tournament is over`
-        : `Release <@${playerId}> for the queues`,
+        ? `Lock ${mention(playerId)} out of the queues until the tournament is over`
+        : `Release ${mention(playerId)} for the queues`,
     lines:
       what === 'lock'
         ? ['Also when they have nothing left to play. They leave the queues they wait in; a match they are in goes on.']
@@ -952,7 +953,7 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
     if (!outsidersOf(ctx).includes(playerId)) return text(STALE);
     const old = state.teams.find((candidate) => candidate.players.includes(playerId));
     return logProposal(ctx, {
-      title: `Bring <@${playerId}> into the tournament as a standby player`,
+      title: `Bring ${mention(playerId)} into the tournament as a standby player`,
       lines: [
         'They wait at the end of the standby list, cannot join queues meanwhile, and get a DM.',
         ...(old
@@ -984,9 +985,9 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
     const out =
       swap?.type === 'playerSubstituted' ? swap.in : (later[later.length - 1] ?? team.players[team.players.length - 1]);
     return logProposal(ctx, {
-      title: `Bring <@${playerId}> back into ${name}`,
+      title: `Bring ${mention(playerId)} back into ${name}`,
       lines: [
-        ...(free ? [] : [`The team is complete: <@${out}> leaves it (they do not go back to standby).`]),
+        ...(free ? [] : [`The team is complete: ${mention(out)} leaves it (they do not go back to standby).`]),
         ...(team.withdrawn ? ['The team is brought back too.'] : []),
       ],
       fingerprint: `people:${print}`,
@@ -1009,9 +1010,10 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   if (team && action.startsWith('fill:')) {
     if (team.withdrawn) return text(`${name} is out of the tournament (withdrawn): there is no place to fill.`);
     if (!short) return text(`${name} is complete: the place is filled already.`);
-    if (!state.standby.includes(playerId)) return text(`<@${plainName(playerId, 20)}> is not on standby (any more).`);
+    if (!state.standby.includes(playerId))
+      return text(`${testPlayerName(playerId) ?? `<@${plainName(playerId, 20)}>`} is not on standby (any more).`);
     return logProposal(ctx, {
-      title: `<@${playerId}> gets the open place in ${name}`,
+      title: `${mention(playerId)} gets the open place in ${name}`,
       lines: ['They leave the standby list and get a DM. What the team has to play starts right away if it is due.'],
       undo: 'Undo opens the place again; the player is on standby again. DMs cannot be taken back.',
       fingerprint: `people:${print}`,
@@ -1025,7 +1027,7 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const usesStandby = standbyInUse(state);
   if (detail === undefined) {
     return menu(
-      `<@${playerId}> ${team ? `plays in ${name}` : 'is on standby'}${noShows.length > 0 ? ` · ${noShows.length} no-show(s) recorded` : ''}.`,
+      `${mention(playerId)} ${team ? `plays in ${name}` : 'is on standby'}${noShows.length > 0 ? ` · ${noShows.length} no-show(s) recorded` : ''}.`,
       [
         { value: 'remove:noshow', label: 'Remove from the tournament: no-show' },
         { value: 'remove:banned', label: 'Remove from the tournament: banned' },
@@ -1054,7 +1056,7 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   if (what === 'remove' && ['noshow', 'banned', 'other'].includes(arg)) {
     const { shortTeamWaitMinutes } = runSettingsOf(resolveSettings(settingsLevels(state)));
     return logProposal(ctx, {
-      title: `Remove <@${playerId}> from the tournament`,
+      title: `Remove ${mention(playerId)} from the tournament`,
       lines:
         !team || team.withdrawn
           ? []
@@ -1089,7 +1091,7 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   if (what === 'sub' && team) {
     if (!state.standby.includes(arg)) return text(STALE);
     return logProposal(ctx, {
-      title: `Replace <@${playerId}> by <@${arg}> in ${name}`,
+      title: `Replace ${mention(playerId)} by ${mention(arg)} in ${name}`,
       lines: [
         ...(live ? [goesOn] : []),
         ...(usesStandby
@@ -1106,7 +1108,7 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   }
   if (what === 'noshow') {
     return logProposal(ctx, {
-      title: `Record a no-show of <@${playerId}>`,
+      title: `Record a no-show of ${mention(playerId)}`,
       lines: ['Nothing else changes.'],
       undo: 'Undo clears it.',
       fingerprint: `noshow:${playerId}:${noShows.length}`,
@@ -1125,7 +1127,7 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   if (what === 'clear') {
     if (!noShows.some((noShow) => noShow.eventId === arg)) return text(STALE);
     return logProposal(ctx, {
-      title: `Clear the no-show \`${arg}\` of <@${playerId}>`,
+      title: `Clear the no-show \`${arg}\` of ${mention(playerId)}`,
       lines: ['Only the record is cleared. A forfeit it came with stays (undo that forfeit instead).'],
       fingerprint: `noshow:${playerId}:${arg}`,
       lead: ['eventReverted'],
@@ -1462,7 +1464,11 @@ function undoScreen(ctx: FlowContext, id: string): Screen {
     return text('This is undone (or done again) with the button on the message of the poll.');
   if (!decision.undoable) return text(`\`${decision.id}\` cannot be undone: the match it ended is gone.`);
   const who =
-    decision.actor === 'system' ? 'the bot' : /^\d+$/.test(decision.actor) ? `<@${decision.actor}>` : 'somebody';
+    decision.actor === 'system'
+      ? 'the bot'
+      : /^\d+$/.test(decision.actor)
+        ? mention(decision.actor)
+        : (testPlayerName(decision.actor) ?? 'somebody');
   const title = `Undo \`${decision.id}\`: ${who} ${decision.text}`;
   const fingerprint = `undo:${decision.id}`;
 

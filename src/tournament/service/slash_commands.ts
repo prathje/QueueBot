@@ -1,6 +1,7 @@
 /** The slash commands of the tournament layer. They are deployed with the others (src/commands/index.ts). */
 import { PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
 import { MAX_CHECKIN_MINUTES, MAX_NAME_LENGTH, MAX_TEAM_SIZE, MAX_START_NOW_MINUTES } from './limits';
+import { DEFAULT_SIMS, MAX_SIM_GAME_SECONDS, MAX_SIMS } from './sims';
 import { START_FORMAT } from './time';
 
 const gamemodeOption = (option: import('discord.js').SlashCommandStringOption) =>
@@ -133,5 +134,74 @@ export const tournamentCommands = [
     .addStringOption(gamemodeOption),
 ];
 
+/** Only deployed on a bot that allows simulated players (TOURNAMENT_TEST_PLAYERS), see sims.ts. */
+export const testPlayerCommands = [
+  new SlashCommandBuilder()
+    .setName('tournament_test_fill')
+    .setDescription('Trial runs: sign simulated players up for the active unrated tournament (Admin only)')
+    .addIntegerOption((option) =>
+      option
+        .setName('count')
+        .setDescription('How many: 7 and you make four teams of two, 3 and you make four players for 1v1')
+        .setMinValue(1)
+        .setMaxValue(MAX_SIMS)
+        .setRequired(true),
+    )
+    .addBooleanOption((option) =>
+      option.setName('premade').setDescription('They form teams of their own (default: no)').setRequired(false),
+    )
+    .addBooleanOption((option) =>
+      option
+        .setName('decisions')
+        .setDescription('They propose maps and vote on the maps and the council (default: yes)')
+        .setRequired(false),
+    )
+    .addIntegerOption((option) =>
+      option
+        .setName('game_seconds')
+        .setDescription(`How long a game between simulated players takes (default: ${DEFAULT_SIMS.gameSeconds})`)
+        .setMinValue(1)
+        .setMaxValue(MAX_SIM_GAME_SECONDS)
+        .setRequired(false),
+    )
+    .addBooleanOption((option) =>
+      option
+        .setName('scores')
+        .setDescription('Games between them get a made-up score (default: no)')
+        .setRequired(false),
+    )
+    .addStringOption(gamemodeOption)
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+  new SlashCommandBuilder()
+    .setName('tournament_test_sim')
+    .setDescription('Trial runs: make a simulated player misbehave, or take it out (Admin only)')
+    .addStringOption((option) =>
+      option
+        .setName('action')
+        .setDescription('What it does')
+        .setRequired(true)
+        .addChoices(
+          { name: 'Miss the next ready-up', value: 'miss_ready' },
+          { name: 'Refuse to vote for a winner', value: 'refuse_vote' },
+          { name: 'Vote for a winner again', value: 'vote_again' },
+          { name: 'Withdraw', value: 'withdraw' },
+          { name: 'Remove (before the start: with its votes)', value: 'remove' },
+        ),
+    )
+    .addIntegerOption((option) =>
+      option
+        .setName('sim')
+        .setDescription('The number in its name. Left out: all of them (not for a missed ready-up or a withdrawal)')
+        .setMinValue(1)
+        .setMaxValue(MAX_SIMS)
+        .setRequired(false),
+    )
+    .addStringOption(gamemodeOption)
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+];
+
 /** The commands the TournamentManager handles. */
-export const TOURNAMENT_COMMAND_NAMES: ReadonlySet<string> = new Set(tournamentCommands.map((command) => command.name));
+export const TOURNAMENT_COMMAND_NAMES: ReadonlySet<string> = new Set(
+  [...tournamentCommands, ...testPlayerCommands].map((command) => command.name),
+);

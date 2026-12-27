@@ -1,7 +1,8 @@
 import { SlashCommandBuilder, PermissionFlagsBits } from 'discord.js';
+import { config } from '../config/environment';
 import { MAX_MAP_NAME, MAX_REASON } from '../utils/text';
 import { exportCommands } from './export';
-import { tournamentCommands } from '../tournament/service/slash_commands';
+import { testPlayerCommands, tournamentCommands } from '../tournament/service/slash_commands';
 
 // Simple array of command data for deployment
 export const commands = [
@@ -111,3 +112,6 @@ export const commands = [
   ...exportCommands,
   ...tournamentCommands,
 ];
+
+/** What this bot registers with Discord: the commands for simulated players only where those are allowed. */
+export const commandsToDeploy = () => [...commands, ...(config.tournament.testPlayers ? testPlayerCommands : [])];

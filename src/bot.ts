@@ -39,7 +39,7 @@ import {
 import { TEXT } from './tournament/service/render';
 import { RestoredBlock, restoreQueueBlocks } from './tournament/service/restore_block';
 import type { TournamentImageRenderer } from './tournament/service/images';
-import { TOURNAMENT_COMMAND_NAMES } from './tournament/service/slash_commands';
+import { testPlayerCommands, TOURNAMENT_COMMAND_NAMES } from './tournament/service/slash_commands';
 
 /** The part of a match id that the name of its channel shows (`match-<these characters>`). */
 const SHORT_MATCH_ID_LENGTH = 8;
@@ -49,7 +49,7 @@ const SHORT_MATCH_ID_LENGTH = 8;
  * /tournament_info, which the tournament council may use too (the tournament layer checks that itself).
  */
 const ADMIN_COMMAND_NAMES: ReadonlySet<string> = new Set(
-  commands
+  [...commands, ...testPlayerCommands]
     .filter((command) => {
       const permissions = command.default_member_permissions;
       return permissions != null && (BigInt(permissions) & PermissionFlagsBits.Administrator) !== 0n;
@@ -405,6 +405,7 @@ export class QueueBot {
         guild: this.guild!,
         store,
         images: this.tournamentImages,
+        testPlayers: config.tournament.testPlayers,
       });
       const gamemodes = this.getGamemodes().filter((gamemode) => gamemode.getCategory() !== null);
       const enabled = (gamemode: Gamemode): boolean => hasTournaments(gamemode.getConfig());

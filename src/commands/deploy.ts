@@ -1,5 +1,5 @@
 import { REST, Routes } from 'discord.js';
-import { commands } from './index';
+import { commandsToDeploy } from './index';
 import { config } from '../config/environment';
 
 export async function deployCommands(applicationId: string): Promise<void> {
@@ -8,7 +8,7 @@ export async function deployCommands(applicationId: string): Promise<void> {
   try {
     console.log('Started refreshing application (/) commands.');
 
-    const commandData = commands.map((command) => command.toJSON());
+    const commandData = commandsToDeploy().map((command) => command.toJSON());
 
     await rest.put(Routes.applicationGuildCommands(applicationId, config.discord.guildId), { body: commandData });
 

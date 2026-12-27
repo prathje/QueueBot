@@ -13,6 +13,10 @@ export const config = {
   api: {
     resultsWebhookUrl: process.env.RESULTS_WEBHOOK_URL || '',
   },
+  tournament: {
+    /** Administrators may fill unrated tournaments with simulated players. For test servers. */
+    testPlayers: ['1', 'true'].includes((process.env.TOURNAMENT_TEST_PLAYERS ?? '').trim().toLowerCase()),
+  },
 };
 
 export function validateEnvironment(): void {

@@ -7,6 +7,7 @@ import { inlineName } from '../format';
 import { setBarred, setClosed } from './election';
 import { setMapRemoved } from './map_vote';
 import type { ServiceMeta } from './meta';
+import { mention } from '../../utils/test_players';
 import { dissolveTeam, membersOf, PremadeTeam, restoreTeam, teamById } from './teams';
 
 export type CouncilEffect =
@@ -34,13 +35,13 @@ export function describeEffect(effect: CouncilEffect): string {
     case 'electionReopened':
       return 'opened the council election again';
     case 'candidateOut':
-      return `took <@${effect.playerId}> out of the council election`;
+      return `took ${mention(effect.playerId)} out of the council election`;
     case 'candidateBack':
-      return `let <@${effect.playerId}> back into the council election`;
+      return `let ${mention(effect.playerId)} back into the council election`;
     case 'queueLocked':
-      return `locked <@${effect.playerId}> out of the queues until the tournament is over`;
+      return `locked ${mention(effect.playerId)} out of the queues until the tournament is over`;
     case 'queueReleased':
-      return `released <@${effect.playerId}> for the queues`;
+      return `released ${mention(effect.playerId)} for the queues`;
   }
 }
 

@@ -18,10 +18,11 @@ import { placeOf } from './running';
 import { discordTime, discordTimeWithRelative } from './time';
 import { settingsOf } from './render';
 import { runSettingsOf } from './running';
+import { testPlayerName } from '../../utils/test_players';
 import { safeCut, titleName } from '../../utils/text';
 
 const mention = (id: string): string =>
-  /^\d+$/.test(id) ? `<@${id}>` : id === 'system' ? 'the bot' : inlineName(id, 40);
+  /^\d+$/.test(id) ? `<@${id}>` : id === 'system' ? 'the bot' : (testPlayerName(id) ?? inlineName(id, 40));
 
 export const teamLabel = (state: TournamentState, teamId: string | null, max = 60): string =>
   inlineName(state.teams.find((team) => team.id === teamId)?.name ?? '?', max);
@@ -252,9 +253,9 @@ export function logDecisions(state: TournamentState): Decision[] {
 function describeAction(action: CouncilAction, actions: readonly CouncilAction[]): string {
   switch (action.type) {
     case 'removed':
-      return `removed <@${action.playerId}> from the sign-up list`;
+      return `removed ${mention(action.playerId ?? '')} from the sign-up list`;
     case 'readmitted':
-      return `allowed <@${action.playerId}> to sign up again`;
+      return `allowed ${mention(action.playerId ?? '')} to sign up again`;
     case 'startMoved':
       return (
         `moved the start to ${action.after ? discordTimeWithRelative(action.after.startAt) : '?'}` +
@@ -416,7 +417,7 @@ export function effectLines(before: TournamentState, after: TournamentState, now
 
 /** Who gets into a team or leaves one by an undo, and which teams are out or back. For the confirm step. */
 export function teamLines(before: TournamentState, after: TournamentState): string[] {
-  const list = (playerIds: readonly string[]): string => playerIds.map((playerId) => `<@${playerId}>`).join(', ');
+  const list = (playerIds: readonly string[]): string => playerIds.map(mention).join(', ');
   return after.teams.flatMap((team) => {
     const old = before.teams.find((candidate) => candidate.id === team.id);
     if (!old) return [];

@@ -4,7 +4,18 @@
  * the queue services; the implementation is src/services/tournament_bridge.ts.
  */
 import type { CategoryChannel, TextChannel } from 'discord.js';
-import type { MatchEndEvent, MatchExtraAccess, MatchStalledEvent } from '../../services/match_handler';
+import type { MatchEndEvent, MatchExtraAccess, MatchStalledEvent, StandIn } from '../../services/match_handler';
+
+/** How the simulated players of a trial tournament play one game, see sims.ts. */
+export interface SimPlan {
+  /** Those who do not ready up. */
+  notReady: string[];
+  /** Those who do not vote for a winner. */
+  notVoting: string[];
+  /** Who wins when only simulated players play, and after how long. */
+  winner: 1 | 2;
+  gameMs: number;
+}
 
 /** One game of an encounter, to be run as a match. */
 export interface TournamentMatchSpec {
@@ -44,6 +55,10 @@ export interface TournamentMatchSpec {
   voiceChannelIds?: readonly [string, string];
   /** Right before the voice channels are deleted; 'keep' leaves them to the tournament. Waited for (bounded). */
   onVoiceClosing(channelIds: [string | null, string | null]): Promise<'delete' | 'keep'>;
+  /** Only with simulated players among the teams; sim_ports.ts turns it into a simulated match, or into `standIns`. */
+  sims?: SimPlan;
+  /** Who plays along without an account. They are not in the teams then. */
+  standIns?: readonly StandIn[];
 }
 
 /** A running tournament match: the part of MatchHandler the tournament layer uses. */
@@ -74,6 +89,10 @@ export interface LiveMatch {
   /** Takes a retirePlayer back: they may vote again. */
   restorePlayer(playerId: string): boolean;
   getRetiredPlayers(): string[];
+  /** Only in a match with simulated players: who they are, and the votes with theirs. */
+  getStandIns?(): { players: string[]; votes: { team1: string[]; team2: string[] } };
+  /** Lets a simulated player vote, or not. */
+  setStandInVotes?(playerId: string, votes: boolean): Promise<void>;
 }
 
 /** A stored result of a tournament game (a MatchResult with a tournament context). */
@@ -107,10 +126,14 @@ export interface AcceptedGame {
   at: number;
   /** Discord id of who forced it. */
   forcedBy?: string;
+  /** See ResultVerdict. */
+  test?: true;
 }
 
 /** What becomes of a stored result: it counts for the tournament (and the ratings, if those are on), or not at all. */
-export type ResultVerdict = { accepted: true; rated: boolean } | { accepted: false; reason: string };
+export type ResultVerdict =
+  /** `test`: from a tournament with simulated players; it is not sent to the results webhook. */
+  { accepted: true; rated: boolean; test?: true } | { accepted: false; reason: string };
 
 export interface TournamentPorts {
   /**

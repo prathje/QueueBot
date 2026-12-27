@@ -23,6 +23,7 @@ import {
   TextChannel,
   VoiceChannel,
 } from 'discord.js';
+import { isTestPlayer } from '../../utils/test_players';
 
 export const LOUNGE_VOICE_NAME = 'Weekly Lounge';
 export const COUNCIL_VOICE_NAME = 'Weekly Council';
@@ -345,6 +346,7 @@ export async function fetchMember(
   userId: string,
   options: { force?: boolean } = {},
 ): Promise<GuildMember | null> {
+  if (isTestPlayer(userId)) return null;
   try {
     return await guild.members.fetch(options.force ? { user: userId, force: true } : userId);
   } catch {
@@ -360,6 +362,7 @@ const UNKNOWN_MEMBER = 10007;
  * when it could not say (a timeout, an outage): nothing may be concluded from that.
  */
 export async function lookUpMember(guild: Guild, userId: string): Promise<GuildMember | 'gone' | 'unknown'> {
+  if (isTestPlayer(userId)) return 'unknown';
   try {
     return await guild.members.fetch({ user: userId, force: true });
   } catch (error) {

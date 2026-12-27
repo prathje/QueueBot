@@ -3,6 +3,7 @@
  * bot. The block is in memory only; the first step of the runner sets it too, but that comes after the queues are up,
  * and a participant could join one in between.
  */
+import { withoutTestPlayers } from '../../utils/test_players';
 import { replay } from '../reducer';
 import type { TournamentStore } from '../storage/types';
 import { parseMeta, ServiceMeta } from './meta';
@@ -37,7 +38,13 @@ async function blockOf(
   const state = replay(loaded.record.config, loaded.events);
   // The layout is in the log from the start on, also when the bot died before the phase said so.
   if (!state.layout) return null;
-  return { id: record.id, name: record.name, ...keptOutOf(state, meta, now) };
+  const { players, byCouncil } = keptOutOf(state, meta, now);
+  return {
+    id: record.id,
+    name: record.name,
+    players: withoutTestPlayers(players),
+    byCouncil: withoutTestPlayers(byCouncil),
+  };
 }
 
 /**

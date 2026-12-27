@@ -21,6 +21,7 @@ import type { MatchEndEvent, MatchExtraAccess, MatchStalledEvent } from '../../s
 import type { GamemodeConfig } from '../../types';
 import { alertAdmins } from '../../services/admin_alerts';
 import {
+  enterScore,
   forfeitEncounter,
   gameSettings,
   recordNoShow,
@@ -62,6 +63,9 @@ import { ScorableGame, ScorableGames, SCORE_TEXT, scoreRow } from './scores';
 import { holdsOf, keptOutOf } from './queue_hold';
 import { BUSY, missedReadyUps, PLACE_OPEN, shortTeamsOf, WaitingEncounter, waitingEncounters } from './short_teams';
 import { VoiceMover } from './voice';
+import { isTestPlayer, mention } from '../../utils/test_players';
+import { isSimMatch, simMatchId } from './sim_ports';
+import { refusesVote, simPlanOf, simScore } from './sims';
 import { plural, pluralWord, wholeLines } from '../../utils/text';
 import { withTimeout } from '../../utils/timeout';
 
@@ -246,9 +250,12 @@ export const MAX_UNDECIDED_REMINDERS = 6;
 /** The next game of an encounter starts at once; when it has not by then, the players go back to the lounge. */
 const KEEP_VOICE_MS = 60 * 1000;
 
-const mentions = (playerIds: readonly string[]): string => playerIds.map((id) => `<@${id}>`).join(' ');
+const mentions = (playerIds: readonly string[]): string => playerIds.map(mention).join(' ');
 const sameMembers = (a: readonly string[], b: readonly string[]): boolean =>
   a.length === b.length && a.every((id) => b.includes(id));
+
+/** For the results of a tournament with simulated players, see ResultVerdict. */
+const testOf = (meta: ServiceMeta): { test?: true } => (meta.sims ? { test: true } : {});
 
 /** How a game stood: "Red 1, Blue 2 (4 players, 3 votes needed)". */
 export function votesText(game: Pick<GameSnapshot, 'votes' | 'players'>): string {
@@ -261,8 +268,11 @@ export function votesText(game: Pick<GameSnapshot, 'votes' | 'players'>): string
 /** What the council can do about a match that is not decided by its players. */
 export function howToDecide(matchId: string): string {
   const id = matchId.slice(0, 8);
+  const console =
+    'Decide with **Matches & results** on the console: set the result, or start the game again with a new match. ';
+  if (isSimMatch(matchId)) return console.trimEnd();
   return (
-    'Decide with **Matches & results** on the console: set the result, or start the game again with a new match. ' +
+    console +
     `Administrators can also use \`/match_force_result match:${id} team:red\` (team A) or \`team:blue\` (team B), ` +
     `and \`/match_cancel match:${id}\` (a new match follows).`
   );
@@ -596,7 +606,7 @@ export class TournamentRunner {
     const tournamentId = snapshot.record.id;
     try {
       const log = await loadLog(this.host.store, tournamentId);
-      if (log) await this.restoreResults(tournamentId, log.state);
+      if (log) await this.restoreResults(snapshot, log.state);
       const results = await this.host.ports.storedResults(tournamentId);
       if (results.length === 0) return;
       const now = this.host.now();
@@ -616,7 +626,7 @@ export class TournamentRunner {
               continue;
             }
             if (encounter.games.some((game) => game.matchId === result.matchId && game.result)) {
-              verdicts.set(result.matchId, { accepted: true, rated });
+              verdicts.set(result.matchId, { accepted: true, rated, ...testOf(snapshot.meta) });
               continue;
             }
             if (encounter.games[result.gameNumber - 1]?.result) {
@@ -640,7 +650,7 @@ export class TournamentRunner {
               refuse(reported.error.message);
               continue;
             }
-            verdicts.set(result.matchId, { accepted: true, rated });
+            verdicts.set(result.matchId, { accepted: true, rated, ...testOf(snapshot.meta) });
             bundle(batch.events.slice(first), ['gameReported']);
             batch.advance(now);
           }
@@ -685,7 +695,8 @@ export class TournamentRunner {
    * The tournament is over (or cancelled): every stored result that is still open gets its verdict from the log as it
    * is. One the log does not have never counts for the ratings. Rejects when that could not be stored.
    */
-  async settleRest(tournamentId: string, state: TournamentState): Promise<void> {
+  async settleRest(snapshot: RunnerSnapshot, state: TournamentState): Promise<void> {
+    const tournamentId = snapshot.record.id;
     await this.settleResults();
     for (const result of await this.host.ports.storedResults(tournamentId)) {
       const encounter = state.encounters[result.encounterId];
@@ -693,17 +704,17 @@ export class TournamentRunner {
       await this.host.ports.settleResult(
         result.matchId,
         known
-          ? { accepted: true, rated: encounter.settings.rated }
+          ? { accepted: true, rated: encounter.settings.rated, ...testOf(snapshot.meta) }
           : { accepted: false, reason: 'the tournament was over before the result was counted' },
       );
     }
     if (this.unsettled.size > 0) throw new Error('some results are not settled yet');
-    await this.restoreResults(tournamentId, state);
+    await this.restoreResults(snapshot, state);
   }
 
-  private async restoreResults(tournamentId: string, state: TournamentState): Promise<void> {
-    const games = acceptedGames(state);
-    if (games.length > 0) await this.host.ports.restoreResults(tournamentId, games);
+  private async restoreResults({ record, meta }: RunnerSnapshot, state: TournamentState): Promise<void> {
+    const games = acceptedGames(state).map((game) => ({ ...game, ...testOf(meta) }));
+    if (games.length > 0) await this.host.ports.restoreResults(record.id, games);
   }
 
   /**
@@ -743,7 +754,7 @@ export class TournamentRunner {
           tournamentId,
           (state) => {
             notes.length = 0;
-            return this.eventsForOutcome(state, outcome, notes);
+            return this.eventsForOutcome(state, outcome, notes, snapshot);
           },
           this.cacheFor(snapshot.meta),
         );
@@ -767,7 +778,7 @@ export class TournamentRunner {
         continue;
       }
       this.outcomes = this.outcomes.filter((candidate) => candidate !== outcome);
-      if (outcome.verdict?.accepted) this.offerScore(outcome.entry, stored);
+      if (outcome.verdict?.accepted && !isSimMatch(outcome.entry.matchId)) this.offerScore(outcome.entry, stored);
       if (outcome.verdict) this.unsettled.set(outcome.entry.matchId, outcome.verdict);
       // An earlier attempt whose reply was lost did arrive: the retry had nothing to add, and what that attempt
       // wanted to say is said now.
@@ -797,7 +808,12 @@ export class TournamentRunner {
   }
 
   /** The events an ended match adds to the log; none when it changes nothing (any more). */
-  private eventsForOutcome(state: TournamentState, outcome: Outcome, notes: Note[]): TournamentEvent[] {
+  private eventsForOutcome(
+    state: TournamentState,
+    outcome: Outcome,
+    notes: Note[],
+    { record, meta }: RunnerSnapshot,
+  ): TournamentEvent[] {
     const { entry, event } = outcome;
     const now = this.host.now();
     const batch = new EventBatch(state);
@@ -819,7 +835,7 @@ export class TournamentRunner {
         ),
       );
       outcome.verdict = reported.ok
-        ? { accepted: true, rated: encounter?.settings.rated ?? false }
+        ? { accepted: true, rated: encounter?.settings.rated ?? false, ...testOf(meta) }
         : { accepted: false, reason: reported.error.message };
       if (!reported.ok) {
         notes.push(
@@ -837,6 +853,13 @@ export class TournamentRunner {
         if (lead?.type === 'gameReported' && said?.reason) lead.reason = said.reason;
         const note = this.resultNote(state, outcome, said?.reason);
         notes.push(decision ? { council: note, undo: decision } : note);
+        const { encounterId, gameNumber } = entry;
+        if (meta.sims?.scores && isSimMatch(entry.matchId)) {
+          const side = event.winningTeam === 1 ? 'A' : 'B';
+          const score = simScore(record.config.seed, encounterId, gameNumber, side);
+          const by: CommandContext = { now, actor: (side === 'A' ? entry.teamA : entry.teamB)[0], role: 'player' };
+          batch.run((current) => enterScore(current, { encounterId, gameNumber, side, score }, by));
+        }
       }
       batch.advance(now);
       return batch.events;
@@ -894,7 +917,7 @@ export class TournamentRunner {
     const facts = `Votes: ${votesText(game)} · ${duration}.`;
     const link = game.channelId ? ` <#${game.channelId}>` : '';
     if (event.resultSource === 'forced') {
-      const by = event.forcedBy ? ` (<@${event.forcedBy}>)` : '';
+      const by = event.forcedBy ? ` (${mention(event.forcedBy)})` : '';
       const why = reason ?? event.detail;
       return (
         `🛠️ The result of ${where} was set by the council${by}: ${winner} wins against ${loser}` +
@@ -902,9 +925,10 @@ export class TournamentRunner {
       );
     }
     const limit = runSettingsOf(state.encounters[entry.encounterId]?.settings ?? { extra: {} }).suspiciousGameMinutes;
-    const short = game.playedMs !== null && game.playedMs < limit * 60_000;
+    const simulated = isSimMatch(entry.matchId);
+    const short = !simulated && game.playedMs !== null && game.playedMs < limit * 60_000;
     return (
-      `🏁 ${where}: ${winner} (${redWon ? 'Red' : 'Blue'}) wins against ${loser}. ${facts}${link}` +
+      `🏁 ${where}: ${winner} (${redWon ? 'Red' : 'Blue'}) wins against ${loser}. ${simulated ? 'A simulated game. ' : ''}${facts}${link}` +
       (short
         ? `\n⚠️ **Suspiciously short game**: decided ${gameDurationText(game.playedMs as number)} after the start ` +
           `(less than ${plural(limit, 'minute')}). Was it really played?`
@@ -1150,7 +1174,11 @@ export class TournamentRunner {
     for (const { entry, event } of stalls) {
       if (entry.tournamentId !== snapshot.record.id) continue;
       const channelId = entry.handle?.getMatch().discordChannelId;
-      const link = channelId ? `<#${channelId}>` : 'its channel';
+      const link = channelId
+        ? `<#${channelId}>`
+        : isSimMatch(entry.matchId)
+          ? 'only simulated players play it'
+          : 'its channel';
       const how = howToDecide(entry.matchId);
       if (event.kind === 'vote_timeout') {
         entry.undecided = { toldAt: this.host.now(), reminders: 0 };
@@ -1295,6 +1323,11 @@ export class TournamentRunner {
         for (const playerId of [...entry.teamA, ...entry.teamB]) {
           if (!now.includes(playerId)) entry.handle.retirePlayer(playerId);
           else if (retired.includes(playerId)) entry.handle.restorePlayer(playerId);
+          if (isTestPlayer(playerId)) {
+            void entry.handle
+              .setStandInVotes?.(playerId, !refusesVote(snapshot.meta, playerId))
+              .catch((error) => console.error(`Could not set the vote of ${playerId}:`, error));
+          }
         }
       }
       const channelId = entry.handle.getMatch().discordChannelId;
@@ -1585,7 +1618,7 @@ export class TournamentRunner {
     });
     const entry: LiveEntry = {
       tournamentId,
-      matchId: uuidv4(),
+      matchId: [...teamA, ...teamB].every(isTestPlayer) ? simMatchId(uuidv4()) : uuidv4(),
       encounterId: encounter.id,
       gameNumber,
       teamA,
@@ -1605,6 +1638,11 @@ export class TournamentRunner {
       const left = kept.players.filter((playerId) => !teamA.includes(playerId) && !teamB.includes(playerId));
       void this.voice.release(tournamentId, left, kept.channelIds);
     }
+    const sims = simPlanOf(snapshot.meta, state, snapshot.record.config.seed, {
+      encounterId: encounter.id,
+      gameNumber,
+      players: [...teamA, ...teamB],
+    });
     const spec: TournamentMatchSpec = {
       matchId: entry.matchId,
       tournamentId,
@@ -1634,6 +1672,7 @@ export class TournamentRunner {
       },
       ...(kept ? { voiceChannelIds: kept.channelIds } : {}),
       onVoiceClosing: (channelIds) => this.voiceClosing(entry, channelIds),
+      ...(sims ? { sims } : {}),
       onStalled: (event) => {
         if (this.stopped || entry.ended) return;
         this.stalls.push({ entry, event });
@@ -1964,9 +2003,9 @@ export class TournamentRunner {
       const channelId = this.channelOf(encounter.id);
       if (channelId) return `<#${channelId}>`;
       if (encounterOutcome(encounter).decided) return 'decided';
-      return [encounter.teamA, encounter.teamB].some((id) => isShort(state, id))
-        ? 'waits for a new player'
-        : 'the match channel follows';
+      const teams = state.teams.filter(({ id }) => id === encounter.teamA || id === encounter.teamB);
+      if (teams.some(({ id }) => isShort(state, id))) return 'waits for a new player';
+      return teams.flatMap(({ players }) => players).every(isTestPlayer) ? 'simulated' : 'the match channel follows';
     };
     const final = state.final && state.final.encounterId === key ? state.encounters[key] : null;
     if (final) {

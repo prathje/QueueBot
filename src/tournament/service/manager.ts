@@ -31,7 +31,8 @@ import type { TournamentImageRenderer } from './images';
 import { BUTTON_PREFIX } from './ids';
 import { settingsOf, TEXT } from './render';
 import type { CouncilInteraction } from './council';
-import { ButtonReply, Clock, systemClock, TournamentService } from './service';
+import { ButtonReply, Clock, SIM_ACTIONS, systemClock, TournamentService } from './service';
+import { DEFAULT_SIMS } from './sims';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, parseLocalDateTime } from './time';
 import { withTimeout } from '../../utils/timeout';
 import { clickTime } from '../../utils';
@@ -58,6 +59,8 @@ export interface TournamentManagerOptions {
   idleTickIntervalMs?: number;
   /** Draws the pictures of the status messages. Default: node-canvas, where it is installed. */
   images?: TournamentImageRenderer;
+  /** See TournamentServiceOptions.testPlayers. */
+  testPlayers?: boolean;
 }
 
 /** The shutdown waits this long for clicks and commands that are being worked on. */
@@ -133,6 +136,7 @@ export class TournamentManager {
   /** The tick that is running, so that a slow one is not overtaken by the next. */
   private ticking: Promise<void> | null = null;
   private readonly images: TournamentImageRenderer | undefined;
+  private readonly testPlayers: boolean;
   /** Clicks and commands that are being worked on. */
   private readonly inFlight = new Set<Promise<unknown>>();
 
@@ -142,6 +146,7 @@ export class TournamentManager {
     this.store = options.store;
     this.clock = options.clock ?? systemClock;
     this.images = options.images;
+    this.testPlayers = options.testPlayers === true;
     this.tickIntervalMs = options.tickIntervalMs ?? TICK_INTERVAL_MS;
     this.idleTickIntervalMs = Math.max(this.tickIntervalMs, options.idleTickIntervalMs ?? IDLE_TICK_INTERVAL_MS);
   }
@@ -172,6 +177,7 @@ export class TournamentManager {
         clock: this.clock,
         ports: gamemode.ports,
         images: this.images,
+        testPlayers: this.testPlayers,
         // A tournament appeared (created, or found in the store) or was changed: back to the short interval.
         onActive: () => this.schedule(),
       });
@@ -597,6 +603,38 @@ export class TournamentManager {
           `**${inlineName(moved.value.record.name, 100)}** now starts ${discordTimeWithRelative(moved.value.meta.startAt)}. ` +
             `Check-in is open in <#${moved.value.meta.channels.weeklyChannelId}>: everybody who wants to play has to ` +
             'press **Check in** before the start.',
+        );
+        return;
+      }
+      case 'tournament_test_fill': {
+        if (!isAdmin) {
+          await answer('You need to be an administrator to use this command.');
+          return;
+        }
+        const { options } = interaction;
+        await answer(
+          await service.fillWithSims({
+            count: options.getInteger('count', true),
+            premade: options.getBoolean('premade') ?? false,
+            options: {
+              gameSeconds: options.getInteger('game_seconds') ?? DEFAULT_SIMS.gameSeconds,
+              scores: options.getBoolean('scores') ?? DEFAULT_SIMS.scores,
+              decisions: options.getBoolean('decisions') ?? DEFAULT_SIMS.decisions,
+            },
+          }),
+        );
+        return;
+      }
+      case 'tournament_test_sim': {
+        if (!isAdmin) {
+          await answer('You need to be an administrator to use this command.');
+          return;
+        }
+        const action = SIM_ACTIONS.find((known) => known === interaction.options.getString('action', true));
+        await answer(
+          action
+            ? await service.directSim(action, interaction.options.getInteger('sim'))
+            : 'The bot does not know this tournament command.',
         );
         return;
       }

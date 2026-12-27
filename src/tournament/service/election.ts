@@ -14,6 +14,7 @@
  *
  * What the elected get (access to the council channel) is seats.ts.
  */
+import { isTestPlayer } from '../../utils/test_players';
 import { isActive } from './enrolment';
 import type { ServiceMeta } from './meta';
 
@@ -127,7 +128,10 @@ export function countElection(
     signedUp(meta, playerId) && admitted.has(playerId) && !gone.has(playerId);
   // The council's decisions left aside: they are applied when it is asked who has a seat.
   const everybody = candidatesOf({ ...meta, election: { ...election, barred: [] } });
-  const ranking = standings(meta, plays, everybody).filter(({ votes }) => votes >= minVotes);
+  // A simulated player votes, but has no use for a seat.
+  const ranking = standings(meta, plays, everybody).filter(
+    ({ playerId, votes }) => votes >= minVotes && !isTestPlayer(playerId),
+  );
   const elected = seatedBy(idsOf(ranking), seats, new Set(election.barred));
   const winners = ranking.filter(({ playerId }) => elected.includes(playerId));
   return { ...election, result: { at, winners, candidates: candidatesOf(meta).length, ranking, seats } };

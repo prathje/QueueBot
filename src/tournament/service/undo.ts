@@ -14,6 +14,7 @@ import { holdOf } from './queue_hold';
 import { beforeStart, checkinsOf, moveStart, startTimesOf, withCheckins } from './start_times';
 import { membersOf, PremadeTeam, restoreWithTeam, teamById, teamsOf } from './teams';
 import { discordTimeWithRelative } from './time';
+import { mention } from '../../utils/test_players';
 
 /** Marks an action as undone (or as standing again); an undo that is undone brings its own target back. */
 function toggle(actions: CouncilAction[], id: string, undoneBy: string | undefined): void {
@@ -241,7 +242,7 @@ function takeBackHold(
   if (meta.phase !== 'running') return settled(meta, decided);
   const { playerId } = decided;
   const [was, is] = [holdOf(meta.council?.actions ?? [], playerId), holdOf(after, playerId)];
-  const who = `<@${playerId}>`;
+  const who = mention(playerId);
   const standing = after.filter(
     ({ type, undoneBy, effect }) => type === 'effect' && !undoneBy && effect && keyOf(effect) === keyOf(decided),
   );
@@ -334,7 +335,7 @@ function takeBackRemoval(
     return canJoin
       ? tooLate(
           meta,
-          `To let <@${playerId}> play after all, use **Players & teams** → **Standby players** on the console.`,
+          `To let ${mention(playerId)} play after all, use **Players & teams** → **Standby players** on the console.`,
         )
       : tooLate(
           meta,

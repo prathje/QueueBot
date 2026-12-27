@@ -42,6 +42,7 @@ import { rankMaps } from './map_vote';
 import { teamLines } from './player_render';
 import { closeCheckIn, runSettingsOf, standbyInUse } from './running';
 import { discordTime, discordTimeWithRelative } from './time';
+import { mention } from '../../utils/test_players';
 import { plural, pluralWord, safeCut, titleName, wholeLines } from '../../utils/text';
 
 export { BUTTON_PREFIX, buttonId, plural };
@@ -51,8 +52,6 @@ const LIST_BUDGET = 900;
 /** Discord: at most 6000 characters and 25 fields in one embed; the other fields need some of both. */
 const EMBED_BUDGET = 5700;
 const MAX_ENCOUNTER_FIELDS = 14;
-
-const mention = (playerId: string): string => `<@${playerId}>`;
 
 /** The settings of a tournament as they are now: what it was created with, and what the council changed since. */
 export function settingsLevelsOf(record: TournamentRecord): SettingsLevels {

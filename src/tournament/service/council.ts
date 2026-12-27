@@ -61,6 +61,7 @@ import { capacityRulesOf, TEXT } from './render';
 import type { PlaceProposal, RunnerSnapshot } from './runner';
 import { PostRecord, seatActionsOf, seatsOf, withSeatAction } from './seat_record';
 import { isGone } from './status_message';
+import { testPlayerName } from '../../utils/test_players';
 import { withTimeout } from '../../utils/timeout';
 import { withAction } from './undo';
 import { linesInParts, safeCut, wholeLines } from '../../utils/text';
@@ -345,7 +346,8 @@ export class CouncilDesk {
     const loaded = await loadLog(this.host.store, tournamentId);
     if (!loaded) return TEXT.unknownTournament;
     const teamId = out ? loaded.state.teams.find(({ players }) => players.includes(out))?.id : team;
-    if (!teamId) return `<@${inlineName(out, 20)}> is not in a team (any more): there is nobody to replace.`;
+    if (!teamId)
+      return `${testPlayerName(out) ?? `<@${inlineName(out, 20)}>`} is not in a team (any more): there is nobody to replace.`;
     const step = out ? [`p:${out}`, `sub:${substitute}`] : [`fill:${substitute}`];
     return this.begin(this.open(userId, tournamentId, ['people', teamId, ...step]));
   }
