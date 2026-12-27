@@ -292,6 +292,39 @@ describe('the tournament while Discord hangs', () => {
     expect(world.textChannels(/-r1-m/).length).toBe(4);
   });
 
+  it.each(['cancelled', 'stopped'])(
+    'a match whose set-up succeeds after the tournament was %s ends at once',
+    async (how) => {
+      world = await World.start();
+      const players = crowd(world, 4);
+      await start(players);
+      // The channels are there, the first message in them hangs.
+      const release = hang(world, 'channel.send', ({ name }) => /-r1-m/.test(name));
+      await world.advance(START_NOW_MINUTES * MINUTE + GRACE_MS + TICK_MS);
+      expect(world.textChannels(/-r1-m/).length).toBe(2);
+      const bridge = world.bot!.getTournamentBridge('duel')!;
+      const before = players.map((player) => dmTexts(player).length);
+      if (how === 'cancelled') {
+        const asked = await world.drive(
+          world.admin().trySlash('tournament_cancel', { in: weeklyChannel(world), options: { reason: 'test' } }),
+        );
+        if (asked.message?.buttons.length) await world.drive(world.admin().click(asked.message, /cancel/i));
+        expect(lastTournament(world).record.status).toBe('cancelled');
+        release();
+        await world.advance(10_000);
+      } else {
+        const stopping = world.shutdownBot();
+        await world.advance(1000);
+        release();
+        await stopping;
+      }
+      expect(players.map((player) => bridge.isInMatch(player.id))).toEqual([false, false, false, false]);
+      // Nobody is sent to a match that is over.
+      const told = players.flatMap((player, index) => dmTexts(player).slice(before[index]));
+      expect(told.filter((text) => text.includes('Your match'))).toEqual([]);
+    },
+  );
+
   it('a match that is ready only after the tournament was cancelled is closed again', async () => {
     world = await World.start();
     const players = crowd(world, 4);
