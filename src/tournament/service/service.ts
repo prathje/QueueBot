@@ -147,7 +147,7 @@ import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, formatLocalDate
 import { settleTeams, teamById } from './teams';
 import { forEachBounded, withTimeout } from './timeout';
 import { DEFAULT_WEEKLY_NAME, enrolVoters, weeklyName } from './weekly';
-import { WeeklyCycle, WeeklyOrder } from './weekly_cycle';
+import { WATCH_MS, WeeklyCycle, WeeklyOrder } from './weekly_cycle';
 
 export interface Clock {
   /** Epoch milliseconds. */
@@ -248,6 +248,8 @@ export interface ButtonContext {
  * has lasted this long. Somebody signing up and withdrawing in a hurry moves others to and fro; they hear nothing.
  */
 export const NOTICE_SETTLE_MS = 60 * 1000;
+/** Registration in which nothing was changed for this long is quiet, see TournamentService.wantsFrequentTicks. */
+export const QUIET_AFTER_MS = 10 * 60 * 1000;
 /** How often a write is tried again when somebody else changed the meta in between. */
 const MAX_WRITE_ATTEMPTS = 6;
 /**
@@ -398,6 +400,8 @@ export class TournamentService {
   /** Resolves when every click that has arrived so far has had its turn, see arrive(). */
   private arrivals: Promise<unknown> = Promise.resolve();
   private stopped = false;
+  /** When the active tournament was last changed (or found) and when a tick last failed, see wantsFrequentTicks. */
+  private busyAt = 0;
   /** The last tick threw: whether there is a tournament to watch is not known, so the next tick comes soon. */
   private tickFailed = false;
   private readonly ports: TournamentPorts;
@@ -607,11 +611,29 @@ export class TournamentService {
   }
 
   /**
-   * Whether the tick has deadlines to watch for this gamemode: it has an active tournament, or the last tick failed
-   * (so that is not known). Without that the manager ticks rarely, see IDLE_TICK_INTERVAL_MS.
+   * Whether the tick has something to watch for this gamemode: an active tournament, or the last tick failed (so that
+   * is not known). Without that the manager ticks rarely, see IDLE_TICK_INTERVAL_MS. The same goes for a tournament
+   * whose check-in is far away and where nothing happened for a while: registration can be open for days.
    */
   wantsFrequentTicks(): boolean {
-    return this.active !== null || this.tickFailed || this.weekly.wantsFrequentTicks();
+    if (this.tickFailed || this.weekly.wantsFrequentTicks()) return true;
+    return this.active !== null && !this.isQuiet(this.active.meta);
+  }
+
+  private isQuiet(meta: ServiceMeta): boolean {
+    const now = this.clock.now();
+    return (
+      meta.phase === 'registration' &&
+      now < meta.checkinOpensAt - WATCH_MS &&
+      now - this.busyAt >= QUIET_AFTER_MS &&
+      !this.desk.isBehind()
+    );
+  }
+
+  /** Something happened: the next tick should not be long in coming (a notice to send, a post to repeat). */
+  private stir(): void {
+    this.busyAt = this.clock.now();
+    this.lock.detached(() => this.onActive?.());
   }
 
   /** Ensures the permanent channels. The manager runs tick() right after, which picks the stored tournament up. */
@@ -1569,6 +1591,7 @@ export class TournamentService {
       if (this.deskId) this.desk.request(this.deskId);
     } catch (error) {
       this.tickFailed = true;
+      this.busyAt = this.clock.now();
       console.error(`Tournament tick failed for gamemode ${this.gamemode.id}:`, error);
       alertAdmins(`TOURNAMENT TICK FAILED: gamemode ${this.gamemode.id}, it is tried again with the next tick`, error);
     }
@@ -2653,7 +2676,7 @@ export class TournamentService {
       const appeared = this.active === null;
       this.active = snapshot;
       this.deskId = snapshot.record.id;
-      if (appeared) this.onActive?.();
+      if (appeared) this.stir();
     } else if (this.active?.record.id === snapshot.record.id) this.active = null;
     return snapshot;
   }
@@ -2700,6 +2723,7 @@ export class TournamentService {
       const stored = toStoredMeta(next);
       const result = await this.store.updateMeta(tournamentId, record.metaVersion, stored, this.clock.now());
       if (result.ok) {
+        if (record.status === 'active') this.stir();
         return this.remember({
           record: { ...record, meta: stored, metaVersion: result.value.metaVersion },
           meta: parseMeta(stored),

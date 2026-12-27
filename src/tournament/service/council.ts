@@ -171,6 +171,8 @@ export class CouncilDesk {
   private syncing: Promise<void> | null = null;
   private again = new Set<string>();
   private stopped = false;
+  /** The tournaments whose last sync did not get everything done: it has to be repeated. */
+  private readonly behind = new Set<string>();
 
   /** What is posted but not stored yet: by tournament and decision. */
   private readonly posted = new Map<string, { id: string | null; undone?: boolean }>();
@@ -634,6 +636,11 @@ export class CouncilDesk {
     });
   }
 
+  /** Whether something in the council channel has to be tried again. */
+  isBehind(): boolean {
+    return this.behind.size > 0;
+  }
+
   /** Asks for a sync of this tournament soon. Never throws; one runs at a time. */
   request(tournamentId: string): void {
     if (this.stopped) return;
@@ -683,15 +690,18 @@ export class CouncilDesk {
       // Only what the lock's holder had finished when `snapshot` was read; the rest is the next sync's.
       const events = loaded.events.slice(0, snapshot.record.eventCount);
       const state = replay(loaded.record.config, events);
-      await this.syncConsole(channel, snapshot, state);
-      await this.syncPosts(channel, snapshot, state);
+      const console = await this.syncConsole(channel, snapshot, state);
+      const posts = await this.syncPosts(channel, snapshot, state);
       await this.syncMembers(channel, snapshot);
+      if (console && posts) this.behind.delete(tournamentId);
+      else this.behind.add(tournamentId);
     } catch (error) {
+      this.behind.add(tournamentId);
       console.error(`Could not bring the council channel in line for tournament ${tournamentId}:`, error);
     }
   }
 
-  private async syncConsole(channel: TextChannel, snapshot: RunnerSnapshot, state: TournamentState): Promise<void> {
+  private async syncConsole(channel: TextChannel, snapshot: RunnerSnapshot, state: TournamentState): Promise<boolean> {
     const { record, meta } = snapshot;
     const over = record.status !== 'active';
     const payload = renderConsole(record, meta, state);
@@ -709,14 +719,14 @@ export class CouncilDesk {
       } catch (error) {
         if (!isGone(error)) {
           console.error(`Could not update the council console of tournament ${record.id}:`, error);
-          return;
+          return false;
         }
         this.goneConsoles.add(id);
         id = null;
       }
     }
     if (id === null) {
-      if (over) return;
+      if (over) return true;
       const message = await channel.send({ ...payload });
       id = message.id;
       this.unsavedConsole.set(record.id, id);
@@ -730,6 +740,7 @@ export class CouncilDesk {
       }));
     }
     this.unsavedConsole.delete(record.id);
+    return true;
   }
 
   /** Whether this decision gets a post of its own accord (the no-shows at the start, say, do not). */
@@ -739,13 +750,15 @@ export class CouncilDesk {
     return lead.role !== 'system' && Number(lead.id.slice(1)) > audited;
   }
 
-  private async syncPosts(channel: TextChannel, snapshot: RunnerSnapshot, state: TournamentState): Promise<void> {
+  /** Returns whether every decision has its post, as it should be. */
+  private async syncPosts(channel: TextChannel, snapshot: RunnerSnapshot, state: TournamentState): Promise<boolean> {
     const { record, meta } = snapshot;
     const stored = meta.council?.posts ?? {};
     const audited = meta.council?.audited ?? 0;
     const changed: NonNullable<CouncilMeta['posts']> = {};
     const keyOf = (id: string): string => `${record.id}:${id}`;
     let sent = 0;
+    let complete = true;
     for (const decision of decisionsOf(state, meta)) {
       const key = keyOf(decision.id);
       const known = this.posted.get(key) ?? stored[decision.id];
@@ -756,7 +769,11 @@ export class CouncilDesk {
       };
       try {
         if (!known) {
-          if (!this.wantsPost(decision, audited) || sent >= POSTS_AT_ONCE) continue;
+          if (!this.wantsPost(decision, audited)) continue;
+          if (sent >= POSTS_AT_ONCE) {
+            complete = false;
+            continue;
+          }
           sent++;
           const message = await channel.send({
             content: markedText(auditText(decision), decision.undone),
@@ -781,13 +798,17 @@ export class CouncilDesk {
         const attempts = (this.attempts.get(key) ?? 0) + 1;
         this.attempts.set(key, attempts);
         // Only a post that was deleted is given up: a decision without a post would be missing from the audit log.
-        if (known && isGone(error)) note({ id: null, undone });
-        else if (attempts % LOG_EVERY === 1) {
+        if (known && isGone(error)) {
+          note({ id: null, undone });
+          continue;
+        }
+        complete = false;
+        if (attempts % LOG_EVERY === 1) {
           console.error(`Could not post decision ${decision.id} of tournament ${record.id}, tried again:`, error);
         }
       }
     }
-    if (Object.keys(changed).length === 0) return;
+    if (Object.keys(changed).length === 0) return complete;
     await this.host.change(record.id, (current) => ({
       ...current,
       council: { ...current.council, posts: { ...current.council?.posts, ...changed } },
@@ -795,6 +816,7 @@ export class CouncilDesk {
     for (const id of Object.keys(changed)) {
       if (this.posted.get(keyOf(id)) === changed[id]) this.posted.delete(keyOf(id));
     }
+    return complete;
   }
 
   // --- who is in the council ----------------------------------------------------------------------------------------

@@ -7,6 +7,7 @@ import { EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
 import { MESSAGE_UPDATE_MS, staleClick } from './helpers';
 import {
   activeTournament,
+  CHECKIN_AT,
   createTournament,
   dmTexts,
   enrol,
@@ -412,6 +413,25 @@ describe('the tick without a tournament', () => {
     await world.advance(3 * TICK_MS);
 
     expect(reads() - booted).toBe(3);
+  });
+
+  it('goes slow while registration is open for days and nothing happens, and is back for a change and for check-in', async () => {
+    await createTournament(world, { name: 'Test Cup' }); // in a week
+    await world.advance(HOUR);
+    const quiet = reads();
+    await world.advance(24 * HOUR);
+    expect(reads() - quiet).toBeGreaterThanOrEqual((24 * HOUR) / IDLE_TICK_MS - 1);
+    expect(reads() - quiet).toBeLessThanOrEqual((24 * HOUR) / IDLE_TICK_MS + 1);
+
+    await enrol(world, [world.player('ann')]);
+    const changed = reads();
+    await world.advance(4 * TICK_MS);
+    expect(reads() - changed).toBeGreaterThanOrEqual(3);
+
+    await advanceTo(world, CHECKIN_AT - 1000);
+    expect(activeTournament(world).meta.phase).toBe('registration');
+    await world.advance(TICK_MS + 1000);
+    expect(activeTournament(world).meta.phase).toBe('checkin');
   });
 
   it('keeps the short interval while the store fails: whether there is a tournament is not known then', async () => {

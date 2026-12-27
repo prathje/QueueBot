@@ -35,8 +35,8 @@ import {
 
 /** The council has this long to take back that a poll was closed early, before the time is decided. */
 export const EARLY_CLOSE_DELAY_MS = 10 * 60 * 1000;
-/** From this long before a poll is decided on, the tick has to come often. More than the long tick interval. */
-const WATCH_MS = 6 * 60 * 1000;
+/** From this long before a deadline (a poll is decided on, check-in opens) the tick has to come often. More than the long tick interval. */
+export const WATCH_MS = 6 * 60 * 1000;
 const MAX_WRITE_ATTEMPTS = 6;
 /** What Discord keeps refusing is given up after this many ticks. */
 const MAX_ATTEMPTS = 5;

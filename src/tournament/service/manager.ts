@@ -40,7 +40,8 @@ export const TICK_INTERVAL_MS = 30 * 1000;
 /**
  * How often the tick runs while no gamemode has an active tournament: there are no deadlines then, only the
  * permanent channels to look after (a deleted one is recreated, the council voice channel follows the text one).
- * Creating a tournament runs a tick at once and puts the timer back on TICK_INTERVAL_MS.
+ * The same while the only tournaments are days away and nothing happens (TournamentService.wantsFrequentTicks).
+ * Creating or changing a tournament puts the timer back on TICK_INTERVAL_MS.
  */
 export const IDLE_TICK_INTERVAL_MS = 5 * 60 * 1000;
 
@@ -149,7 +150,7 @@ export class TournamentManager {
         clock: this.clock,
         ports: gamemode.ports,
         images: this.images,
-        // A tournament appeared (created, or found in the store): back to the short interval.
+        // A tournament appeared (created, or found in the store) or was changed: back to the short interval.
         onActive: () => this.schedule(),
       });
       try {
@@ -179,8 +180,8 @@ export class TournamentManager {
     this.schedule();
   }
 
-  /** Whether any gamemode has a tournament the tick has to watch. */
-  private hasActiveTournament(): boolean {
+  /** Whether any gamemode has something the tick has to watch closely. */
+  private needsFastTicks(): boolean {
     return [...this.services.values()].some((service) => service.wantsFrequentTicks());
   }
 
@@ -191,7 +192,7 @@ export class TournamentManager {
    */
   private schedule(): void {
     if (!this.running) return;
-    const fast = this.hasActiveTournament();
+    const fast = this.needsFastTicks();
     if (this.timer) {
       if (!fast || this.timerIsFast) return;
       clearTimeout(this.timer);
