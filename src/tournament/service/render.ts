@@ -2,7 +2,7 @@
  * What the tournament layer says in Discord: the status message of a tournament, the announcements, the answers
  * to clicks and the DMs. Pure: everything is a function of the stored tournament and a time.
  */
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from 'discord.js';
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, StringSelectMenuBuilder } from 'discord.js';
 import { encounterOutcome } from '../encounter';
 import { formatDuration, formatFinal, formatLayoutPreview, formatRounds, formatStandings, inlineName } from '../format';
 import { planLayout } from '../planning';
@@ -41,7 +41,10 @@ export function settingsOf(record: TournamentRecord): TournamentSettings {
 }
 
 export function capacityRulesOf(record: TournamentRecord): CapacityRules {
-  const settings = settingsOf(record);
+  return capacityRulesFrom(settingsOf(record));
+}
+
+export function capacityRulesFrom(settings: TournamentSettings): CapacityRules {
   return {
     teamSize: settings.teamSize,
     minTeams: settings.minTeams,
@@ -170,7 +173,7 @@ const COLORS: Record<ServicePhase, number> = {
 
 export interface StatusPayload {
   embeds: EmbedBuilder[];
-  components: ActionRowBuilder<ButtonBuilder>[];
+  components: Array<ActionRowBuilder<ButtonBuilder> | ActionRowBuilder<StringSelectMenuBuilder>>;
 }
 
 /** Whether players can still sign up and withdraw: from creation until the start time. */

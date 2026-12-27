@@ -277,7 +277,9 @@ export class TournamentManager {
     if (!isTournamentButton(interaction.customId)) return;
     const parsed = parseButtonId(interaction.customId);
     // The place in the order of the clicks is taken before anything is awaited, see TournamentService.arrive().
-    const service = this.getServices().find((candidate) => candidate.getActive()?.record.id === parsed?.tournamentId);
+    const service =
+      this.getServices().find((candidate) => candidate.getActive()?.record.id === parsed?.tournamentId) ??
+      this.getServices().find((candidate) => parsed !== null && candidate.knowsPoll(parsed.tournamentId));
     // A form can only be the first answer to a click, so nothing is awaited before it.
     if (parsed?.action === 'cf' && interaction.isButton()) {
       for (const candidate of this.services.values()) {

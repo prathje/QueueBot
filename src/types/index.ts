@@ -260,6 +260,37 @@ export interface QueueConfig {
   mapSelection?: Partial<MapSelectionConfig>;
 }
 
+export type Weekday = 'monday' | 'tuesday' | 'wednesday' | 'thursday' | 'friday' | 'saturday' | 'sunday';
+
+/** A moment of every week, in the time zone of the weekly tournament. */
+export interface WeeklyMoment {
+  weekday: Weekday;
+  /** 24 hours, `HH:mm`. */
+  time: string;
+}
+
+/** The self-running weekly tournament of a gamemode: a poll about the time, then the tournament. */
+export interface WeeklyConfig {
+  /** Off unless this is true. */
+  enabled: boolean;
+  /** IANA time zone of the times below. Defaults to `tournament.timezone`, else Europe/Berlin. */
+  timezone?: string;
+  /** When the poll closes. Defaults to Monday 20:00. */
+  pollClose?: WeeklyMoment;
+  /** The start times players choose from, 1 to 25. Defaults to Friday to Sunday at 19:00, 20:00 and 21:00. */
+  slots?: WeeklyMoment[];
+  /** Minutes between the close of the poll and the decision. Defaults to 0. */
+  lockDelayMinutes?: number;
+  /** A time needs enough voters for this many teams, otherwise the week is skipped. Defaults to 4. */
+  minTeams?: number;
+  /** Whether the voters of the winning time are enrolled right away. Defaults to true. */
+  autoEnrolVoters?: boolean;
+  /** How long before the start check-in opens. Defaults to `tournament.checkinMinutes`, else 30. */
+  checkInMinutes?: number;
+  /** The name, with `{mode}` (the short name) and `{number}`. Defaults to "{mode} Weekly #{number}". */
+  nameTemplate?: string;
+}
+
 /** What the tournaments of a gamemode start from. Everything is optional. */
 export interface GamemodeTournamentConfig {
   /** The gamemode in tournament names ("<short name> Weekly #3"). Defaults to the display name up to " - ". */
@@ -272,6 +303,8 @@ export interface GamemodeTournamentConfig {
   teamSize?: number;
   /** The gamemode level of the tournament settings (src/tournament/settings.ts). */
   settings?: SettingsOverrides;
+  /** The weekly tournament. Off by default. */
+  weekly?: WeeklyConfig;
 }
 
 export interface GamemodeConfig {

@@ -34,7 +34,7 @@ import { cancelTournament, finaliseTeams, freezeLayout, recordNoShow } from '../
 import { inlineName, plainName } from '../format';
 import { getFinalRanking, getPhase } from '../queries';
 import { applyEvents, replay } from '../reducer';
-import { validateSettingsPatch } from '../settings';
+import { resolveSettings, validateSettingsPatch } from '../settings';
 import type { TournamentKind, TournamentRecord, TournamentStore } from '../storage/types';
 import type { SettingsPatch, TournamentConfig, TournamentEvent, TournamentState } from '../types';
 import {
@@ -88,6 +88,7 @@ import {
 } from './meta';
 import {
   cancelledAnnouncement,
+  capacityRulesFrom,
   capacityRulesOf,
   checkinAnnouncement,
   completedAnnouncement,
@@ -119,6 +120,8 @@ import {
 import { EditOutcome, isGone, renderImages, StatusMessage, StatusView, uploadOf } from './status_message';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, formatLocalDateTime, isValidTimeZone } from './time';
 import { forEachBounded, withTimeout } from './timeout';
+import { DEFAULT_WEEKLY_NAME, enrolVoters, weeklyName } from './weekly';
+import { WeeklyCycle, WeeklyOrder } from './weekly_cycle';
 
 export interface Clock {
   /** Epoch milliseconds. */
@@ -164,6 +167,15 @@ export interface CreateTournamentInput {
   timezone?: string;
   /** User id of the administrator, or 'system'. */
   createdBy: string;
+}
+
+/** What only the weekly cycle says about a new tournament. */
+interface WeeklyExtras {
+  /** An id that is fixed beforehand, so that the same tournament cannot be created twice. */
+  id?: string;
+  /** Who is signed up from the start, in this order. */
+  voters?: string[];
+  base?: SettingsPatch;
 }
 
 export type ServiceResult<T> = { ok: true; value: T } | { ok: false; error: string };
@@ -286,7 +298,7 @@ export function shortNameOf(gamemode: GamemodeConfig): string {
 }
 
 export const weeklyTournamentName = (gamemode: GamemodeConfig, number: number): string =>
-  `${shortNameOf(gamemode)} Weekly #${number}`;
+  weeklyName(gamemode.tournament?.weekly?.nameTemplate ?? DEFAULT_WEEKLY_NAME, shortNameOf(gamemode), number);
 
 /**
  * The team size of a tournament that is created without one: `tournament.teamSize` of the gamemode if set; else 2
@@ -364,6 +376,8 @@ export class TournamentService {
   private deskId: string | null | undefined = undefined;
   /** The length of the log whose settings are known to be in the meta, see syncSettings. */
   private settingsChecked: { tournamentId: string; events: number } | null = null;
+  /** The time poll of the weekly tournament and what comes of it, see weekly_cycle.ts. */
+  private readonly weekly: WeeklyCycle;
   /** A step was asked for (a match ended) and waits for the lock; more requests add nothing. */
   private kickQueued = false;
 
@@ -416,6 +430,55 @@ export class TournamentService {
       'cf',
       council(({ interaction, tournamentId, arg }) => this.desk.step(interaction, tournamentId, arg)),
     );
+
+    const poll = { whenOver: true };
+    this.actions.set('pv', {
+      ...poll,
+      anyComponent: true,
+      run: async (context) => {
+        const { interaction } = context;
+        this.rememberName(interaction);
+        if (!interaction.isStringSelectMenu()) return TEXT.unknownAction;
+        const slots = interaction.values.map((value) => (/^\d{1,2}$/.test(value) ? Number(value) : NaN));
+        return this.weekly.handleVote(context, slots);
+      },
+    });
+    this.actions.set('pm', { ...poll, run: (context) => this.weekly.handleVote(context, null) });
+    this.actions.set('px', { ...poll, run: (context) => this.weekly.handleVote(context, []) });
+    this.actions.set('pc', {
+      ...poll,
+      anyComponent: true,
+      councilOnly: true,
+      run: (context) => this.weekly.handleClose(context),
+    });
+    this.actions.set('pu', {
+      ...poll,
+      anyComponent: true,
+      councilOnly: true,
+      run: (context) => this.weekly.handleUndo(context),
+    });
+
+    this.weekly = new WeeklyCycle({
+      client: this.client,
+      guild: this.guild,
+      gamemode: this.gamemode,
+      mode: shortNameOf(this.gamemode),
+      store: this.store,
+      now: () => this.clock.now(),
+      teamSize: () => defaultTeamSize(this.gamemode),
+      weeklyChannel: () => this.permanentWeekly(),
+      councilChannel: () => this.councilChannel(),
+      locked: (work) => this.lock.runExclusive(work),
+      detached: (start) => this.lock.detached(start),
+      lookUpMember: (playerId) => lookUpMember(this.guild, playerId),
+      createWeekly: (order) => this.createWeekly(order),
+      loadTournament: async (id) => {
+        const loaded = await this.store.load(id);
+        return loaded && { record: loaded.record, meta: parseMeta(loaded.record.meta) };
+      },
+      dmLater: (playerIds, content) => this.dmLater(playerIds, content),
+      kick: () => this.kick(),
+    });
 
     this.ports = options.ports;
     this.desk = new CouncilDesk({
@@ -493,7 +556,7 @@ export class TournamentService {
    * (so that is not known). Without that the manager ticks rarely, see IDLE_TICK_INTERVAL_MS.
    */
   wantsFrequentTicks(): boolean {
-    return this.active !== null || this.tickFailed;
+    return this.active !== null || this.tickFailed || this.weekly.wantsFrequentTicks();
   }
 
   /** Ensures the permanent channels. The manager runs tick() right after, which picks the stored tournament up. */
@@ -533,6 +596,11 @@ export class TournamentService {
     }
   }
 
+  /** Whether an id in a custom id is that of a time poll of this gamemode (the current one or one before). */
+  knowsPoll(id: string): boolean {
+    return this.weekly.knows(id);
+  }
+
   /** The runner of this gamemode's tournament (the tests and the debug summary look at its matches). */
   getRunner(): TournamentRunner {
     return this.runner;
@@ -561,6 +629,7 @@ export class TournamentService {
     this.stopped = true;
     await this.desk.stop();
     await this.status.shutdown();
+    await this.weekly.shutdown();
   }
 
   // --- the council -------------------------------------------------------------------------------------------------
@@ -987,95 +1056,115 @@ export class TournamentService {
    */
   async create(input: CreateTournamentInput): Promise<ServiceResult<TournamentSnapshot>> {
     return this.lock.runExclusive(async () => {
-      const now = this.clock.now();
-      const fail = (error: string): ServiceResult<TournamentSnapshot> => ({ ok: false, error });
-      if (!this.permanent) return fail('The tournament channels of this gamemode are not set up.');
+      const created = await this.createInLock(input);
+      if (!created.ok) return created;
+      // Status message, announcement, and check-in if it is due already: all of that is the tick.
+      await this.runTick();
+      return { ok: true, value: this.active ?? created.value };
+    });
+  }
 
-      if (!Number.isFinite(input.startAt)) return fail('The start is not a point in time.');
-      if (input.startAt <= now) {
-        return fail(`The start has to be in the future; ${discordTime(input.startAt)} has passed.`);
-      }
-      if (input.startAt - now > MAX_START_AHEAD_MS) {
-        return fail(`${discordTime(input.startAt)} is more than a year away. Is the year right?`);
-      }
+  /** Stores a new tournament (under the lock); the tick has to follow. */
+  private async createInLock(input: CreateTournamentInput & WeeklyExtras): Promise<ServiceResult<TournamentSnapshot>> {
+    const now = this.clock.now();
+    const fail = (error: string): ServiceResult<TournamentSnapshot> => ({ ok: false, error });
+    if (!this.permanent) return fail('The tournament channels of this gamemode are not set up.');
 
-      const teamSize = input.teamSize ?? defaultTeamSize(this.gamemode);
-      if (!Number.isInteger(teamSize) || teamSize < 1 || teamSize > MAX_TEAM_SIZE) {
-        return fail(`The team size has to be a whole number from 1 to ${MAX_TEAM_SIZE}.`);
-      }
-      const checkinMinutes =
-        input.checkinMinutes ?? this.gamemode.tournament?.checkinMinutes ?? DEFAULT_CHECKIN_MINUTES;
-      if (!Number.isInteger(checkinMinutes) || checkinMinutes < 1 || checkinMinutes > MAX_CHECKIN_MINUTES) {
-        return fail(`The check-in time has to be a whole number of minutes from 1 to ${MAX_CHECKIN_MINUTES}.`);
-      }
-      const timezone = input.timezone ?? this.gamemode.tournament?.timezone ?? DEFAULT_TIMEZONE;
-      if (!isValidTimeZone(timezone)) return fail(`\`${timezone}\` is not a time zone the bot knows.`);
+    if (!Number.isFinite(input.startAt)) return fail('The start is not a point in time.');
+    if (input.startAt <= now) {
+      return fail(`The start has to be in the future; ${discordTime(input.startAt)} has passed.`);
+    }
+    if (input.startAt - now > MAX_START_AHEAD_MS) {
+      return fail(`${discordTime(input.startAt)} is more than a year away. Is the year right?`);
+    }
 
-      // The map is selected as in the gamemode's queue of the same team size (bans, if the queue bans), unless the
-      // gamemode's own tournament settings say how.
-      const queue = this.gamemode.queues.find((candidate) => candidate.playerCount === teamSize * 2);
-      const configured = this.gamemode.tournament?.settings?.base?.mapSelection;
-      const mapSelection: SettingsPatch =
-        queue?.mapSelection?.mode && configured === undefined
-          ? { mapSelection: { ...queue.mapSelection, mode: queue.mapSelection.mode } }
-          : {};
-      const base: SettingsPatch = { teamSize, rated: input.rated ?? true, ...mapSelection };
-      const issues = validateSettingsPatch(base);
-      if (issues.length > 0) return fail(`These settings do not work: ${issues.join('; ')}.`);
+    const teamSize = input.teamSize ?? defaultTeamSize(this.gamemode);
+    if (!Number.isInteger(teamSize) || teamSize < 1 || teamSize > MAX_TEAM_SIZE) {
+      return fail(`The team size has to be a whole number from 1 to ${MAX_TEAM_SIZE}.`);
+    }
+    const checkinMinutes = input.checkinMinutes ?? this.gamemode.tournament?.checkinMinutes ?? DEFAULT_CHECKIN_MINUTES;
+    if (!Number.isInteger(checkinMinutes) || checkinMinutes < 1 || checkinMinutes > MAX_CHECKIN_MINUTES) {
+      return fail(`The check-in time has to be a whole number of minutes from 1 to ${MAX_CHECKIN_MINUTES}.`);
+    }
+    const timezone = input.timezone ?? this.gamemode.tournament?.timezone ?? DEFAULT_TIMEZONE;
+    if (!isValidTimeZone(timezone)) return fail(`\`${timezone}\` is not a time zone the bot knows.`);
 
-      const storageFailed = (error: unknown): ServiceResult<TournamentSnapshot> => {
-        console.error(`Could not create a tournament for gamemode ${this.gamemode.id}:`, error);
-        return fail('⚠️ The tournament could not be created (the storage failed). Please try again.');
-      };
-      let existing: TournamentRecord | null;
+    // The map is selected as in the gamemode's queue of the same team size (bans, if the queue bans), unless the
+    // gamemode's own tournament settings say how.
+    const queue = this.gamemode.queues.find((candidate) => candidate.playerCount === teamSize * 2);
+    const configured = this.gamemode.tournament?.settings?.base?.mapSelection;
+    const mapSelection: SettingsPatch =
+      queue?.mapSelection?.mode && configured === undefined
+        ? { mapSelection: { ...queue.mapSelection, mode: queue.mapSelection.mode } }
+        : {};
+    const base: SettingsPatch = { teamSize, rated: input.rated ?? true, ...mapSelection, ...input.base };
+    const issues = validateSettingsPatch(base);
+    if (issues.length > 0) return fail(`These settings do not work: ${issues.join('; ')}.`);
+
+    const storageFailed = (error: unknown): ServiceResult<TournamentSnapshot> => {
+      console.error(`Could not create a tournament for gamemode ${this.gamemode.id}:`, error);
+      return fail('⚠️ The tournament could not be created (the storage failed). Please try again.');
+    };
+    let existing: TournamentRecord | null;
+    try {
+      existing = await this.store.findActiveByGamemode(this.gamemode.id);
+    } catch (error) {
+      return storageFailed(error);
+    }
+    if (existing) {
+      return fail(
+        `This gamemode already has an active tournament: **${plainName(existing.name, MAX_NAME_LENGTH)}** ` +
+          `(${existing.phase}). Cancel it with /tournament_cancel before creating another one.`,
+      );
+    }
+
+    let name = '';
+    let slug = '';
+    let number: number | undefined;
+    if (input.kind === 'weekly') {
       try {
-        existing = await this.store.findActiveByGamemode(this.gamemode.id);
+        number = await this.store.nextWeeklyNumber(this.gamemode.id, { consume: false });
       } catch (error) {
         return storageFailed(error);
       }
-      if (existing) {
-        return fail(
-          `This gamemode already has an active tournament: **${plainName(existing.name, MAX_NAME_LENGTH)}** ` +
-            `(${existing.phase}). Cancel it with /tournament_cancel before creating another one.`,
-        );
+    } else {
+      const typed = input.name === undefined ? '' : plainName(input.name, MAX_NAME_LENGTH + 1);
+      if (input.name !== undefined && (typed === '?' || Array.from(typed).length > MAX_NAME_LENGTH)) {
+        return fail(`The name has to have 1 to ${MAX_NAME_LENGTH} visible characters.`);
       }
+      name = typed || `${shortNameOf(this.gamemode)} Tournament`;
+      slug = `${this.gamemode.id}-${slugify(name)}`;
+    }
 
-      let name: string;
-      let slug: string;
-      let number: number | undefined;
-      if (input.kind === 'weekly') {
-        try {
-          number = await this.store.nextWeeklyNumber(this.gamemode.id, { consume: true });
-        } catch (error) {
-          return storageFailed(error);
-        }
-        name = weeklyTournamentName(this.gamemode, number);
-        slug = `${this.gamemode.id}-weekly-${number}`;
-      } else {
-        const typed = input.name === undefined ? '' : plainName(input.name, MAX_NAME_LENGTH + 1);
-        if (input.name !== undefined && (typed === '?' || Array.from(typed).length > MAX_NAME_LENGTH)) {
-          return fail(`The name has to have 1 to ${MAX_NAME_LENGTH} visible characters.`);
-        }
-        name = typed || `${shortNameOf(this.gamemode)} Tournament`;
-        slug = `${this.gamemode.id}-${slugify(name)}`;
-      }
-
-      const id = uuidv4();
-      const config: TournamentConfig = {
-        id,
-        name,
-        seed: Math.floor(Math.random() * 0x100000000),
-        ...(this.gamemode.tournament?.settings ? { gamemodeSettings: this.gamemode.tournament.settings } : {}),
-        settings: { base },
-      };
-      const meta = newMeta({
+    const id = input.id ?? uuidv4();
+    const seed = Math.floor(Math.random() * 0x100000000);
+    const gamemodeSettings = this.gamemode.tournament?.settings;
+    const levels = { ...(gamemodeSettings ? { gamemodeSettings } : {}), settings: { base } };
+    const meta: ServiceMeta = {
+      ...newMeta({
         startAt: input.startAt,
         checkinMinutes,
         timezone,
         createdBy: input.createdBy,
         channels: this.channelIds(null),
-      });
-      let created: Awaited<ReturnType<TournamentStore['create']>>;
+      }),
+      ...(input.voters
+        ? enrolVoters(
+            input.voters,
+            capacityRulesFrom(resolveSettings({ gamemode: gamemodeSettings, tournament: levels.settings })),
+            now,
+          )
+        : {}),
+    };
+    let created: Awaited<ReturnType<TournamentStore['create']>>;
+    // The number is only consumed once a tournament has it: one that could not be created leaves no gap. If the bot
+    // died in between, the number is found taken and consumed then.
+    for (let attempt = 0; ; attempt++) {
+      if (number !== undefined) {
+        name = weeklyTournamentName(this.gamemode, number);
+        slug = `${this.gamemode.id}-weekly-${number}`;
+      }
+      const config: TournamentConfig = { id, name, seed, ...levels };
       try {
         created = await this.store.create({
           id,
@@ -1101,23 +1190,33 @@ export class TournamentService {
         }
         created = { ok: true, value: arrived.record };
       }
-      if (!created.ok) {
-        return fail(
-          created.error.code === 'duplicate' && created.error.field === 'slug'
-            ? 'Another active tournament already has this name. Pick another one.'
-            : `The tournament could not be created (${created.error.code}).`,
-        );
+      if (number === undefined) break;
+      const taken = !created.ok && created.error.code === 'duplicate' && created.error.field === 'number';
+      if (!created.ok && !taken) break;
+      try {
+        await this.store.nextWeeklyNumber(this.gamemode.id, { consume: true });
+        if (created.ok || attempt >= MAX_WRITE_ATTEMPTS) break;
+        number = await this.store.nextWeeklyNumber(this.gamemode.id, { consume: false });
+      } catch (error) {
+        // The tournament exists: the next weekly finds its number taken.
+        if (!created.ok) return storageFailed(error);
+        console.error(`Could not count weekly tournament ${number} of ${this.gamemode.id}:`, error);
+        break;
       }
-      console.log(
-        `Tournament created: ${name} (${id}, ${this.gamemode.id}, ${input.kind}), start ` +
-          `${formatLocalDateTime(input.startAt, timezone)} ${timezone}, by ${input.createdBy}`,
+    }
+    if (!created.ok) {
+      return fail(
+        created.error.code === 'duplicate' && created.error.field === 'slug'
+          ? 'Another active tournament already has this name. Pick another one.'
+          : `The tournament could not be created (${created.error.code}).`,
       );
+    }
+    console.log(
+      `Tournament created: ${name} (${id}, ${this.gamemode.id}, ${input.kind}), start ` +
+        `${formatLocalDateTime(input.startAt, timezone)} ${timezone}, by ${input.createdBy}`,
+    );
 
-      this.remember({ record: created.value, meta });
-      // Status message, announcement, and check-in if it is due already: all of that is the tick.
-      await this.runTick();
-      return { ok: true, value: this.active ?? { record: created.value, meta } };
-    });
+    return { ok: true, value: this.remember({ record: created.value, meta }) };
   }
 
   /**
@@ -1398,7 +1497,7 @@ export class TournamentService {
   private async runTick(): Promise<void> {
     if (this.stopped) return;
     try {
-      await this.tickSteps();
+      await this.tickAll();
       this.tickFailed = false;
       if (this.deskId === undefined) this.deskId = await this.councilTournament();
       // Outside the lock, and nobody waits for it.
@@ -1408,6 +1507,40 @@ export class TournamentService {
       console.error(`Tournament tick failed for gamemode ${this.gamemode.id}:`, error);
       alertAdmins(`TOURNAMENT TICK FAILED: gamemode ${this.gamemode.id}, it is tried again with the next tick`, error);
     }
+  }
+
+  /** The tournament, then the weekly cycle. A failure of one does not keep the other from its step. */
+  private async tickAll(): Promise<void> {
+    const steps = new Steps(`Tick of ${this.gamemode.id}`);
+    await steps.run('tournament', () => this.tickSteps());
+    let created = false;
+    await steps.run('weekly', async () => {
+      created = await this.weekly.step();
+    });
+    if (created) await steps.run('new weekly', () => this.tickSteps());
+    // The poll may be due soon.
+    if (this.weekly.wantsFrequentTicks()) this.lock.detached(() => this.onActive?.());
+    steps.throwFailure();
+  }
+
+  /** The tournament a poll led to. Under the lock. */
+  private async createWeekly(order: WeeklyOrder): Promise<TournamentSnapshot> {
+    const { settings } = order;
+    const minTeams = resolveSettings({ gamemode: this.gamemode.tournament?.settings }).minTeams;
+    const created = await this.createInLock({
+      kind: 'weekly',
+      id: order.tournamentId,
+      startAt: order.startAt,
+      teamSize: order.teamSize,
+      checkinMinutes: settings.checkinMinutes,
+      timezone: settings.timezone,
+      createdBy: 'system',
+      ...(settings.autoEnrolVoters ? { voters: order.voters } : {}),
+      // What was enough for the poll is enough for the start.
+      base: { minTeams: Math.min(minTeams, settings.minTeams), autoEnrollVoters: settings.autoEnrolVoters },
+    });
+    if (!created.ok) throw new Error(`the weekly tournament could not be created: ${created.error}`);
+    return created.value;
   }
 
   private async tickSteps(): Promise<void> {
@@ -1649,6 +1782,11 @@ export class TournamentService {
       });
     });
     return 'pending';
+  }
+
+  private permanentWeekly(): TextChannel | null {
+    if (!this.permanent) return null;
+    return (this.guild.channels.cache.get(this.permanent.weekly.id) as TextChannel | undefined) ?? null;
   }
 
   private councilChannel(): TextChannel | null {
@@ -2755,7 +2893,8 @@ export class TournamentService {
         `**${this.gamemode.displayName}** has no active tournament.` +
         (last
           ? ` The last one was **${plainName(last.name, MAX_NAME_LENGTH)}** (${last.status}, id \`${last.id}\`).`
-          : '')
+          : '') +
+        this.weekly.info()
       );
     }
     let meta: ServiceMeta;

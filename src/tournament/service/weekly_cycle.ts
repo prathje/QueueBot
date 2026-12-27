@@ -1,0 +1,589 @@
+/**
+ * The weekly cycle of one gamemode in Discord: opens the time poll, takes the votes, and turns a poll that is over
+ * into a tournament or a skipped week. The service owns it; everything here that changes something runs under the
+ * service's lock, so votes, the council and the tick follow each other.
+ *
+ * `step()` is the tick: it looks at what is stored and at the clock and does what is due, so it is also what happens
+ * after a restart at any point. The two things that must not happen twice do not depend on what this class remembers:
+ *  - the tournament of a poll has an id that is stored with the poll from its start, so it can only be created once;
+ *  - its number is only consumed once the tournament exists (see TournamentService.createInLock).
+ */
+import type { Client, Guild, GuildMember, TextChannel } from 'discord.js';
+import { v4 as uuidv4 } from 'uuid';
+import { alertAdmins } from '../../services/admin_alerts';
+import type { GamemodeConfig } from '../../types';
+import type { TournamentStore } from '../storage';
+import type { TournamentRecord } from '../storage/types';
+import { CycleData, emptyCycle, parseCycle, Poll, PollAction, pollIsDone, withPoll } from './cycle_data';
+import type { ServiceMeta } from './meta';
+import type { StatusPayload } from './render';
+import type { ButtonContext, ButtonReply } from './service';
+import { isGone, StatusMessage } from './status_message';
+import { discordTime, discordTimeWithRelative } from './time';
+import { forEachBounded } from './timeout';
+import { countVoters, decidePoll, pollTimes, vote, weeklySetupOf, WeeklySettings } from './weekly';
+import {
+  playersNeeded,
+  POLL_TEXT,
+  renderPoll,
+  renderPollConsole,
+  skippedPost,
+  undoRow,
+  votedDm,
+  waitingPost,
+} from './weekly_render';
+
+/** The council has this long to take back that a poll was closed early, before the time is decided. */
+export const EARLY_CLOSE_DELAY_MS = 10 * 60 * 1000;
+/** From this long before a poll is decided on, the tick has to come often. More than the long tick interval. */
+const WATCH_MS = 6 * 60 * 1000;
+const MAX_WRITE_ATTEMPTS = 6;
+/** What Discord keeps refusing is given up after this many ticks. */
+const MAX_ATTEMPTS = 5;
+const LOOKUPS = 8;
+const LOOKUP_MS = 15 * 1000;
+
+export interface WeeklyOrder {
+  tournamentId: string;
+  startAt: number;
+  voters: string[];
+  settings: WeeklySettings;
+  teamSize: number;
+}
+
+export interface CycleHost {
+  client: Client;
+  guild: Guild;
+  gamemode: GamemodeConfig;
+  /** The gamemode in texts. */
+  mode: string;
+  store: TournamentStore;
+  now(): number;
+  teamSize(): number;
+  weeklyChannel(): TextChannel | null;
+  councilChannel(): TextChannel | null;
+  locked<T>(work: () => Promise<T>): Promise<T>;
+  detached<T>(start: () => T): T;
+  lookUpMember(playerId: string): Promise<GuildMember | 'gone' | 'unknown'>;
+  /** Creates the tournament of a poll (under the lock, which the caller holds). Rejects when that did not work. */
+  createWeekly(order: WeeklyOrder): Promise<{ record: TournamentRecord; meta: ServiceMeta }>;
+  loadTournament(id: string): Promise<{ record: TournamentRecord; meta: ServiceMeta } | null>;
+  dmLater(playerIds: readonly string[], content: string): void;
+  /** Something became due: the tick should come soon (and often). */
+  kick(): void;
+}
+
+export class WeeklyCycle {
+  /** What was last read or written. A copy for rendering and routing, never the truth. */
+  private data: CycleData = emptyCycle();
+  private readonly gone = new Set<string>();
+  private readonly message: StatusMessage;
+  private readonly console: StatusMessage;
+  private readonly attempts = new Map<string, number>();
+  private brokenReported = false;
+  private newerReported = false;
+  /** While the weekly is off: whether a poll from before was looked for. */
+  private offChecked = false;
+  /** Posted, but the id is not stored yet: not posted again. */
+  private readonly unsaved = new Map<string, string>();
+
+  constructor(private readonly host: CycleHost) {
+    const onGone = (id: string): void => {
+      this.gone.add(id);
+      host.detached(() => host.kick());
+    };
+    this.message = new StatusMessage(onGone);
+    this.console = new StatusMessage(onGone);
+  }
+
+  /** Whether a custom id with this id is about a poll of this gamemode, the current one or one before. */
+  knows(id: string): boolean {
+    return this.data.poll?.id === id || this.data.past.includes(id);
+  }
+
+  getPoll(): Poll | null {
+    return this.data.poll;
+  }
+
+  /** For the debug summary. */
+  info(): string {
+    const { poll } = this.data;
+    if (!poll) return '';
+    return ` Weekly poll \`${poll.id}\`: ${poll.state}, closes ${discordTime(poll.closesAt, 'f')}, ${countVoters(poll)} voted.`;
+  }
+
+  wantsFrequentTicks(): boolean {
+    const { poll } = this.data;
+    if (!poll || pollIsDone(poll)) return false;
+    return poll.state !== 'open' || this.host.now() >= poll.decidesAt - WATCH_MS;
+  }
+
+  async shutdown(): Promise<void> {
+    await this.message.shutdown();
+    await this.console.shutdown();
+  }
+
+  // --- the store ---------------------------------------------------------------------------------------------------
+
+  private async load(): Promise<{ data: CycleData; version: number }> {
+    const stored = await this.host.store.loadGamemodeData(this.host.gamemode.id);
+    const loaded = { data: parseCycle(stored?.data ?? null), version: stored?.version ?? 0 };
+    this.data = loaded.data;
+    return loaded;
+  }
+
+  /** THE way the data of the gamemode is changed (under the lock). `change` may run more than once; null: no change. */
+  async mutate(change: (data: CycleData) => CycleData | null): Promise<CycleData> {
+    for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
+      const { data, version } = await this.load();
+      const next = change(data);
+      if (next === null) return data;
+      const saved = await this.host.store.saveGamemodeData(this.host.gamemode.id, version, next);
+      if (saved.ok) {
+        this.data = next;
+        return next;
+      }
+    }
+    throw new Error(`the weekly data of ${this.host.gamemode.id} kept changing, gave up`);
+  }
+
+  private async mutatePoll(pollId: string, change: (poll: Poll) => Poll | null): Promise<Poll> {
+    const data = await this.mutate((current) => {
+      if (current.poll?.id !== pollId) return null;
+      const next = change(current.poll);
+      return next && { ...current, poll: next };
+    });
+    if (data.poll?.id !== pollId) throw new Error(`poll ${pollId} is not the current one any more`);
+    return data.poll;
+  }
+
+  // --- the tick ----------------------------------------------------------------------------------------------------
+
+  /**
+   * One step, under the lock, after the tick of the tournament. Returns whether a tournament was created: its own
+   * tick is due then.
+   */
+  async step(): Promise<boolean> {
+    const setup = weeklySetupOf(this.host.gamemode);
+    if (setup.state === 'broken' && !this.brokenReported) {
+      this.brokenReported = true;
+      const issues = setup.issues.join('; ');
+      console.error(`The weekly settings of ${this.host.gamemode.id} do not work: ${issues}`);
+      alertAdmins(`WEEKLY TOURNAMENT OFF: the settings of gamemode ${this.host.gamemode.id} do not work: ${issues}`);
+    }
+    if (setup.state !== 'on' && this.offChecked) return false;
+    if (!this.host.weeklyChannel()) return false;
+
+    let data: CycleData;
+    try {
+      ({ data } = await this.load());
+    } catch (error) {
+      if ((error as Error).name !== 'MetaVersionError') throw error;
+      if (!this.newerReported) {
+        this.newerReported = true;
+        alertAdmins(`WEEKLY TOURNAMENT OFF: the data of gamemode ${this.host.gamemode.id} is of a newer bot`, error);
+      }
+      return false;
+    }
+
+    let { poll } = data;
+    if (setup.state !== 'on') {
+      if (poll?.state === 'open') {
+        poll = await this.mutatePoll(poll.id, (current) => ({
+          ...current,
+          state: 'off',
+          told: { players: true, channel: true },
+        }));
+      }
+      if (poll && !pollIsDone(poll)) poll = await this.finish(poll);
+      this.offChecked = !poll || pollIsDone(poll);
+      return false;
+    }
+
+    let created = false;
+    if (poll?.state === 'open' && this.host.now() >= poll.decidesAt) {
+      poll = await this.decide(poll, setup.settings);
+      created = poll.state === 'decided';
+    }
+    if (poll && poll.state !== 'open' && !pollIsDone(poll)) poll = await this.finish(poll);
+    if (poll?.state === 'open') {
+      await this.show(poll);
+      return created;
+    }
+    if (created || (poll && !pollIsDone(poll))) return created;
+
+    // The next poll: once the weekly is over (or there was none). A manual tournament does not matter here.
+    const active = await this.host.store.findActiveByGamemode(this.host.gamemode.id);
+    if (active?.kind === 'weekly') return false;
+    await this.open(setup.settings);
+    return false;
+  }
+
+  private async open(settings: WeeklySettings): Promise<void> {
+    const now = this.host.now();
+    const fresh: Poll = {
+      id: uuidv4(),
+      tournamentId: uuidv4(),
+      state: 'open',
+      openedAt: now,
+      ...pollTimes(settings, now),
+      timezone: settings.timezone,
+      teamSize: this.host.teamSize(),
+      minTeams: settings.minTeams,
+      votes: {},
+      nextSeq: 0,
+      messageId: null,
+      consoleId: null,
+      actions: [],
+    };
+    const { poll } = await this.mutate((data) => (data.poll && !pollIsDone(data.poll) ? null : withPoll(data, fresh)));
+    if (!poll) return;
+    console.log(`Weekly poll of ${this.host.gamemode.id} opened (${poll.id}), closes ${poll.closesAt}`);
+    await this.show(poll);
+  }
+
+  /** The poll is over: a tournament, a skipped week, or not yet. Returns the poll as stored afterwards. */
+  private async decide(poll: Poll, settings: WeeklySettings): Promise<Poll> {
+    const { host } = this;
+    const now = host.now();
+    const decided = (tournament: { record: TournamentRecord; meta: ServiceMeta }, voters: number): Promise<Poll> =>
+      this.mutatePoll(poll.id, (current) =>
+        current.state !== 'open'
+          ? null
+          : {
+              ...current,
+              state: 'decided',
+              outcome: { startAt: tournament.meta.startAt, name: tournament.record.name, voters },
+              told: { channel: true },
+            },
+      );
+
+    // Created before, and the bot died before that was noted here.
+    const existing = await host.loadTournament(poll.tournamentId);
+    const voterCount = (startAt: number): number => {
+      const slot = String(poll.slots.indexOf(startAt));
+      return Object.values(poll.votes).filter((picks) => picks[slot] !== undefined).length;
+    };
+    if (existing) return decided(existing, voterCount(existing.meta.startAt));
+
+    const earliest = now + settings.checkinMinutes * 60_000;
+    const active = await host.store.findActiveByGamemode(host.gamemode.id);
+    if (active && poll.slots.some((at) => at >= earliest)) {
+      if (poll.waitingFor === active.id) return poll;
+      const waiting = await this.mutatePoll(poll.id, (current) => ({ ...current, waitingFor: active.id }));
+      await this.post(host.weeklyChannel(), waitingPost(host.mode, active.name));
+      return waiting;
+    }
+
+    // Votes of people who are not in the server any more do not count. Nobody is dropped because a lookup failed.
+    const left = new Set<string>();
+    await forEachBounded(
+      Object.keys(poll.votes),
+      { limit: LOOKUPS, ms: LOOKUP_MS, what: 'checking that the voters are still in the server' },
+      async (playerId) => {
+        if ((await host.lookUpMember(playerId)) === 'gone') left.add(playerId);
+      },
+    );
+    const result = decidePoll(poll, poll.slots, {
+      needed: playersNeeded(poll),
+      earliest,
+      isHere: (playerId) => !left.has(playerId),
+    });
+
+    if (result.result === 'slot') {
+      const tournament = await host.createWeekly({
+        tournamentId: poll.tournamentId,
+        startAt: poll.slots[result.slot],
+        voters: result.voters,
+        settings,
+        teamSize: poll.teamSize,
+      });
+      return decided(tournament, result.voters.length);
+    }
+
+    // Closed early by the council, without enough votes: the poll goes on to its regular end. So closing it early can
+    // fix a time sooner, but not take the week away from everybody.
+    const early = poll.actions.find((action) => !action.undoneBy);
+    if (early && early.before.closesAt > now) {
+      const reopened = await this.mutatePoll(poll.id, (current) => ({
+        ...current,
+        ...early.before,
+        actions: current.actions.map((action) =>
+          action.id === early.id ? { ...action, undoneBy: { by: 'system', at: now } } : action,
+        ),
+      }));
+      await this.post(
+        host.councilChannel(),
+        `🗳️ Too few votes to fix the time of the weekly early (${result.best} of ${playersNeeded(poll)}): the poll is ` +
+          `open again until ${discordTimeWithRelative(early.before.closesAt)}.`,
+      );
+      return reopened;
+    }
+    console.log(`Weekly poll of ${host.gamemode.id} (${poll.id}): skipped, ${JSON.stringify(result)}`);
+    return this.mutatePoll(poll.id, (current) => ({
+      ...current,
+      state: 'skipped',
+      outcome: { best: result.best, late: result.late },
+      told: { players: true },
+    }));
+  }
+
+  /** What follows a poll that is over; every part once, and repeated by the tick until it worked. */
+  private async finish(poll: Poll): Promise<Poll> {
+    const { host } = this;
+    let current = poll;
+    const note = async (part: 'players' | 'channel' | 'message'): Promise<void> => {
+      current = await this.mutatePoll(poll.id, (now) => ({ ...now, told: { ...now.told, [part]: true } }));
+    };
+    if (!current.told?.players) {
+      const tournament = await host.loadTournament(poll.tournamentId);
+      // At most once: noted before the DMs go out. Only who was enrolled by the vote has signed up at the creation.
+      await note('players');
+      if (tournament) {
+        const { record, meta } = tournament;
+        const enrolled = Object.values(meta.enrolments).filter(
+          (enrolment) => enrolment.firstSignedUpAt === record.createdAt && enrolment.status === 'enrolled',
+        );
+        host.dmLater(
+          enrolled.sort((a, b) => a.seq - b.seq).map((enrolment) => enrolment.playerId),
+          votedDm(record.name, meta.startAt, meta.channels.weeklyChannelId),
+        );
+      }
+    }
+    if (!current.told?.channel) {
+      const posted = await this.post(host.weeklyChannel(), skippedPost(current, host.mode));
+      if (posted || this.giveUp(`skip:${poll.id}`)) await note('channel');
+    }
+    if (!current.told?.message) {
+      const view = (payload: StatusPayload) => ({ payload: () => payload, images: null });
+      const now = host.now();
+      let failed = false;
+      for (const [message, id, channel, payload] of [
+        [this.message, current.messageId, host.weeklyChannel(), renderPoll(current, host.mode, now)],
+        [this.console, current.consoleId, host.councilChannel(), renderPollConsole(current, host.mode, now)],
+      ] as const) {
+        if ((await this.attach(message, id, channel)) === 'failed') failed = true;
+        else if (message.messageId === id && (await message.finish(view(payload), null)) === 'failed') failed = true;
+      }
+      if (!failed || this.giveUp(`final:${poll.id}`)) {
+        await note('message');
+        this.message.detach();
+        this.console.detach();
+      }
+    }
+    return current;
+  }
+
+  private giveUp(key: string): boolean {
+    const attempts = (this.attempts.get(key) ?? 0) + 1;
+    this.attempts.set(key, attempts);
+    return attempts >= MAX_ATTEMPTS;
+  }
+
+  // --- the messages ------------------------------------------------------------------------------------------------
+
+  /** Best effort; returns whether it was posted. */
+  private async post(
+    channel: TextChannel | null,
+    content: string,
+    extra: Partial<StatusPayload> = {},
+  ): Promise<boolean> {
+    try {
+      await channel?.send({ content, ...extra, allowedMentions: { parse: [] } });
+      return channel !== null;
+    } catch (error) {
+      console.error(`Could not post about the weekly of ${this.host.gamemode.id}:`, error);
+      return false;
+    }
+  }
+
+  private async attach(
+    message: StatusMessage,
+    id: string | null,
+    channel: TextChannel | null,
+  ): Promise<'attached' | 'gone' | 'failed'> {
+    if (!id || !channel || this.gone.has(id)) return 'gone';
+    try {
+      // From the client's cache as a rule, so this is no request per tick; one that was deleted is not in there.
+      message.attach(await channel.messages.fetch(id));
+      return 'attached';
+    } catch (error) {
+      if (isGone(error)) return 'gone';
+      console.error(`Could not fetch a message of the weekly poll of ${this.host.gamemode.id}:`, error);
+      return message.messageId === id ? 'attached' : 'failed';
+    }
+  }
+
+  /** Makes sure the messages of the open poll exist and show it. */
+  private async show(poll: Poll): Promise<void> {
+    const { host } = this;
+    const now = host.now();
+    const ensure = async (
+      key: 'messageId' | 'consoleId',
+      message: StatusMessage,
+      channel: TextChannel | null,
+      payload: StatusPayload,
+    ): Promise<void> => {
+      const id = this.unsaved.get(`${poll.id}:${key}`) ?? poll[key];
+      const found = await this.attach(message, id, channel);
+      if (found === 'failed' || !channel) return;
+      let stored = id;
+      if (found === 'gone') {
+        const posted = await channel.send({ ...payload, allowedMentions: { parse: [] } });
+        message.attach(posted, payload);
+        stored = posted.id;
+      }
+      if (stored && stored !== poll[key]) {
+        this.unsaved.set(`${poll.id}:${key}`, stored);
+        const messageId = stored;
+        await this.mutatePoll(poll.id, (current) => ({ ...current, [key]: messageId }));
+        this.unsaved.delete(`${poll.id}:${key}`);
+      }
+    };
+    await ensure('messageId', this.message, host.weeklyChannel(), renderPoll(poll, host.mode, now));
+    await ensure('consoleId', this.console, host.councilChannel(), renderPollConsole(poll, host.mode, now));
+    this.render();
+  }
+
+  /** Shows the poll as last seen (debounced). */
+  private render(): void {
+    const { poll } = this.data;
+    if (poll?.state !== 'open') return;
+    const { host } = this;
+    host.detached(() => {
+      const now = host.now();
+      const view = (payload: StatusPayload) => ({ payload: () => payload, images: null });
+      if (this.message.messageId === poll.messageId) this.message.update(view(renderPoll(poll, host.mode, now)));
+      if (this.console.messageId === poll.consoleId) {
+        this.console.update(view(renderPollConsole(poll, host.mode, now)));
+      }
+    });
+  }
+
+  // --- the players -------------------------------------------------------------------------------------------------
+
+  /** A vote (`slots`), or a look at the own picks (null). Only ever for whoever clicked. */
+  async handleVote(context: ButtonContext, slots: readonly number[] | null): Promise<string> {
+    const { interaction, tournamentId: pollId } = context;
+    const playerId = interaction.user.id;
+    const found: { answer: string | null } = { answer: null };
+    try {
+      await this.host.locked(async () => {
+        await this.mutate((data) => {
+          found.answer = null;
+          const { poll } = data;
+          if (poll?.id !== pollId || poll.state !== 'open') {
+            found.answer = POLL_TEXT.over;
+            return null;
+          }
+          if (slots === null) return null;
+          if (this.host.now() >= poll.closesAt) {
+            found.answer = POLL_TEXT.closed;
+            return null;
+          }
+          if (!interaction.member) {
+            found.answer = POLL_TEXT.notMember;
+            return null;
+          }
+          if (slots.some((slot) => !Number.isInteger(slot) || slot < 0 || slot >= poll.slots.length)) {
+            found.answer = POLL_TEXT.malformed;
+            return null;
+          }
+          const ballots = vote(poll, playerId, slots);
+          return ballots && { ...data, poll: { ...poll, ...ballots } };
+        });
+      });
+    } catch (error) {
+      console.error(`Could not store the vote of ${playerId} in poll ${pollId}:`, error);
+      return POLL_TEXT.notStored;
+    }
+    if (found.answer !== null) return found.answer;
+    this.render();
+    return this.data.poll?.id === pollId ? POLL_TEXT.picks(this.data.poll, playerId) : POLL_TEXT.over;
+  }
+
+  // --- the council -------------------------------------------------------------------------------------------------
+
+  async handleClose(context: ButtonContext): Promise<ButtonReply> {
+    const { interaction, tournamentId: pollId } = context;
+    const by = interaction.user.id;
+    const now = this.host.now();
+    const decidesAt = now + EARLY_CLOSE_DELAY_MS;
+    return this.council(pollId, (poll) => {
+      if (now >= poll.closesAt) return 'The poll is closed already.';
+      const action: PollAction = {
+        id: `p${poll.actions.length + 1}`,
+        type: 'closed',
+        at: now,
+        by,
+        before: { closesAt: poll.closesAt, decidesAt: poll.decidesAt },
+      };
+      return {
+        poll: { ...poll, closesAt: now, decidesAt, actions: [...poll.actions, action] },
+        post:
+          `🗳️ <@${by}> closed the weekly poll early. The time is decided ${discordTimeWithRelative(decidesAt)}; until ` +
+          'then this can be undone. With too few votes the poll opens again until its regular end.',
+        undo: action.id,
+        answer: `The poll is closed. The time is decided ${discordTimeWithRelative(decidesAt)}.`,
+      };
+    });
+  }
+
+  async handleUndo(context: ButtonContext): Promise<ButtonReply> {
+    const { interaction, tournamentId: pollId, arg } = context;
+    const by = interaction.user.id;
+    const now = this.host.now();
+    return this.council(pollId, (poll) => {
+      const action = poll.actions.find((candidate) => candidate.id === arg);
+      if (!action) return 'There is nothing to undo here.';
+      if (action.undoneBy) return 'That was undone already.';
+      return {
+        poll: {
+          ...poll,
+          ...action.before,
+          actions: poll.actions.map((candidate) =>
+            candidate.id === action.id ? { ...candidate, undoneBy: { by, at: now } } : candidate,
+          ),
+        },
+        post:
+          `↩️ <@${by}> took back that <@${action.by}> closed the weekly poll early: it closes ` +
+          `${discordTimeWithRelative(action.before.closesAt)}. To close it early again, use the poll's message here.`,
+        answer: 'Undone: the poll closes at its regular time.',
+      };
+    });
+  }
+
+  private async council(
+    pollId: string,
+    change: (poll: Poll) => string | { poll: Poll; post: string; undo?: string; answer: string },
+  ): Promise<string> {
+    const found: { outcome: ReturnType<typeof change> } = { outcome: POLL_TEXT.over };
+    await this.host.locked(async () => {
+      await this.mutate((data) => {
+        found.outcome = POLL_TEXT.over;
+        const { poll } = data;
+        if (poll?.id !== pollId) return null;
+        if (poll.state !== 'open') {
+          found.outcome =
+            poll.state === 'decided'
+              ? 'The time is decided and the tournament exists. To take that back, cancel the tournament on its console: ' +
+                'a new poll opens then.'
+              : POLL_TEXT.over;
+          return null;
+        }
+        found.outcome = change(poll);
+        return typeof found.outcome === 'string' ? null : { ...data, poll: found.outcome.poll };
+      });
+    });
+    const { outcome } = found;
+    if (typeof outcome === 'string') return outcome;
+    await this.post(
+      this.host.councilChannel(),
+      outcome.post,
+      outcome.undo ? { components: [undoRow(pollId, 'pu', outcome.undo)] } : {},
+    );
+    this.render();
+    this.host.detached(() => this.host.kick());
+    return outcome.answer;
+  }
+}
