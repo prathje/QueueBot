@@ -15,7 +15,7 @@
 import { AuditLogEvent, GuildMember, OverwriteType, PermissionFlagsBits, TextChannel } from 'discord.js';
 import { isCouncilMember, lookUpMember } from './channels';
 import type { CycleData } from './cycle_data';
-import { Access, holdersOf, seatsOf } from './seat_record';
+import { Access, holdersOf, isFinal, seatsOf, withSeats } from './seat_record';
 
 const ACCESS = PermissionFlagsBits.ViewChannel;
 /** discord.js' cache learns of a change by an event, a moment after the call. */
@@ -91,8 +91,10 @@ export class SeatAccess {
       const seats = seatsOf(current);
       if (!seats || seats.channelId === channel.id) return null;
       // On a new channel there is nothing of the bot's. What an administrator took away stays away.
-      const kept = Object.entries(seats.given).filter(([, { state }]) => state === 'taken' || state === 'theirs');
-      return { ...current, seats: { ...seats, channelId: channel.id, given: Object.fromEntries(kept) } };
+      return withSeats(current, ({ given }) => ({
+        channelId: channel.id,
+        given: Object.fromEntries(Object.entries(given).filter(([, access]) => isFinal(access))),
+      }));
     });
     if (!seatsOf(data)) return;
 
@@ -133,16 +135,16 @@ export class SeatAccess {
     return host.mutate((data) => {
       const seats = seatsOf(data);
       const fresh = gone.filter((playerId) => !seats?.left.includes(playerId));
-      return seats && fresh.length > 0 ? { ...data, seats: { ...seats, left: [...seats.left, ...fresh] } } : null;
+      return fresh.length > 0 ? withSeats(data, ({ left }) => ({ left: [...left, ...fresh] })) : null;
     });
   }
 
   private note(host: SeatsHost, playerId: string, access: Access | null): Promise<CycleData> {
     return host.mutate((data) => {
-      const seats = seatsOf(data);
-      if (!seats) return null;
-      const { [playerId]: _old, ...given } = seats.given;
-      return { ...data, seats: { ...seats, given: access ? { ...given, [playerId]: access } : given } };
+      if (!seatsOf(data)) return null;
+      return withSeats(data, ({ given: { [playerId]: _old, ...given } }) => ({
+        given: access ? { ...given, [playerId]: access } : given,
+      }));
     });
   }
 

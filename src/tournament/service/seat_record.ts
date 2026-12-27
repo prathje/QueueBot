@@ -9,7 +9,6 @@
 import type { CycleData } from './cycle_data';
 import { electionOf, rankingOf, seatedBy } from './election';
 import type { ServiceMeta } from './meta';
-import { participantsOf } from './running';
 import type { TournamentState } from '../types';
 
 /**
@@ -32,13 +31,18 @@ export interface Seats {
   places: number;
   /** Taken out before the start (a decision in the meta of the tournament). */
   out: string[];
-  /** Withdrew from the tournament (or were removed from it) before it was over. */
+  /** Withdrew from the tournament (or were removed from it) before it was over. Not who was in a team that is out. */
   absent: string[];
   /** Left the server: the seat does not wait for them. */
   left: string[];
   /** The overwrites are on this channel; a new council channel starts without them. */
   channelId: string;
   given: Record<string, Access>;
+  /**
+   * The seats before this election. They count again when the council takes everybody out of this one (by undoing what
+   * let them back in): an election that seats nobody changes nothing. Its `given` only has what is final.
+   */
+  previous?: Seats;
 }
 
 /** A decision of the council about a seat, once the votes are counted. Undoing it is one, too. */
@@ -71,22 +75,55 @@ export function electionViewOf(tournamentId: string, meta: ServiceMeta, state: T
   const { result, barred } = electionOf(meta);
   if (!result) return null;
   const { ranking, places } = rankingOf(result);
-  const present = new Set(participantsOf(state));
+  // Also the players of a team that is out: it takes one of them to leave, and the others did not.
+  const present = new Set([...state.teams.flatMap((team) => team.players), ...state.standby]);
   const absent = ranking.filter((playerId) => !present.has(playerId));
   return { tournamentId, at: result.at, ranking, places, out: barred ?? [], absent };
 }
 
-/** Decisions that are kept, those of earlier elections included. */
+/** Decisions about earlier elections that are kept. Those about the seats that count (or could again) all are. */
 const KEPT_ACTIONS = 40;
+/** So many elections back are remembered. */
+const KEPT_ELECTIONS = 3;
 const ID = /^s(\d+)$/;
 
-export function seatsOf(data: CycleData): Seats | null {
+/** The seats as they are stored: those of the newest election that ever seated somebody. */
+function storedSeats(data: CycleData): Seats | null {
   const seats = data.seats as Partial<Seats> | undefined;
   if (!seats || typeof seats !== 'object' || !seats.tournamentId || !seats.given) return null;
   // Written before the election itself was kept here: it is read from its tournament again.
   const rest = { at: 0, ranking: [], places: 0, out: [], absent: [], left: [], channelId: '' };
   return { ...rest, ...seats } as Seats;
 }
+
+/** This election and the ones before it, the newest first. */
+const electionsOf = (seats: Seats | null | undefined): Seats[] =>
+  seats ? [seats, ...electionsOf(seats.previous)] : [];
+
+/** The seats that count, see Seats.previous. To change them: `withSeats`. */
+export function seatsOf(data: CycleData): Seats | null {
+  const stored = storedSeats(data);
+  if (!stored) return null;
+  const elections = electionsOf(stored);
+  const counts = elections.find(({ ranking, places, out }) => seatedBy(ranking, places, new Set(out)).length > 0);
+  if (!counts || counts === stored) return stored;
+  const { channelId } = stored;
+  const left = [...new Set([...counts.left, ...stored.left])];
+  return { ...counts, left, channelId, given: { ...counts.given, ...stored.given } };
+}
+
+/** Where the bot's access is and who left belongs to all elections, and is stored with the newest. */
+export function withSeats(
+  data: CycleData,
+  change: (stored: Pick<Seats, 'given' | 'left' | 'channelId'>) => Partial<Pick<Seats, 'given' | 'left' | 'channelId'>>,
+): CycleData {
+  const stored = storedSeats(data);
+  return stored ? { ...data, seats: { ...stored, ...change(stored) } } : data;
+}
+
+/** What nobody but an administrator can change about somebody's access, until they are elected again. */
+export const isFinal = ({ state }: Access): boolean => state === 'taken' || state === 'theirs';
+
 export const seatActionsOf = (data: CycleData): SeatAction[] => (data.seatActions as SeatAction[] | undefined) ?? [];
 
 /** Who was taken out by a decision that stands. */
@@ -122,20 +159,35 @@ export function withElection(
   channelId: string,
   stands: (playerId: string) => boolean,
 ): CycleData | null {
-  const seats = seatsOf(data);
-  if (seats?.tournamentId === view.tournamentId) {
-    const next = { ...seats, ...view };
-    return JSON.stringify(next) === JSON.stringify(seats) ? null : { ...data, seats: next };
+  const stored = storedSeats(data);
+  const elections = electionsOf(stored);
+  if (elections.some(({ tournamentId }) => tournamentId === view.tournamentId)) {
+    const update = (seats: Seats): Seats => ({
+      ...seats,
+      ...(seats.tournamentId === view.tournamentId ? view : {}),
+      ...(seats.previous ? { previous: update(seats.previous) } : {}),
+    });
+    const next = update(elections[0]);
+    return JSON.stringify(next) === JSON.stringify(stored) ? null : { ...data, seats: next };
   }
-  if (seats && seats.at >= view.at) return null;
+  if (stored && stored.at >= view.at) return null;
   const fresh: Seats = { ...view, left: [], channelId, given: {} };
   if (elected(data, fresh).length === 0) return null;
-  if (seats?.channelId === channelId) {
-    fresh.given = Object.fromEntries(
-      Object.entries(seats.given).filter(
-        ([playerId, { state }]) => ['pending', 'given', 'ending'].includes(state) && stands(playerId),
-      ),
-    );
+  if (stored) {
+    const access = Object.entries(stored.given);
+    if (stored.channelId === channelId) {
+      fresh.given = Object.fromEntries(
+        access.filter(([playerId, { state }]) => ['pending', 'given', 'ending'].includes(state) && stands(playerId)),
+      );
+    }
+    const before = { ...stored, given: Object.fromEntries(access.filter(([, entry]) => isFinal(entry))) };
+    // The oldest one is let go.
+    fresh.previous = electionsOf(before)
+      .slice(0, KEPT_ELECTIONS)
+      .reduceRight<Seats | undefined>(
+        (previous, { previous: _old, ...seats }) => ({ ...seats, ...(previous ? { previous } : {}) }),
+        undefined,
+      );
   }
   return { ...data, seats: fresh };
 }
@@ -155,10 +207,16 @@ export function withSeatAction(data: CycleData, action: Omit<SeatAction, 'id'>):
   const id = `s${last + 1}`;
   if (action.type === 'undo') toggle(actions, action.target, id);
   actions.push({ id, ...action });
-  // Not one whose post is still to come.
-  const old = actions.slice(0, -KEPT_ACTIONS).filter((known) => !known.post);
+  // Never one that says who has a seat, nor one whose post is still to come.
+  const about = new Set(electionsOf(storedSeats(data)).map(({ tournamentId }) => tournamentId));
+  const old = actions.slice(0, -KEPT_ACTIONS).filter((known) => !known.post || about.has(known.tournamentId));
   return { ...data, seatActions: [...old, ...actions.slice(-KEPT_ACTIONS)] };
 }
+
+/** An undo about the seats of an election that does not count any more. */
+export const REPLACED =
+  'There was another election since, and its seats are the ones that count now: undoing this would change nothing. ' +
+  'An administrator can give somebody access to this channel, which the bot leaves alone.';
 
 export type SeatUndo =
   | { action: Pick<SeatAction, 'type' | 'target' | 'playerId' | 'tournamentId'>; lines: string[] }
@@ -169,9 +227,9 @@ export function takeSeatBack(data: CycleData, id: string): SeatUndo {
   const target = seatActionsOf(data).find((action) => action.id === id);
   if (!target || target.undoneBy) return { refusal: 'There is nothing to undo here (any more).' };
   const { playerId, tournamentId } = target;
-  const seats = seatsOf(data);
-  if (seats?.tournamentId !== tournamentId) {
-    return { refusal: 'There was another election since: its seats are the ones that count now.' };
+  // Also about the newest election while it seats nobody.
+  if (![seatsOf(data)?.tournamentId, storedSeats(data)?.tournamentId].includes(tournamentId)) {
+    return { refusal: REPLACED };
   }
   const action = { type: 'undo' as const, target: id, playerId, tournamentId };
   const after = withSeatAction(data, { ...action, at: 0, by: '' });
