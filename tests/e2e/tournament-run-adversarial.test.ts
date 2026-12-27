@@ -419,7 +419,7 @@ describe('both teams claim the win', () => {
     expect(reportsOf(match)).toHaveLength(1);
     expect(reportsOf(match)[0]).toMatchObject({ winner: 'B', actor: world.admin().id });
     expect(world.results({ matchId: match.id })).toMatchObject([{ winningTeam: 2, resultSource: 'forced' }]);
-    expect(council('was set by an administrator')).toHaveLength(1);
+    expect(council('was set by the council')).toHaveLength(1);
     await expectPlayableToTheEnd();
   });
 

@@ -1,0 +1,1120 @@
+/**
+ * The menus of the council console. Pure: a flow is nothing but the path of what was picked so far, and `screenOf`
+ * says for a path and the tournament AS IT IS NOW what is shown: more options, a field to fill in, or a decision to
+ * confirm. So every step is checked against the current state again, and the decision that is carried out is the one
+ * computed from the state it is applied to, not the one that was shown (`fingerprint` tells whether they are the same).
+ */
+import {
+  acknowledgeWarning,
+  addSwissRound,
+  advance,
+  changeSettings,
+  dropSwissRound,
+  forfeitEncounter,
+  overrideGame,
+  pause,
+  recordNoShow,
+  reinstatePlayer,
+  reinstateTeam,
+  reportGame,
+  resume,
+  revertEvent,
+  substitutePlayer,
+  withdrawPlayer,
+  withdrawTeam,
+} from '../commands';
+import { encounterOutcome, nextGameNumber } from '../encounter';
+import { formatLayoutPreview, inlineName, plainName } from '../format';
+import { planLayout } from '../planning';
+import { allEncounters, formatOf, getPhase, getWarnings, settingsLevels, totalRounds } from '../queries';
+import { getSchedule } from '../schedule';
+import { applySettingsPatch, resolveSettings } from '../settings';
+import type { TournamentRecord } from '../storage/types';
+import type {
+  CommandContext,
+  EncounterState,
+  EventType,
+  SettingsPatch,
+  SettingsScope,
+  SettingsTarget,
+  TournamentError,
+  TournamentSettings,
+  TournamentState,
+} from '../types';
+import { EventBatch } from './core_log';
+import {
+  Decision,
+  decisionsOf,
+  effectLines,
+  findDecision,
+  gameLabel,
+  placeLabel,
+  settingName,
+  settingValueText,
+  targetName,
+  teamLabel,
+  warningLines,
+} from './council_render';
+import { activeEnrolments, applyEnrolment, CapacityRules, restoreEnrolment } from './enrolment';
+import { MAX_START_AHEAD_MS } from './limits';
+import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
+import { runSettingsOf, standbyInUse } from './running';
+import { discordTime, discordTimeWithRelative, parseLocalDateTime, START_FORMAT } from './time';
+
+const MINUTE = 60_000;
+/** Discord: at most this many options in a menu; two are kept for turning the page. */
+const PAGE = 23;
+/** Who gets their start back, or a tournament that goes on, has at least this long to check in. */
+export const MIN_NOTICE_MINUTES = 10;
+
+export interface FlowContext {
+  record: TournamentRecord;
+  meta: ServiceMeta;
+  state: TournamentState;
+  rules: CapacityRules;
+  now: number;
+  /** The undecided matches, by encounter. */
+  live: ReadonlyMap<string, { matchId: string; gameNumber: number; state: string }>;
+  /** Display names for the menus (they cannot show mentions). */
+  names: ReadonlyMap<string, string>;
+}
+
+export interface Option {
+  value: string;
+  label: string;
+  description?: string;
+}
+
+/** How a decision is carried out, see CouncilDesk. */
+export type Execution =
+  /** Events in the core's log; `lead` says which of them stands for the decision. */
+  | {
+      kind: 'log';
+      lead: EventType[];
+      run(batch: EventBatch, as: CommandContext, reason?: string): TournamentError | null;
+    }
+  /** A change of the meta that is recorded as a CouncilAction; null: not possible (any more). */
+  | {
+      kind: 'meta';
+      action: Pick<CouncilAction, 'type' | 'playerId' | 'enrolment' | 'before' | 'after' | 'target'>;
+      change(meta: ServiceMeta, now: number): ServiceMeta | null;
+    }
+  | { kind: 'force'; matchId: string; team: 1 | 2 }
+  | { kind: 'restart'; matchId: string; title: string }
+  | { kind: 'cancel' };
+
+export interface Proposal {
+  title: string;
+  lines: string[];
+  /** What undoing it does and does not restore. */
+  undo: string;
+  /** What the decision is based on: carried out only while this is the same as when it was shown. */
+  fingerprint: string;
+  danger?: boolean;
+  /** The reason is not optional. Its text is the label of the field. */
+  needsReason?: string;
+  /** The reason that is used when none is given. */
+  reason?: string;
+  execute: Execution;
+}
+
+export type Screen =
+  | { kind: 'menu'; text: string; options: Option[]; placeholder: string }
+  | { kind: 'input'; text: string; label: string; button: string; value?: string; max: number; hint?: string }
+  | { kind: 'confirm'; proposal: Proposal }
+  /** Nothing to pick here. */
+  | { kind: 'text'; text: string };
+
+const text = (message: string): Screen => ({ kind: 'text', text: message });
+const menu = (message: string, options: Option[], placeholder: string): Screen =>
+  options.length > 0
+    ? { kind: 'menu', text: message, options, placeholder }
+    : text(`${message}\nThere is nothing to pick.`);
+const confirm = (proposal: Proposal): Screen => ({ kind: 'confirm', proposal });
+const STALE = 'That is not possible (any more): the tournament has changed. Go back and look again.';
+
+const UNDO_LOG = 'Undo restores it as if it had not happened. Games that were played in between stay played.';
+
+/** The options of one page, with the values that turn it. */
+export function pageOf(options: readonly Option[], page: number): Option[] {
+  if (options.length <= 25) return [...options];
+  const pages = Math.ceil(options.length / PAGE);
+  const shown = Math.min(Math.max(0, page), pages - 1);
+  return [
+    ...options.slice(shown * PAGE, (shown + 1) * PAGE),
+    ...(shown > 0 ? [{ value: `page:${shown - 1}`, label: '◀ Previous page' }] : []),
+    ...(shown < pages - 1 ? [{ value: `page:${shown + 1}`, label: '▶ Next page' }] : []),
+  ];
+}
+
+const firstError = (batch: EventBatch): TournamentError | null => batch.refused[0] ?? null;
+
+/** A decision in the core's log, tried out on the state as it is: refused here means refused later. */
+function logProposal(
+  ctx: FlowContext,
+  input: Omit<Proposal, 'execute' | 'undo' | 'lines'> & {
+    undo?: string;
+    lines?: string[];
+    lead: EventType[];
+    run: Extract<Execution, { kind: 'log' }>['run'];
+  },
+): Screen {
+  const { lead, run, lines, undo, ...rest } = input;
+  const batch = new EventBatch(ctx.state);
+  const error = run(batch, { now: ctx.now, actor: 'preview', role: 'council' });
+  if (error) return text(`That is not possible: ${error.message}.`);
+  if (batch.events.length === 0) return text('That changes nothing: it is like this already.');
+  batch.run((state) => advance(state, { now: ctx.now, actor: 'system', role: 'system' }));
+  return confirm({
+    ...rest,
+    lines: [...(lines ?? []), ...effectLines(ctx.state, batch.state, ctx.now)],
+    undo: undo ?? UNDO_LOG,
+    execute: { kind: 'log', lead, run },
+  });
+}
+
+/** Runs commands one after the other; the first refusal is the answer. */
+const run =
+  (...commands: Array<(batch: EventBatch, as: CommandContext, reason?: string) => void>) =>
+  (batch: EventBatch, as: CommandContext, reason?: string): TournamentError | null => {
+    for (const command of commands) {
+      command(batch, as, reason);
+      if (batch.refused.length > 0) break;
+    }
+    return firstError(batch);
+  };
+
+const nameOf = (ctx: FlowContext, playerId: string): string => plainName(ctx.names.get(playerId) || playerId, 40);
+const plainTeam = (ctx: FlowContext, teamId: string | null): string =>
+  plainName(ctx.state.teams.find((team) => team.id === teamId)?.name ?? '?', 40);
+
+// --- matches and results -----------------------------------------------------------------------------------------
+
+/** What the result of an encounter hangs on: changes when a game is reported or corrected, or a forfeit comes or goes. */
+const encounterPrint = (encounter: EncounterState): string =>
+  JSON.stringify([
+    encounter.games.map((game) => game.result && [game.result.winner, game.result.overriddenBy]),
+    encounter.forfeit?.eventId,
+  ]);
+
+function encounterStatus(ctx: FlowContext, encounter: EncounterState): string {
+  if (encounter.forfeit) {
+    const { by } = encounter.forfeit;
+    return by === 'both' ? 'both teams forfeited' : `${by === 'A' ? 'Red' : 'Blue'} forfeited`;
+  }
+  const outcome = encounterOutcome(encounter);
+  if (outcome.decided) {
+    const winner = outcome.winner === 'A' ? encounter.teamA : outcome.winner === 'B' ? encounter.teamB : null;
+    return winner ? `won by ${plainTeam(ctx, winner)}` : 'drawn';
+  }
+  const live = ctx.live.get(encounter.id);
+  return live ? `being played (${live.state.replace('_', ' ')})` : 'open, no match right now';
+}
+
+function gamesScreen(ctx: FlowContext, path: readonly string[]): Screen {
+  const { state } = ctx;
+  if (!ctx.meta.run) return text('The tournament has not started: there are no matches yet.');
+  if (state.cancelled) return text('The tournament is cancelled. Undo the cancellation first.');
+  const [encounterId, action] = path;
+  const encounters = allEncounters(state).filter((encounter) => encounter.teamB !== null);
+  if (encounterId === undefined) {
+    const open = encounters.filter((encounter) => !encounterOutcome(encounter).decided);
+    const rest = encounters.filter((encounter) => encounterOutcome(encounter).decided).reverse();
+    return menu(
+      '**Matches & results** — which match?',
+      [...open, ...rest].map((encounter) => ({
+        value: encounter.id,
+        label: `${placeLabel(state, encounter.id)}: ${plainTeam(ctx, encounter.teamA)} vs ${plainTeam(ctx, encounter.teamB)}`,
+        description: encounterStatus(ctx, encounter),
+      })),
+      'Pick a match',
+    );
+  }
+  const encounter = encounters.find((candidate) => candidate.id === encounterId);
+  if (!encounter) return text(STALE);
+  const { decided } = encounterOutcome(encounter);
+  const live = ctx.live.get(encounter.id);
+  const next = nextGameNumber(encounter);
+  const place = placeLabel(state, encounter.id);
+  const [red, blue] = [encounter.teamA, encounter.teamB as string];
+  const print = encounterPrint(encounter);
+
+  if (action === undefined) {
+    const options: Option[] = [];
+    if (!decided) {
+      for (const [side, teamId] of [
+        ['A', red],
+        ['B', blue],
+      ] as const) {
+        options.push({
+          value: `win:${next}:${side}`,
+          label: `Set the winner of ${gameLabel(state, encounter.id, next)}: ${plainTeam(ctx, teamId)}`,
+          description: live ? 'Ends the match that is running with this result' : 'There is no match right now',
+        });
+      }
+    }
+    for (const game of encounter.games) {
+      if (!game.result) continue;
+      for (const [side, teamId] of [
+        ['A', red],
+        ['B', blue],
+      ] as const) {
+        if (game.result.winner === side) continue;
+        options.push({
+          value: `over:${game.number}:${side}`,
+          label: `Change the result of ${gameLabel(state, encounter.id, game.number)}: ${plainTeam(ctx, teamId)} wins`,
+        });
+      }
+    }
+    if (live) {
+      options.push({
+        value: 'restart',
+        label: `Start ${gameLabel(state, encounter.id, live.gameNumber)} again`,
+        description: 'The running match ends without a result; a new one is made',
+      });
+    }
+    if (encounter.forfeit) {
+      options.push({ value: 'lift', label: 'Take the forfeit back' });
+    } else {
+      options.push(
+        { value: 'forfeit:A', label: `Forfeit: ${plainTeam(ctx, red)} loses` },
+        { value: 'forfeit:B', label: `Forfeit: ${plainTeam(ctx, blue)} loses` },
+        { value: 'forfeit:both', label: 'Forfeit: both teams lose' },
+      );
+    }
+    return menu(
+      `**${place}**: **${teamLabel(state, red)}** (Red) vs **${teamLabel(state, blue)}** (Blue) — ${inlineName(encounterStatus(ctx, encounter), 100)}`,
+      options,
+      'What should happen?',
+    );
+  }
+
+  const [what, first, second] = action.split(':');
+  const winnerId = second === 'A' ? red : blue;
+  if (what === 'win' && (second === 'A' || second === 'B')) {
+    if (decided || Number(first) !== next) return text(STALE);
+    const title = `Set the result of ${gameLabel(state, encounter.id, next)}: **${teamLabel(state, winnerId)}** wins`;
+    const undo =
+      'Undo takes the result back and the game is played again with a new match (as long as no later game of this ' +
+      'encounter was played). The votes and the channels of the match that ends now are gone.';
+    const fingerprint = `win:${encounter.id}:${next}:${print}`;
+    if (live) {
+      return confirm({
+        title,
+        lines: ['The match that is running ends with this result.'],
+        undo,
+        fingerprint,
+        danger: true,
+        execute: { kind: 'force', matchId: live.matchId, team: second === 'A' ? 1 : 2 },
+      });
+    }
+    return logProposal(ctx, {
+      title,
+      lines: ['There is no match for this game: only the tournament gets the result, no ratings change.'],
+      undo,
+      fingerprint,
+      danger: true,
+      lead: ['gameReported'],
+      run: run((batch, as) =>
+        batch.run((current) => reportGame(current, { encounterId, gameNumber: next, winner: second }, as)),
+      ),
+    });
+  }
+  if (what === 'over' && (second === 'A' || second === 'B')) {
+    const game = encounter.games[Number(first) - 1];
+    if (!game?.result || game.result.winner === second) return text(STALE);
+    return logProposal(ctx, {
+      title: `Change the result of ${gameLabel(state, encounter.id, game.number)}: **${teamLabel(state, winnerId)}** wins`,
+      lines: [
+        encounter.settings.rated
+          ? game.matchId
+            ? 'The stored result is corrected and all ratings are computed again.'
+            : 'No rated match was played for this game: the ratings stay.'
+          : 'The tournament is unrated: no ratings change.',
+        'Rounds that are paired already stay as they are; later ones follow the new standings.',
+      ],
+      undo: 'Undo restores the old result, the standings and (if rated) the ratings. Pairings made in between stand.',
+      fingerprint: `over:${encounter.id}:${print}`,
+      lead: ['gameOverridden'],
+      run: run((batch, as, reason) =>
+        batch.run((current) =>
+          overrideGame(current, { encounterId, gameNumber: game.number, winner: second, reason }, as),
+        ),
+      ),
+    });
+  }
+  if (what === 'forfeit' && (first === 'A' || first === 'B' || first === 'both')) {
+    if (encounter.forfeit) return text(STALE);
+    const who = first === 'both' ? 'both teams lose' : `**${teamLabel(state, first === 'A' ? red : blue)}** loses`;
+    return logProposal(ctx, {
+      title: `Forfeit of ${place}: ${who}`,
+      lines: live ? ['The match that is running ends without a result.'] : [],
+      undo: `${UNDO_LOG} A match that is ended by this is played again from the start.`,
+      fingerprint: `forfeit:${encounter.id}:${print}`,
+      danger: true,
+      lead: ['encounterForfeited'],
+      run: run((batch, as, reason) =>
+        batch.run((current) => forfeitEncounter(current, { encounterId, by: first, reason }, as)),
+      ),
+    });
+  }
+  if (what === 'lift') {
+    if (!encounter.forfeit) return text(STALE);
+    return undoScreen(ctx, encounter.forfeit.eventId);
+  }
+  if (what === 'restart') {
+    if (!live) return text(STALE);
+    const title = `${place} (${plainTeam(ctx, red)} vs ${plainTeam(ctx, blue)})`;
+    return confirm({
+      title: `Start ${gameLabel(state, encounter.id, live.gameNumber)} again`,
+      lines: ['The running match ends without a result, its channels are deleted, and a new match is made.'],
+      undo: '**This cannot be undone**: the votes and the channels of the running match are gone.',
+      fingerprint: `restart:${live.matchId}`,
+      danger: true,
+      execute: { kind: 'restart', matchId: live.matchId, title },
+    });
+  }
+  return text(STALE);
+}
+
+// --- players and teams -------------------------------------------------------------------------------------------
+
+const REASONS: Record<string, string> = { noshow: 'no-show', banned: 'banned' };
+
+/** Before the start: the sign-up list. */
+function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
+  const { meta, rules } = ctx;
+  const [key, why] = path;
+  const active = activeEnrolments(meta);
+  const removed = Object.values(meta.enrolments).filter((enrolment) => enrolment.status === 'removed');
+  if (key === undefined) {
+    return menu(
+      '**Players** — pick somebody to take off the sign-up list, or somebody who was removed to let them sign up again.',
+      [
+        ...active.map((enrolment) => ({
+          value: enrolment.playerId,
+          label: nameOf(ctx, enrolment.playerId),
+          description: `${enrolment.status}${enrolment.checkedInAt != null ? ', checked in' : ''}`,
+        })),
+        ...removed.map((enrolment) => ({
+          value: enrolment.playerId,
+          label: nameOf(ctx, enrolment.playerId),
+          description: 'removed by the council',
+        })),
+      ],
+      'Pick a player',
+    );
+  }
+  const enrolment = Object.prototype.hasOwnProperty.call(meta.enrolments, key) ? meta.enrolments[key] : undefined;
+  if (!enrolment || enrolment.status === 'withdrawn') return text(STALE);
+  const fingerprint = `enrolment:${key}:${enrolment.status}`;
+  const proposal = (type: 'remove' | 'reinstate'): Pick<Proposal, 'fingerprint' | 'execute'> => ({
+    fingerprint,
+    execute: {
+      kind: 'meta',
+      action: { type: type === 'remove' ? 'removed' : 'readmitted', playerId: key, enrolment },
+      change: (current, now) => {
+        const result = applyEnrolment(current, { type, playerId: key, at: now }, rules);
+        if (!result.changed) return null;
+        return { ...current, enrolments: result.roster.enrolments, nextSeq: result.roster.nextSeq };
+      },
+    },
+  });
+  if (enrolment.status === 'removed') {
+    return confirm({
+      title: `Allow <@${key}> to sign up again`,
+      lines: ['They are not signed up by this; they have to press Enrol.'],
+      undo: 'Undo bars them again.',
+      ...proposal('reinstate'),
+    });
+  }
+  if (why === undefined) {
+    return menu(
+      `<@${key}> is ${enrolment.status}.`,
+      [
+        { value: 'banned', label: 'Remove: banned' },
+        { value: 'other', label: 'Remove: another reason…' },
+      ],
+      'What should happen?',
+    );
+  }
+  if (why !== 'banned' && why !== 'other') return text(STALE);
+  return confirm({
+    title: `Remove <@${key}> from the sign-up list`,
+    lines: ['They cannot sign up again, and get a DM.'],
+    undo: 'Undo puts them back in the place they had, with their check-in. The DM cannot be taken back.',
+    danger: true,
+    ...(why === 'other' ? { needsReason: 'Why is the player removed?' } : { reason: REASONS[why] }),
+    ...proposal('remove'),
+  });
+}
+
+function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
+  const { state, meta } = ctx;
+  if (meta.phase === 'registration' || meta.phase === 'checkin') return signUpScreen(ctx, path);
+  if (!meta.run || meta.phase === 'cancelled') return text('Nobody is playing.');
+  const [teamId, action, detail] = path;
+  if (teamId === undefined) {
+    return menu(
+      '**Players & teams** — which team?',
+      [
+        ...[...state.teams]
+          .sort((a, b) => a.seed - b.seed)
+          .map((team) => ({
+            value: team.id,
+            label: plainTeam(ctx, team.id),
+            description: team.withdrawn
+              ? 'withdrawn'
+              : `${team.players.length} players${team.formerPlayers.length > 0 ? `, ${team.formerPlayers.length} left` : ''}`,
+          })),
+        ...(state.standby.length > 0
+          ? [{ value: 'standby', label: 'Standby players', description: `${state.standby.length} waiting` }]
+          : []),
+      ],
+      'Pick a team',
+    );
+  }
+  const team = state.teams.find((candidate) => candidate.id === teamId);
+  if (!team && teamId !== 'standby') return text(STALE);
+  const print = JSON.stringify([state.teams.map((t) => [t.id, t.players, t.withdrawn]), state.standby]);
+  const name = team ? `**${teamLabel(state, team.id)}**` : 'The standby players';
+
+  if (action === undefined) {
+    return menu(
+      team ? `${name}${team.withdrawn ? ' is withdrawn' : ''}` : name,
+      [
+        ...(team?.players ?? state.standby).map((id) => ({ value: `p:${id}`, label: `${nameOf(ctx, id)}…` })),
+        ...(team?.formerPlayers ?? []).map((id) => ({
+          value: `back:${id}`,
+          label: `Bring ${nameOf(ctx, id)} back`,
+          description: 'left the team or was replaced',
+        })),
+        ...(team
+          ? [
+              team.withdrawn
+                ? { value: 'reinstate', label: 'Bring the team back' }
+                : { value: 'withdraw', label: 'Withdraw the whole team' },
+            ]
+          : []),
+      ],
+      'Pick a player or an action',
+    );
+  }
+  if (team && action === 'withdraw') {
+    return logProposal(ctx, {
+      title: `Withdraw team ${name}`,
+      lines: ['It forfeits what it is playing and is not paired again. Its players get a DM.'],
+      undo: 'Undo brings the team back; what it forfeited by this is open again. Rounds paired in between stand.',
+      fingerprint: `team:${team.id}:${team.withdrawn}`,
+      danger: true,
+      lead: ['teamWithdrawn'],
+      run: run((batch, as, reason) => batch.run((s) => withdrawTeam(s, { teamId: team.id, reason }, as))),
+    });
+  }
+  if (team && action === 'reinstate') {
+    return logProposal(ctx, {
+      title: `Bring team ${name} back`,
+      lines: ['It is paired again from the next round. What it forfeited stays forfeited.'],
+      fingerprint: `team:${team.id}:${team.withdrawn}`,
+      lead: ['teamReinstated'],
+      run: run((batch, as, reason) => batch.run((s) => reinstateTeam(s, { teamId: team.id, reason }, as))),
+    });
+  }
+  const colon = action.indexOf(':');
+  const playerId = action.slice(colon + 1);
+  if (team && action.startsWith('back:')) {
+    if (!team.formerPlayers.includes(playerId)) return text(STALE);
+    const free = team.players.length < resolveSettings(settingsLevels(state)).teamSize;
+    // Whoever took the place gives it back; if that is not known (they left too), the player who came last.
+    const swap = [...state.events]
+      .reverse()
+      .find((e) => e.type === 'playerSubstituted' && e.out === playerId && team.players.includes(e.in));
+    const out = swap?.type === 'playerSubstituted' ? swap.in : team.players[team.players.length - 1];
+    return logProposal(ctx, {
+      title: `Bring <@${playerId}> back into ${name}`,
+      lines: [
+        ...(free ? [] : [`The team is complete: <@${out}> leaves it (they do not go back to standby).`]),
+        ...(team.withdrawn ? ['The team is brought back too.'] : []),
+      ],
+      fingerprint: `people:${print}`,
+      lead: ['playerReinstated', 'playerSubstituted'],
+      run: run(
+        (batch, as, reason) =>
+          batch.run((s) =>
+            free
+              ? reinstatePlayer(s, { playerId, teamId: team.id, reason }, as)
+              : substitutePlayer(s, { teamId: team.id, out, in: playerId, reason }, as),
+          ),
+        (batch, as, reason) => {
+          if (batch.state.teams.find((t) => t.id === team.id)?.withdrawn) {
+            batch.run((s) => reinstateTeam(s, { teamId: team.id, reason }, as));
+          }
+        },
+      ),
+    });
+  }
+  if (!action.startsWith('p:') || !(team?.players ?? state.standby).includes(playerId)) return text(STALE);
+
+  const noShows = state.noShows.filter((noShow) => noShow.playerId === playerId);
+  const usesStandby = standbyInUse(state);
+  if (detail === undefined) {
+    return menu(
+      `<@${playerId}> ${team ? `plays in ${name}` : 'is on standby'}${noShows.length > 0 ? ` · ${noShows.length} no-show(s) recorded` : ''}.`,
+      [
+        { value: 'remove:noshow', label: 'Remove from the tournament: no-show' },
+        { value: 'remove:banned', label: 'Remove from the tournament: banned' },
+        { value: 'remove:other', label: 'Remove from the tournament: another reason…' },
+        { value: 'noshow', label: 'Only record a no-show' },
+        ...noShows.slice(-5).map((noShow) => ({
+          value: `clear:${noShow.eventId}`,
+          label: `Clear the no-show ${noShow.eventId}`,
+          description: plainName(noShow.note ?? noShow.kind, 60),
+        })),
+        ...(team ? state.standby : []).map((id) => ({
+          value: `sub:${id}`,
+          label: `Replace by ${nameOf(ctx, id)} (standby)`,
+        })),
+      ],
+      'What should happen?',
+    );
+  }
+  const [what, arg] = [detail.split(':')[0], detail.slice(detail.indexOf(':') + 1)];
+  const live = [...ctx.live.entries()].find(([id, match]) => {
+    const encounter = state.encounters[id];
+    return team && match.state === 'in_progress' && [encounter?.teamA, encounter?.teamB].includes(team.id);
+  });
+  const goesOn =
+    'The game that is being played goes on with the players who started it; who is out casts no more vote.';
+  if (what === 'remove' && ['noshow', 'banned', 'other'].includes(arg)) {
+    const substitute = team && !team.withdrawn && usesStandby ? state.standby[0] : undefined;
+    return logProposal(ctx, {
+      title: `Remove <@${playerId}> from the tournament`,
+      lines: !team
+        ? []
+        : substitute !== undefined
+          ? [`Standby player <@${substitute}> takes the place in ${name}.`, ...(live ? [goesOn] : [])]
+          : team.withdrawn
+            ? []
+            : [
+                `${usesStandby ? 'There is no standby player' : 'Nobody is replaced in the final'}: **${name} is out** too.`,
+              ],
+      undo: 'Undo brings the player (and the team) back; who took the place is on standby again. DMs cannot be taken back.',
+      fingerprint: `people:${print}`,
+      danger: true,
+      ...(arg === 'other' ? { needsReason: 'Why is the player removed?' } : { reason: REASONS[arg] }),
+      lead: ['playerSubstituted', 'playerWithdrawn'],
+      run: run(
+        (batch, as, reason) =>
+          batch.run((s) =>
+            team && substitute !== undefined
+              ? substitutePlayer(s, { teamId: team.id, out: playerId, in: substitute, reason }, as)
+              : withdrawPlayer(s, { playerId, reason }, as),
+          ),
+        (batch, as) => {
+          const now = batch.state.teams.find((t) => t.id === team?.id);
+          if (substitute === undefined && now && !now.withdrawn) {
+            batch.run((s) => withdrawTeam(s, { teamId: now.id, reason: 'short of a player' }, as));
+          }
+        },
+        (batch, as) => {
+          if (arg !== 'noshow') return;
+          batch.run((s) =>
+            recordNoShow(
+              s,
+              { kind: 'other', playerId, ...(team ? { teamId: team.id } : {}), note: 'by the council' },
+              as,
+            ),
+          );
+        },
+      ),
+    });
+  }
+  if (what === 'sub' && team) {
+    if (!state.standby.includes(arg)) return text(STALE);
+    return logProposal(ctx, {
+      title: `Replace <@${playerId}> by <@${arg}> in ${name}`,
+      lines: [
+        ...(live ? [goesOn] : []),
+        ...(usesStandby
+          ? []
+          : ['The final is being played: a match that has not begun starts again with the new player.']),
+      ],
+      undo: 'Undo swaps them back; the standby player is on standby again. DMs cannot be taken back.',
+      fingerprint: `people:${print}`,
+      lead: ['playerSubstituted'],
+      run: run((batch, as, reason) =>
+        batch.run((s) => substitutePlayer(s, { teamId: team.id, out: playerId, in: arg, reason }, as)),
+      ),
+    });
+  }
+  if (what === 'noshow') {
+    return logProposal(ctx, {
+      title: `Record a no-show of <@${playerId}>`,
+      lines: ['Nothing else changes.'],
+      undo: 'Undo clears it.',
+      fingerprint: `noshow:${playerId}:${noShows.length}`,
+      lead: ['noShowRecorded'],
+      run: run((batch, as, reason) =>
+        batch.run((s) =>
+          recordNoShow(
+            s,
+            { kind: 'other', playerId, ...(team ? { teamId: team.id } : {}), note: reason ?? 'by the council' },
+            as,
+          ),
+        ),
+      ),
+    });
+  }
+  if (what === 'clear') {
+    if (!noShows.some((noShow) => noShow.eventId === arg)) return text(STALE);
+    return logProposal(ctx, {
+      title: `Clear the no-show \`${arg}\` of <@${playerId}>`,
+      lines: ['Only the record is cleared. A forfeit it came with stays (undo that forfeit instead).'],
+      fingerprint: `noshow:${playerId}:${arg}`,
+      lead: ['eventReverted'],
+      run: run((batch, as, reason) => batch.run((s) => revertEvent(s, { eventId: arg, reason }, as))),
+    });
+  }
+  return text(STALE);
+}
+
+// --- settings ----------------------------------------------------------------------------------------------------
+
+interface SettingField {
+  key: string;
+  /** In `extra` instead of a setting of the core. */
+  extra?: boolean;
+  /** Fixed choices, or the range of a number. */
+  choices?: Array<{ value: string; patch: unknown }>;
+  range?: [number, number];
+  /** The number can be left empty: no limit. */
+  optional?: boolean;
+  /** Means nothing for a stage or a kind. */
+  baseOnly?: boolean;
+}
+
+const SETTING_FIELDS: readonly SettingField[] = [
+  { key: 'mapTimeLimitMinutes', range: [1, 180] },
+  { key: 'bestOf', choices: ['1', '3', '5'].map((value) => ({ value, patch: Number(value) })) },
+  { key: 'breakMinutes', range: [0, 120] },
+  { key: 'readyTimeoutSeconds', range: [30, 3600] },
+  { key: 'mapSelection', choices: ['random', 'ban', 'vote'].map((value) => ({ value, patch: value })) },
+  { key: 'onReadyTimeout', extra: true, choices: ['forfeit', 'council'].map((value) => ({ value, patch: value })) },
+  { key: 'voteGraceMinutes', extra: true, range: [0, 120] },
+  { key: 'maxParallelEncounters', range: [1, 50], optional: true, baseOnly: true },
+  { key: 'maxDurationMinutes', range: [10, 1440], baseOnly: true },
+  {
+    key: 'autoMoveVoice',
+    choices: [
+      { value: 'on', patch: true },
+      { value: 'off', patch: false },
+    ],
+  },
+];
+
+const TARGETS: Record<string, SettingsTarget> = {
+  base: { level: 'base' },
+  main: { level: 'stage', stage: 'main' },
+  final: { level: 'stage', stage: 'final' },
+  regular: { level: 'kind', kind: 'regular' },
+  finalmatch: { level: 'kind', kind: 'final' },
+};
+
+const readSetting = (settings: TournamentSettings, field: SettingField): unknown =>
+  field.extra
+    ? runSettingsOf(settings)[field.key as 'onReadyTimeout' | 'voteGraceMinutes']
+    : settings[field.key as keyof TournamentSettings];
+
+/** The value of a field as typed or picked; an error in plain words when it is not one. */
+export function parseSetting(field: SettingField, raw: string): { value: unknown } | { error: string } {
+  if (field.choices) {
+    const choice = field.choices.find((candidate) => candidate.value === raw);
+    return choice ? { value: choice.patch } : { error: 'this is not one of the choices' };
+  }
+  const typed = raw.trim();
+  if (typed === '' && field.optional) return { value: null };
+  const [min, max] = field.range as [number, number];
+  if (!/^\d{1,6}$/.test(typed) || Number(typed) < min || Number(typed) > max) {
+    return {
+      error: `it has to be a whole number from ${min} to ${max}${field.optional ? ', or empty for no limit' : ''}`,
+    };
+  }
+  return { value: Number(typed) };
+}
+
+function settingsScreen(ctx: FlowContext, path: readonly string[]): Screen {
+  const { state, meta } = ctx;
+  if (meta.phase === 'completed' || meta.phase === 'cancelled') return text('The tournament is over.');
+  const [scope, key, raw] = path;
+  const levels = settingsLevels(state);
+  const inRounds = state.layout !== null && getPhase(state) === 'rounds' && formatOf(state) === 'swiss';
+  const resolved = (at: SettingsScope, from = levels): TournamentSettings => resolveSettings(from, at);
+  const show = (field: SettingField, from = levels): string => {
+    const [main, final] = [resolved({ stage: 'main' }, from), resolved({ stage: 'final' }, from)].map((settings) =>
+      settingValueText(field.key, readSetting(settings, field)),
+    );
+    return main === final ? main : `${main}, final ${final}`;
+  };
+  if (scope === undefined) {
+    return menu(
+      `**Settings now**\n${SETTING_FIELDS.map((field) => `• ${settingName(field.key)}: **${show(field)}**`).join('\n')}\n` +
+        'Changes apply to games that have not started; the number of games of an encounter to the next round. What do ' +
+        'you want to change?',
+      [
+        ...Object.entries(TARGETS).map(([value, target]) => ({
+          value,
+          label: `For the ${targetName(target).replace(/^the /, '')}`,
+          ...(value === 'base' ? { description: 'Unless a stage or a kind of match says otherwise' } : {}),
+        })),
+        ...(inRounds
+          ? [
+              { value: 'addround', label: 'One more round', description: `now ${totalRounds(state)}` },
+              { value: 'dropround', label: 'One round less', description: `now ${totalRounds(state)}` },
+            ]
+          : []),
+      ],
+      'Pick what to change',
+    );
+  }
+  if (scope === 'addround' || scope === 'dropround') {
+    const add = scope === 'addround';
+    return logProposal(ctx, {
+      title: add ? 'Add a round' : 'Drop a round',
+      undo: 'Undo restores the number of rounds. A round that was paired in between stays.',
+      fingerprint: `rounds:${totalRounds(state)}`,
+      lead: [add ? 'swissRoundAdded' : 'swissRoundDropped'],
+      run: run((batch, as, reason) =>
+        batch.run((s) => (add ? addSwissRound(s, { reason }, as) : dropSwissRound(s, { reason }, as))),
+      ),
+    });
+  }
+  const target = Object.prototype.hasOwnProperty.call(TARGETS, scope) ? TARGETS[scope] : undefined;
+  if (!target) return text(STALE);
+  const fields = SETTING_FIELDS.filter((field) => target.level === 'base' || !field.baseOnly);
+  if (key === undefined) {
+    return menu(
+      `Settings for the ${targetName(target).replace(/^the /, '')} — which one?`,
+      fields.map((field) => ({ value: field.key, label: settingName(field.key), description: `now ${show(field)}` })),
+      'Pick a setting',
+    );
+  }
+  const field = fields.find((candidate) => candidate.key === key);
+  if (!field) return text(STALE);
+  if (raw === undefined) {
+    const heading = `**${settingName(key)}** (${targetName(target)}), now ${show(field)}`;
+    if (field.choices) {
+      return menu(
+        heading,
+        field.choices.map(({ value, patch }) => ({ value, label: settingValueText(key, patch) })),
+        'Pick a value',
+      );
+    }
+    const [min, max] = field.range as [number, number];
+    return {
+      kind: 'input',
+      text: heading,
+      label: `${min} to ${max}${field.optional ? ', empty: no limit' : ''}`,
+      button: 'Enter a value…',
+      max: 6,
+      ...(field.optional ? { hint: 'empty: no limit' } : {}),
+    };
+  }
+  const parsed = parseSetting(field, raw);
+  if ('error' in parsed) return text(`**${settingName(key)}**: ${parsed.error}.`);
+  // The bans and votes of the maps keep their other options, where there are any.
+  const value =
+    key === 'mapSelection' ? { ...resolved({ stage: 'main' }).mapSelection, mode: parsed.value } : parsed.value;
+  const patch = (field.extra ? { extra: { [key]: value } } : { [key]: value }) as SettingsPatch;
+  const after = { ...levels, tournament: applySettingsPatch(state.settings, target, patch) };
+  const lines = [`${settingName(key)}: ${show(field)} → **${show(field, after)}**`];
+  if (show(field) === show(field, after)) {
+    lines.push('⚠️ This makes no difference right now: a stage or a kind of match has a value of its own, which wins.');
+  }
+  if (!state.layout) {
+    const count = Math.floor(activeEnrolments(meta).length / Math.max(1, resolved({}).teamSize));
+    const teams = Math.max(count, resolved({}).minTeams);
+    const [was, is] = [levels, after].map((from) => formatLayoutPreview(planLayout(teams, from), teams));
+    lines.push(was === is ? `Schedule stays: ${is}` : `Schedule: ${was}\n→ ${is}`);
+  } else {
+    const end = getSchedule(state, ctx.now)?.estimatedEnd;
+    if (end !== undefined) lines.push(`Expected end now: about ${discordTime(end, 't')}.`);
+    if (key === 'bestOf') lines.push('Encounters that are paired already keep their number of games.');
+  }
+  return logProposal(ctx, {
+    title: `Change settings (${targetName(target)})`,
+    lines,
+    undo: 'Undo restores the old value for games that start after it. Games played in between keep what they ran with.',
+    fingerprint: `settings:${JSON.stringify(state.settings)}`,
+    lead: ['settingsChanged'],
+    run: run((batch, as, reason) => batch.run((s) => changeSettings(s, { target, patch, reason }, as))),
+  });
+}
+
+// --- the course of the tournament --------------------------------------------------------------------------------
+
+const started = (ctx: FlowContext): boolean => ctx.meta.phase === 'running';
+
+function pauseScreen(ctx: FlowContext, on: boolean): Screen {
+  const { state } = ctx;
+  if (!started(ctx)) return text('The tournament is not being played.');
+  if (on === (state.paused !== null)) return text(`The tournament is ${on ? 'paused' : 'not paused'} already.`);
+  return logProposal(ctx, {
+    title: on ? 'Pause the tournament' : 'Resume the tournament',
+    lines: [
+      on
+        ? 'No new match starts. Matches that are running go on, and nobody forfeits for not being ready.'
+        : 'The matches that are due start at once.',
+    ],
+    undo: on ? 'Undo resumes it.' : 'Undo pauses it again; matches that started in between go on.',
+    fingerprint: `paused:${state.paused !== null}`,
+    lead: [on ? 'paused' : 'resumed'],
+    run: run((batch, as, reason) => batch.run((s) => (on ? pause(s, { reason }, as) : resume(s, { reason }, as)))),
+  });
+}
+
+export const startTimesOf = (meta: ServiceMeta): StartTimes => ({
+  startAt: meta.startAt,
+  checkinOpensAt: meta.checkinOpensAt,
+  checkinMinutes: meta.checkinMinutes,
+});
+
+/**
+ * The meta with another start. Check-in that is open stays open unless it would open later than now again; who has
+ * checked in stays checked in. A time that has passed becomes one with a last chance to check in.
+ */
+export function moveStart(meta: ServiceMeta, to: StartTimes, now: number): ServiceMeta {
+  const late = to.startAt <= now;
+  const startAt = late ? now + MIN_NOTICE_MINUTES * MINUTE : to.startAt;
+  const open = to.checkinOpensAt <= now || late;
+  const checkinOpensAt = open ? Math.min(to.checkinOpensAt, now) : to.checkinOpensAt;
+  const { checkin: _announced, ...announcements } = meta.announcements;
+  return {
+    ...meta,
+    startAt,
+    checkinOpensAt,
+    checkinMinutes: Math.max(1, Math.round((startAt - checkinOpensAt) / MINUTE)),
+    phase: open ? 'checkin' : 'registration',
+    checkinNotified: open,
+    // The council decided on this time: it is not postponed again for being short of check-in.
+    ...(open
+      ? {
+          checkin: {
+            ...(meta.phase === 'checkin' && meta.checkin ? meta.checkin : { openedAt: now, seenAt: now, downMs: 0 }),
+            shortenedTo: Math.max(1, Math.round((startAt - now) / MINUTE)),
+          },
+        }
+      : { announcements }),
+  };
+}
+
+const beforeStart = (meta: ServiceMeta, now: number): boolean =>
+  (meta.phase === 'registration' || meta.phase === 'checkin') && now < meta.startAt;
+
+/** "+30" (minutes) or a date and time in the time zone of the tournament. */
+export function parsePostponement(meta: ServiceMeta, raw: string, now: number): { at: number } | { error: string } {
+  const typed = raw.trim();
+  const minutes = /^\+?\s*(\d{1,5})$/.exec(typed);
+  let at: number;
+  if (minutes) at = meta.startAt + Number(minutes[1]) * MINUTE;
+  else {
+    const parsed = parseLocalDateTime(typed, meta.timezone);
+    if (!parsed.ok) return { error: parsed.error };
+    at = parsed.at;
+  }
+  if (at <= meta.startAt) return { error: `the new start has to be later than ${discordTime(meta.startAt)}` };
+  if (at - now > MAX_START_AHEAD_MS) return { error: 'that is more than a year away' };
+  return { at };
+}
+
+function postponeScreen(ctx: FlowContext, path: readonly string[]): Screen {
+  const { meta, now } = ctx;
+  if (!beforeStart(meta, now)) return text('The start cannot be moved any more.');
+  if (path[0] === undefined) {
+    return {
+      kind: 'input',
+      text: `The tournament starts ${discordTimeWithRelative(meta.startAt)}. When should it start instead?`,
+      label: `+minutes, or ${START_FORMAT}`,
+      button: 'Enter the new start…',
+      hint: `+30, or a time in ${meta.timezone}`,
+      max: 30,
+    };
+  }
+  const parsed = parsePostponement(meta, path[0], now);
+  if ('error' in parsed) return text(`That does not work: ${parsed.error}.`);
+  const open = meta.phase === 'checkin';
+  const after: StartTimes = {
+    startAt: parsed.at,
+    checkinOpensAt: open ? meta.checkinOpensAt : Math.max(now, parsed.at - meta.checkinMinutes * MINUTE),
+    checkinMinutes: meta.checkinMinutes,
+  };
+  return confirm({
+    title: `Move the start to ${discordTimeWithRelative(after.startAt)}`,
+    lines: [
+      `It was ${discordTime(meta.startAt)}.`,
+      open
+        ? 'Check-in stays open; who has checked in stays checked in.'
+        : `Check-in opens ${discordTime(after.checkinOpensAt, 'f')}.`,
+      'It is announced in the weekly channel, and everybody who signed up gets a DM.',
+    ],
+    undo: `Undo restores the old start; if that has passed by then, it starts ${MIN_NOTICE_MINUTES} minutes later.`,
+    fingerprint: `start:${meta.startAt}`,
+    execute: {
+      kind: 'meta',
+      action: { type: 'startMoved', before: startTimesOf(meta), after },
+      change: (current, at) => (beforeStart(current, at) ? moveStart(current, after, at) : null),
+    },
+  });
+}
+
+function cancelScreen(ctx: FlowContext): Screen {
+  const { meta } = ctx;
+  if (meta.phase === 'cancelled') return text('The tournament is cancelled already.');
+  if (meta.phase === 'completed') return text('The tournament is over: it was played to the end.');
+  return confirm({
+    title: `Cancel **${inlineName(ctx.record.name, 100)}**`,
+    lines: [
+      '**Everybody can read the reason**: it is in the announcement and in the DM to the players.',
+      ...(started(ctx) ? ['Matches that are running end without a result.'] : []),
+    ],
+    undo:
+      'Undo makes the tournament go on where it was, as long as no other tournament of this gamemode was created. It ' +
+      'cannot restore the games that were running (they start again), the match channels, or DMs and announcements that ' +
+      'were sent.',
+    fingerprint: 'cancel',
+    danger: true,
+    needsReason: 'Why? Everybody can read this',
+    execute: { kind: 'cancel' },
+  });
+}
+
+function warningsScreen(ctx: FlowContext): Screen {
+  const open = getWarnings(ctx.state).filter((warning) => !warning.acknowledged);
+  if (open.length === 0) return text('There are no warnings.');
+  return logProposal(ctx, {
+    title: 'Acknowledge the warning and let the final stand',
+    lines: warningLines(ctx.state),
+    undo: 'Undo brings the warning back.',
+    fingerprint: `warnings:${JSON.stringify(open)}`,
+    lead: ['warningAcknowledged'],
+    run: run((batch, as, reason) => batch.run((s) => acknowledgeWarning(s, { kind: open[0].kind, reason }, as))),
+  });
+}
+
+// --- undo --------------------------------------------------------------------------------------------------------
+
+const alreadyUndone = (decision: Decision): string =>
+  `\`${decision.id}\` was undone already by <@${decision.undone?.by}> (\`${decision.undone?.id}\`). To bring it back, undo ` +
+  `\`${decision.undone?.id}\`.`;
+
+function undoScreen(ctx: FlowContext, id: string): Screen {
+  const { state, meta, rules, now } = ctx;
+  const decision = findDecision(decisionsOf(state, meta), id);
+  if (!decision) return text(`There is no decision \`${inlineName(id, 20)}\` in this tournament that could be undone.`);
+  if (decision.undone) return text(alreadyUndone(decision).replace('<@system>', 'the bot'));
+  if (!decision.undoable) return text(`\`${decision.id}\` cannot be undone: the match it ended is gone.`);
+  const who =
+    decision.actor === 'system' ? 'the bot' : /^\d+$/.test(decision.actor) ? `<@${decision.actor}>` : 'somebody';
+  const title = `Undo \`${decision.id}\`: ${who} ${decision.text}`;
+  const fingerprint = `undo:${decision.id}`;
+
+  if (decision.events.length > 0) {
+    const cancellation = decision.events.some((event) => event.type === 'tournamentCancelled');
+    return logProposal(ctx, {
+      title,
+      lines: [
+        cancellation
+          ? 'The tournament goes on where it was. Games that were running are played again from the start.'
+          : 'Games that were played stay played; the standings and the pairings that are still to come follow.',
+        ...(decision.events.some((event) => event.type === 'gameReported')
+          ? ['The game is open again and gets a new match.']
+          : []),
+      ],
+      undo: 'This undo can be undone itself, which brings the decision back.',
+      fingerprint,
+      danger: true,
+      lead: ['eventReverted'],
+      run: (batch, as, reason) => {
+        for (const event of [...decision.events].reverse()) {
+          if (batch.state.reverted.includes(event.id)) continue;
+          const result = batch.run((s) => revertEvent(s, { eventId: event.id, reason }, as));
+          if (!result.ok) return result.error;
+        }
+        return null;
+      },
+    });
+  }
+
+  const action = (meta.council?.actions ?? []).find((candidate) => candidate.id === decision.id) as CouncilAction;
+  if (!beforeStart(meta, now)) {
+    return text(
+      'The tournament has started (or is over): this cannot be undone any more. Use **Players & teams** instead.',
+    );
+  }
+  if (action.playerId !== undefined) {
+    const { playerId } = action;
+    const current = Object.prototype.hasOwnProperty.call(meta.enrolments, playerId) ? meta.enrolments[playerId] : null;
+    return confirm({
+      title,
+      lines: [
+        action.enrolment?.status === 'removed'
+          ? 'They are barred from the tournament again.'
+          : 'They get back the place in the list that they had.',
+      ],
+      undo: 'This undo can be undone itself.',
+      fingerprint: `${fingerprint}:${JSON.stringify(current?.status)}`,
+      execute: {
+        kind: 'meta',
+        action: { type: 'undo', target: action.id, playerId, enrolment: current },
+        change: (m, at) => {
+          const roster = restoreEnrolment(m, playerId, action.enrolment ?? null, rules, at);
+          return { ...m, enrolments: roster.enrolments, nextSeq: roster.nextSeq };
+        },
+      },
+    });
+  }
+  const { before } = action;
+  if (!before) return text(STALE);
+  const after = startTimesOf(moveStart(meta, before, now));
+  return confirm({
+    title,
+    lines: [
+      `The start is then ${discordTimeWithRelative(after.startAt)}` +
+        (after.startAt !== before.startAt ? ' (the old time has passed).' : '.'),
+      'It is announced in the weekly channel, and everybody who signed up gets a DM.',
+    ],
+    undo: 'This undo can be undone itself.',
+    fingerprint: `${fingerprint}:${meta.startAt}`,
+    execute: {
+      kind: 'meta',
+      action: { type: 'undo', target: action.id, before: startTimesOf(meta), after },
+      change: (m, at) => (beforeStart(m, at) ? moveStart(m, before, at) : null),
+    },
+  });
+}
+
+/** What is shown for what was picked so far. */
+export function screenOf(ctx: FlowContext, path: readonly string[]): Screen {
+  const [root, ...rest] = path;
+  switch (root) {
+    case 'games':
+      return gamesScreen(ctx, rest);
+    case 'people':
+      return peopleScreen(ctx, rest);
+    case 'settings':
+      return settingsScreen(ctx, rest);
+    case 'pause':
+      return pauseScreen(ctx, true);
+    case 'resume':
+      return pauseScreen(ctx, false);
+    case 'postpone':
+      return postponeScreen(ctx, rest);
+    case 'cancel':
+      return cancelScreen(ctx);
+    case 'warnings':
+      return warningsScreen(ctx);
+    case 'undo':
+      return undoScreen(ctx, rest[0] ?? '');
+    default:
+      return text(STALE);
+  }
+}

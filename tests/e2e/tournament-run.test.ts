@@ -22,6 +22,7 @@ import {
   CLOSE_MS,
   coreState,
   councilChannel,
+  councilNotes,
   createTournament,
   dmTexts,
   enrol,
@@ -664,7 +665,7 @@ describe('a player who is still in a queue match at the start', () => {
     const encounter = Object.values(state.encounters).find((found) => [found.teamA, found.teamB].includes(team.id))!;
     expect(encounter.forfeit).toMatchObject({ by: encounter.teamA === team.id ? 'A' : 'B' });
     expect(state.noShows).toMatchObject([{ kind: 'missedReadyUp', playerId: players[0].id }]);
-    expect(contents(councilChannel(world)).some((content) => content.includes('still in another match'))).toBe(true);
+    expect(councilNotes(world).some((content) => content.includes('still in another match'))).toBe(true);
     // The queue match is untouched.
     expect(queueMatch.doc().state).toBe('in_progress');
   });
@@ -701,7 +702,7 @@ describe('timeouts in a tournament game', () => {
     expect(world.results({ matchId: match.id })).toEqual([]);
     expect(penaltyOf(world, lazy).misses).toBe(0);
     expect(isBlocked(world, lazy)).toBe(false);
-    const council = contents(councilChannel(world));
+    const council = councilNotes(world);
     expect(council).toHaveLength(2);
     expect(council[1]).toContain('has missed 1 of at most 2 ready-ups');
     expect(council[0]).toContain('Ready-up timed out');
@@ -726,7 +727,7 @@ describe('timeouts in a tournament game', () => {
     const state = coreState(activeTournament(world));
     expect(state.encounters[match.encounterId].forfeit).toMatchObject({ by: 'both' });
     expect(state.noShows.map((noShow) => noShow.playerId).sort()).toEqual([match.red[1].id, match.blue[1].id].sort());
-    expect(contents(councilChannel(world))[0]).toContain('Both teams forfeit');
+    expect(councilNotes(world)[0]).toContain('Both teams forfeit');
   });
 
   it('with onReadyTimeout "council" the match waits, the council is told, and an administrator decides', async () => {
@@ -764,13 +765,13 @@ describe('timeouts in a tournament game', () => {
     let state = coreState(activeTournament(world));
     expect(state.encounters[match.encounterId].forfeit).toBeFalsy();
     expect(state.noShows).toMatchObject([{ kind: 'missedReadyUp', playerId: lazy.id }]);
-    const council = contents(councilChannel(world));
+    const council = councilNotes(world);
     expect(council).toHaveLength(1);
     expect(council[0]).toContain(`<#${match.channel.id}>`);
     expect(council[0]).toContain('/match_force_result');
     // Not told again by later ticks.
     await world.advance(5 * TICK_MS);
-    expect(contents(councilChannel(world))).toHaveLength(1);
+    expect(councilNotes(world)).toHaveLength(1);
 
     const reply = await world.admin().slash('match_force_result', {
       in: weeklyChannel(world),
@@ -796,18 +797,18 @@ describe('timeouts in a tournament game', () => {
     for (const player of match.blue) await player.clickIn(match.channel, 'Blue Wins');
     await world.advance(14 * MINUTE);
     // Only the result of the other match so far.
-    expect(contents(councilChannel(world))).toEqual([expect.stringContaining('wins against')]);
+    expect(councilNotes(world)).toEqual([expect.stringContaining('wins against')]);
     await world.advance(1 * MINUTE + TICK_MS);
 
     expect(match.doc().state).toBe('in_progress');
-    let council = contents(councilChannel(world));
+    let council = councilNotes(world);
     expect(council).toHaveLength(2);
     expect(council[1]).toContain('has no result although its time is up');
     expect(council[1]).toContain(`<#${match.channel.id}>`);
     await world.advance(5 * 60 * MINUTE);
     // Never cancelled by the clock; the council is reminded six times and then left alone.
     expect(match.doc().state).toBe('in_progress');
-    expect(contents(councilChannel(world))).toHaveLength(8);
+    expect(councilNotes(world)).toHaveLength(8);
 
     const reply = await world.admin().slash('match_force_result', {
       in: weeklyChannel(world),
@@ -822,9 +823,9 @@ describe('timeouts in a tournament game', () => {
       winningTeam: 1,
       rated: false,
     });
-    council = contents(councilChannel(world));
+    council = councilNotes(world);
     expect(council).toHaveLength(9);
-    expect(council[8]).toContain('was set by an administrator');
+    expect(council[8]).toContain('was set by the council');
     expect(council[8]).toContain('Votes: Red 2, Blue 2');
   });
 
@@ -893,7 +894,7 @@ describe('withdrawing while the tournament runs', () => {
     expect(queueBlockOf(world, quitter)).toBeNull();
     expect(queueBlockOf(world, mate)).toBeNull();
     expect(dmTexts(mate).some((text) => text.includes('is out of **Test Cup**'))).toBe(true);
-    expect(contents(councilChannel(world))[0]).toContain('the team is out');
+    expect(councilNotes(world)[0]).toContain('the team is out');
     expect((await quitter.click(statusMessage(world), 'Withdraw')).content).toBe(
       'You are not playing in this tournament.',
     );
@@ -933,7 +934,7 @@ describe('withdrawing while the tournament runs', () => {
     expect(queueBlockOf(world, quitter)).toBeNull();
     expect(queueBlockOf(world, substitute)).not.toBeNull();
     expect(dmTexts(substitute).some((text) => text.startsWith('🔁 A player of'))).toBe(true);
-    expect(contents(councilChannel(world))[0]).toContain(`Standby player <@${substitute.id}> takes the place`);
+    expect(councilNotes(world)[0]).toContain(`Standby player <@${substitute.id}> takes the place`);
 
     await playToEnd(world);
     expect(lastTournament(world).record.status).toBe('completed');

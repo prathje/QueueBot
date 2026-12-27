@@ -5,7 +5,9 @@ import {
   Guild,
   ChatInputCommandInteraction,
   MessageFlags,
+  ModalSubmitInteraction,
   PermissionFlagsBits,
+  StringSelectMenuInteraction,
 } from 'discord.js';
 import { config, validateEnvironment } from './config/environment';
 import { connectToDatabase } from './config/database';
@@ -284,7 +286,11 @@ export class QueueBot {
     });
 
     this.client.on('interactionCreate', async (interaction) => {
-      if (interaction.isButton() && isTournamentButton(interaction.customId) && this.tournamentLayer !== 'up') {
+      if (
+        (interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()) &&
+        isTournamentButton(interaction.customId) &&
+        this.tournamentLayer !== 'up'
+      ) {
         await this.answerWithoutTournaments(interaction);
         return;
       }
@@ -446,7 +452,9 @@ export class QueueBot {
     }
   }
 
-  private async answerWithoutTournaments(interaction: ButtonInteraction): Promise<void> {
+  private async answerWithoutTournaments(
+    interaction: ButtonInteraction | StringSelectMenuInteraction | ModalSubmitInteraction,
+  ): Promise<void> {
     try {
       await interaction.reply({ content: this.withoutTournamentsText(), flags: MessageFlags.Ephemeral });
     } catch (error) {
@@ -468,6 +476,7 @@ export class QueueBot {
       resultsChannel: () => gamemode.getResultsChannel(),
       // Exactly what a queue match of the gamemode goes through: ratings, then the leaderboard.
       onMatchResult: (result) => gamemode.onMatchResult(result),
+      recomputeRatings: () => gamemode.recomputeRatings(),
     });
     this.tournamentBridges.set(gamemode.getConfig().id, bridge);
     return bridge;

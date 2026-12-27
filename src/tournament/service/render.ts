@@ -10,16 +10,15 @@ import { getFinalRanking, getPhase, nextActionFor, PlayerAction, totalRounds } f
 import { getSchedule } from '../schedule';
 import { resolveSettings } from '../settings';
 import type { TournamentRecord } from '../storage/types';
-import type { SettingsLevels, TournamentSettings, TournamentState } from '../types';
+import type { SettingsLevels, SettingsOverrides, TournamentSettings, TournamentState } from '../types';
+import { publicLines } from './council_render';
 import { CapacityRules, Enrolment, MAX_SIGN_UPS, RosterView, viewRoster } from './enrolment';
+import { BUTTON_PREFIX, buttonId } from './ids';
 import type { ServiceMeta, ServicePhase } from './meta';
 import { closeCheckIn, standbyInUse } from './running';
 import { discordTime, discordTimeWithRelative } from './time';
 
-/** `t:<tournamentId>:<action>[:<arg>]`, the custom id of every tournament button. */
-export const BUTTON_PREFIX = 't';
-export const buttonId = (tournamentId: string, action: string, arg?: string): string =>
-  [BUTTON_PREFIX, tournamentId, action, ...(arg === undefined ? [] : [arg])].join(':');
+export { BUTTON_PREFIX, buttonId };
 
 /** Discord: at most 1024 characters per embed field. The lists stay well below, the rest is "+N more". */
 const LIST_BUDGET = 900;
@@ -27,8 +26,14 @@ const LIST_BUDGET = 900;
 export const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
 const mention = (playerId: string): string => `<@${playerId}>`;
 
+/** The settings of a tournament as they are now: what it was created with, and what the council changed since. */
 export function settingsLevelsOf(record: TournamentRecord): SettingsLevels {
-  return { gamemode: record.config.gamemodeSettings, tournament: record.config.settings };
+  const changed = (record.meta as { settings?: unknown } | undefined)?.settings;
+  return {
+    gamemode: record.config.gamemodeSettings,
+    tournament:
+      changed !== null && typeof changed === 'object' ? (changed as SettingsOverrides) : record.config.settings,
+  };
 }
 
 export function settingsOf(record: TournamentRecord): TournamentSettings {
@@ -390,7 +395,7 @@ function renderRunStatus(
   const { state } = run;
   const head = [
     settings.rated ? '**Rated**' : '**Unrated** (a test: results do not count for the ratings)',
-    `**Phase:** ${PHASE_TEXT[meta.phase]}`,
+    `**Phase:** ${meta.phase === 'running' && state.paused ? '⏸️ Paused by the council' : PHASE_TEXT[meta.phase]}`,
     meta.phase === 'cancelled' && meta.cancellation ? `**Reason:** ${inlineName(meta.cancellation.reason, 300)}` : null,
   ].filter((line): line is string => line !== null);
 
@@ -400,6 +405,8 @@ function renderRunStatus(
     .setColor(COLORS[meta.phase])
     .addFields({ name: 'Format', value: formatText(settings, finalSettings) });
 
+  const council = publicLines(state);
+  if (council.length > 0) embed.addFields({ name: 'Council', value: clipLines(council, 'decision') });
   if (meta.phase === 'completed') {
     const ranking = rankingLines(state);
     if (ranking.length > 0) embed.addFields({ name: 'Final ranking', value: clipLines(ranking, 'team') });
@@ -447,7 +454,16 @@ export function withdrawConfirmRow(tournamentId: string): ActionRowBuilder<Butto
 
 /** What a player has to do now, in words, for the "My match" button. */
 export function nextActionText(state: TournamentState, playerId: string, now: number, run: RunView): string {
-  const action: PlayerAction = nextActionFor(state, playerId, now);
+  let action: PlayerAction = nextActionFor(state, playerId, now);
+  let paused = '';
+  if (action.kind === 'paused') {
+    // A game that is running is played to its end.
+    const next = nextActionFor({ ...state, paused: null }, playerId, now);
+    if (next.kind === 'play' && run.channelOf(next.encounterId)) {
+      action = next;
+      paused = ' The tournament is paused by the council: finish this game, then wait for it to go on.';
+    }
+  }
   const teamName = (teamId: string): string =>
     `**${inlineName(state.teams.find((team) => team.id === teamId)?.name ?? '?', 60)}**`;
   const mates = (teamId: string): string => {
@@ -482,7 +498,8 @@ export function nextActionText(state: TournamentState, playerId: string, now: nu
         `as ${action.side === 'A' ? 'Red' : 'Blue'}. ` +
         (channelId
           ? `Your match: <#${channelId}> — ready up there, play, then vote for the winner.`
-          : 'Your match channel is being set up; you get the link by DM in a moment.')
+          : 'Your match channel is being set up; you get the link by DM in a moment.') +
+        paused
       );
     }
     case 'waitForRoundStart':
@@ -575,9 +592,14 @@ export function startedAnnouncement(
 }
 
 /** The final ranking, for the weekly channel, the results channel and the LFG channel. */
-export function completedAnnouncement(record: TournamentRecord, state: TournamentState): string {
+export function completedAnnouncement(record: TournamentRecord, state: TournamentState, corrected = false): string {
   const ranking = rankingLines(state);
-  const lines = [`🏁 **${inlineName(record.name, 100)} is over.**`, ...ranking.slice(0, 16)];
+  const lines = [
+    corrected
+      ? `🏁 **Corrected ranking of ${inlineName(record.name, 100)}** (changed by the council):`
+      : `🏁 **${inlineName(record.name, 100)} is over.**`,
+    ...ranking.slice(0, 16),
+  ];
   if (ranking.length > 16) lines.push(`… +${ranking.length - 16} more teams`);
   if (ranking.length === 0) lines.push('There is no ranking.');
   const text = lines.join('\n');
@@ -644,6 +666,23 @@ export const TEXT = {
     `⏰ **${inlineName(name, 100)}** now starts ${discordTimeWithRelative(start)}${why}. Check-in is open: press ` +
     `**Check in** in <#${weeklyChannelId}>, who has not checked in at the start is out. If you have checked in ` +
     'already, you do not have to do it again.',
+  /** The council moved the start while the sign-up is open and check-in is not. */
+  startMovedLaterDm: (name: string, start: number, checkinOpensAt: number): string =>
+    `⏰ **${inlineName(name, 100)}** now starts ${discordTimeWithRelative(start)}. Check-in opens ` +
+    `${discordTimeWithRelative(checkinOpensAt)}; you get another DM then.`,
+  goesOnDm: (name: string, weeklyChannelId: string): string =>
+    `▶️ **${inlineName(name, 100)} goes on after all**: the council has taken the cancellation back. See ` +
+    `<#${weeklyChannelId}>.`,
+  removedByCouncilDm: (name: string): string =>
+    `The council has taken you out of **${inlineName(name, 100)}**. If you think this is a mistake, talk to the council.`,
+  putIntoTeamDm: (name: string, teamName: string): string =>
+    `🔁 The council has put you into **${inlineName(teamName, 60)}** in **${inlineName(name, 100)}**. You get the link to ` +
+    'your matches by DM; until the tournament is over for you, you cannot join queues.',
+  teamOutByCouncilDm: (name: string, teamName: string): string =>
+    `Your team **${inlineName(teamName, 60)}** is out of **${inlineName(name, 100)}** by a decision of the council. You ` +
+    'can join queues again.',
+  teamBackDm: (name: string, teamName: string): string =>
+    `Your team **${inlineName(teamName, 60)}** is back in **${inlineName(name, 100)}** by a decision of the council.`,
   checkedIn: (name: string): string =>
     `✅ You are checked in for **${inlineName(name, 100)}**. Be there at the start; the teams are drafted then.`,
   alreadyCheckedIn: (name: string): string => `You are already checked in for **${inlineName(name, 100)}**.`,

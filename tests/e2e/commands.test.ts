@@ -48,13 +48,15 @@ describe('slash commands', () => {
       'tournament_cancel',
       'tournament_start_now',
       'tournament_info',
+      'tournament_log',
+      'tournament_undo',
     ]);
-    // All but /tournament_info, which the tournament council may use (the bot checks who that is).
+    // All but those the tournament council may use (the bot checks who that is).
     expect(
       world.discord.commands
         .filter((command) => command.default_member_permissions !== '8')
         .map((command) => command.name),
-    ).toEqual(['tournament_info']);
+    ).toEqual(['tournament_info', 'tournament_log', 'tournament_undo']);
     // Discord does not offer the commands to anyone else:
     expect(() => world.discord.validateCommand(world.player('alice').id, 'queue_disable', {})).toThrow(/not available/);
   });

@@ -12,6 +12,7 @@
  *  - a `v` this code does not know (written by a newer bot) is refused: the tournament is left alone.
  */
 import type { TournamentMeta } from '../storage/types';
+import type { SettingsOverrides } from '../types';
 import type { Enrolment, Roster } from './enrolment';
 import { DEFAULT_TIMEZONE } from './time';
 
@@ -109,6 +110,59 @@ export interface Cancellation {
   reason: string;
   /** Whether the enrolled players have been told by DM. */
   playersNotified?: boolean;
+  /** The phase it was in, for when the cancellation is undone. */
+  from?: ServicePhase;
+}
+
+/** When a tournament starts, as the council can move it. */
+export interface StartTimes {
+  startAt: number;
+  checkinOpensAt: number;
+  checkinMinutes: number;
+}
+
+/**
+ * A decision about something that is not in the core's log (before the start there are no teams yet, and a match is
+ * nothing the core knows). Kept with what it takes to undo it.
+ */
+export interface CouncilAction {
+  /** `m1`, `m2`, ...: the ids of the log's events start with `e`. */
+  id: string;
+  at: number;
+  /** User id, or 'system' for what the bot decided. */
+  by: string;
+  type: 'removed' | 'readmitted' | 'startMoved' | 'restarted' | 'undo';
+  reason?: string;
+  /** What everybody may read about it. */
+  publicNote?: string;
+  /** removed / readmitted: the player, and their sign-up as it was before (null: they had none). */
+  playerId?: string;
+  enrolment?: Enrolment | null;
+  /** startMoved. */
+  before?: StartTimes;
+  after?: StartTimes;
+  /** restarted: the game. */
+  title?: string;
+  /** undo: the action it takes back. */
+  target?: string;
+  /** The id of the undo that took this action back; absent while it stands. */
+  undoneBy?: string;
+}
+
+/** What the council channel of a tournament holds, and the decisions outside the core's log (council.ts). */
+export interface CouncilMeta {
+  consoleMessageId?: string | null;
+  /** So many events of the log were looked at for the audit posts. */
+  audited?: number;
+  /** The post about each decision, by its id; `undone` is what the post says. id null: there is none (any more). */
+  posts?: Record<string, { id: string | null; undone?: boolean }>;
+  actions?: CouncilAction[];
+  /** Who had access to the council channel at the last look: `member:<id>` / `role:<id>`. */
+  members?: string[];
+  /** The council was told that players cannot be moved between voice channels. */
+  voiceAlerted?: boolean;
+  /** The final ranking was announced (and told by DM) once; a corrected one is announced as such. */
+  completedBefore?: boolean;
 }
 
 export interface ServiceMetaV1 extends Roster {
@@ -134,6 +188,13 @@ export interface ServiceMetaV1 extends Roster {
   checkin?: CheckinRecord;
   /** Present from the start of the play, see RunMeta. */
   run?: RunMeta;
+  /**
+   * The tournament's own settings with the changes of the council: a copy of what the core's log says, for everything
+   * that works on the record alone (settingsLevelsOf). Absent until something was changed.
+   */
+  settings?: SettingsOverrides;
+  /** See CouncilMeta. */
+  council?: CouncilMeta;
   // enrolments, nextSeq: see Roster.
 }
 
@@ -220,6 +281,9 @@ export function parseMeta(stored: TournamentMeta): ServiceMeta {
     lfgChannelId: typeof channels.lfgChannelId === 'string' ? channels.lfgChannelId : null,
     matchCategoryId: typeof channels.matchCategoryId === 'string' ? channels.matchCategoryId : null,
   };
+  // Not needed for anything a tournament cannot go on without: what is damaged is dropped.
+  if (meta.settings !== undefined && !isObject(meta.settings)) delete meta.settings;
+  if (meta.council !== undefined && !isObject(meta.council)) delete meta.council;
   if (typeof meta.statusMessageId !== 'string') meta.statusMessageId = null;
   if (typeof meta.timezone !== 'string') meta.timezone = DEFAULT_TIMEZONE;
   if (typeof meta.createdBy !== 'string') meta.createdBy = 'system';

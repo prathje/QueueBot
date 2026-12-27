@@ -83,6 +83,26 @@ export const tournamentCommands = [
     .setName('tournament_info')
     .setDescription('Show the state of the tournament of this gamemode: ids, phase, deadlines (council only)')
     .addStringOption(gamemodeOption),
+
+  new SlashCommandBuilder()
+    .setName('tournament_log')
+    .setDescription('List what was decided in the tournament of this gamemode, with the ids to undo it (council only)')
+    .addIntegerOption((option) =>
+      option.setName('page').setDescription('1 is the newest').setMinValue(1).setMaxValue(1000).setRequired(false),
+    )
+    .addStringOption(gamemodeOption),
+
+  new SlashCommandBuilder()
+    .setName('tournament_undo')
+    .setDescription('Undo a decision in the tournament of this gamemode, after a confirm step (council only)')
+    .addStringOption((option) =>
+      option
+        .setName('event')
+        .setDescription('The id of the decision, e.g. e12 or m3, see /tournament_log')
+        .setMaxLength(20)
+        .setRequired(true),
+    )
+    .addStringOption(gamemodeOption),
 ];
 
 /** The commands the TournamentManager handles. */

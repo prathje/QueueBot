@@ -257,6 +257,23 @@ export function applyEnrolment(roster: Roster, action: EnrolmentAction, rules: C
   };
 }
 
+/**
+ * Puts the record of a player back to what it was (the council undoes a removal): the same place in the sign-up order,
+ * the same check-in. `before` null: the player had not signed up.
+ */
+export function restoreEnrolment(
+  roster: Roster,
+  playerId: string,
+  before: Enrolment | null,
+  rules: CapacityRules,
+  at: number,
+): Roster {
+  const enrolments = { ...roster.enrolments };
+  if (before) enrolments[playerId] = { ...before, statusSince: at };
+  else delete enrolments[playerId];
+  return settle(enrolments, roster.nextSeq, rules, at).roster;
+}
+
 /** The roster with `notified` set to the current status for these players (those who are signed up). */
 export function markNotified(roster: Roster, playerIds: readonly string[]): Roster {
   const enrolments = { ...roster.enrolments };

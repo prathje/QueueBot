@@ -11,6 +11,7 @@ import { ordinal } from 'openskill';
 import { MatchResult } from '../models/MatchResult';
 import type {
   LiveMatch,
+  LoggedGame,
   ResultVerdict,
   StoredGameResult,
   TournamentMatchSpec,
@@ -26,6 +27,10 @@ import { postMatchResultToWebhook } from './results_webhook';
 
 /** The rating update of one result may take this long before the next one is started. */
 const RATING_TIMEOUT_MS = 30 * 1000;
+/** ... and computing all of them again this long. */
+const RECOMPUTE_TIMEOUT_MS = 5 * 60 * 1000;
+/** The `refusedReason` of a result that counted until the council took it back. */
+const TAKEN_BACK = 'taken back by the council';
 
 export interface TournamentBridgeOptions {
   client: Client;
@@ -36,6 +41,8 @@ export interface TournamentBridgeOptions {
   resultsChannel: () => TextChannel | null;
   /** What a completed, stored result goes through: the gamemode's rating update and leaderboard. */
   onMatchResult: (result: IMatchResult) => Promise<void>;
+  /** Computes all ratings of the gamemode again from the stored results (one of them was corrected). */
+  recomputeRatings: () => Promise<void>;
 }
 
 export class TournamentBridge implements TournamentPorts {
@@ -129,6 +136,8 @@ export class TournamentBridge implements TournamentPorts {
           teamNames: spec.teamNames,
         },
         extraAccess: spec.extraAccess,
+        ...(spec.voiceChannelIds ? { voiceChannelIds: spec.voiceChannelIds } : {}),
+        onVoiceClosing: (channelIds) => spec.onVoiceClosing(channelIds),
         rated: spec.rated,
         options: {
           readyTimeoutMs: spec.readyTimeoutMs,
@@ -274,6 +283,77 @@ export class TournamentBridge implements TournamentPorts {
         console.error(`Error updating the ratings after tournament match ${matchId}:`, error);
         alertAdmins(
           `RATINGS NOT UPDATED after tournament match ${matchId.slice(0, 8)}; the next start of the bot does it`,
+          error,
+        );
+      }
+    });
+  }
+
+  /** See TournamentPorts. The corrected results are stored first; the start of the bot computes the ratings anyway. */
+  async correctResults(tournamentId: string, games: readonly LoggedGame[]): Promise<number> {
+    const logged = new Map(games.map((game) => [game.matchId, game]));
+    let changed = 0;
+    let rate = false;
+    for (const stored of await MatchResult.find({ tournamentId })) {
+      const game = logged.get(stored.matchId);
+      if (!game) continue;
+      const counts = stored.acceptance === 'accepted';
+      // Refused for another reason than the council taking it back: that verdict is final.
+      const takenBack = stored.acceptance === 'refused' && stored.refusedReason === TAKEN_BACK;
+      if (!counts && !takenBack) continue;
+      if (game.winningTeam === null ? takenBack : counts && stored.winningTeam === game.winningTeam) continue;
+      const edits = [
+        ...(stored.edits ?? []).map((edit) => ({
+          at: edit.at,
+          by: edit.by,
+          previousWinningTeam: edit.previousWinningTeam,
+          ...(edit.reason ? { reason: edit.reason } : {}),
+        })),
+        {
+          at: new Date(),
+          by: game.by,
+          previousWinningTeam: stored.winningTeam,
+          ...(game.reason ? { reason: game.reason.slice(0, 500) } : {}),
+        },
+      ];
+      if (game.winningTeam === null) {
+        await MatchResult.updateOne(
+          { matchId: stored.matchId },
+          { $set: { acceptance: 'refused', refusedReason: TAKEN_BACK, rated: false, edits } },
+        );
+      } else {
+        await MatchResult.updateOne(
+          { matchId: stored.matchId },
+          {
+            $set: { acceptance: 'accepted', winningTeam: game.winningTeam, edits },
+            $unset: { refusedReason: 1, ...(game.rated ? { rated: 1 } : {}) },
+          },
+        );
+      }
+      console.log(
+        `Result of tournament match ${stored.matchId} corrected by ${game.by}: ${game.winningTeam ?? 'none'}`,
+      );
+      changed++;
+      if (game.rated) this.ratingsOutdated = rate = true;
+    }
+    // Also when an earlier call stored a correction and then failed on the next result.
+    if (rate || this.ratingsOutdated) this.recomputeLater();
+    return changed;
+  }
+
+  /** Something that was rated has changed and the ratings do not know it yet. */
+  private ratingsOutdated = false;
+
+  private recomputeLater(): void {
+    this.background = this.background.then(async () => {
+      if (!this.ratingsOutdated) return;
+      this.ratingsOutdated = false;
+      try {
+        await withTimeout(this.options.recomputeRatings(), RECOMPUTE_TIMEOUT_MS, 'computing the ratings again');
+      } catch (error) {
+        console.error('Error computing the ratings after a corrected tournament result:', error);
+        alertAdmins(
+          'RATINGS NOT UPDATED after a corrected tournament result; the next start of the bot does it',
           error,
         );
       }

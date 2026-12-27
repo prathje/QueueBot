@@ -96,7 +96,9 @@ describe('creating a tournament', () => {
       settings: { base: { teamSize: 2, rated: true } },
     });
     expect(events).toEqual([]);
-    expect(meta).toEqual({
+    const { council, ...rest } = meta;
+    expect(council).toEqual({ audited: 0, consoleMessageId: expect.any(String), members: [] });
+    expect(rest).toEqual({
       v: 1,
       phase: 'registration',
       startAt: START_AT,

@@ -96,6 +96,15 @@ export const weeklyChannel = (world: World, gamemodeId = 'duel'): EmulatedTextCh
 export const councilChannel = (world: World, gamemodeId = 'duel'): EmulatedTextChannel =>
   world.channel(`${gamemodeId}-weekly-council`);
 
+/**
+ * What the bot told the council while the tournament was played: without the console and the posts about decisions that
+ * have no note of their own (that the start was moved, say).
+ */
+export const councilNotes = (world: World, gamemodeId = 'duel'): string[] =>
+  councilChannel(world, gamemodeId)
+    .history.filter((message) => !message.embed && !message.content.includes('moved the start'))
+    .map((message) => message.content);
+
 /** `/tournament_create` by the administrator in the weekly channel of the gamemode. */
 export async function createTournament(
   world: World,

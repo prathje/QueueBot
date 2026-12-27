@@ -7,7 +7,6 @@
  * the tournament exists and is active, its phase allows the action, the user may do it.
  */
 import {
-  ButtonInteraction,
   CategoryChannel,
   ChatInputCommandInteraction,
   Client,
@@ -17,6 +16,7 @@ import {
   MessageFlags,
   PermissionFlagsBits,
   TextChannel,
+  VoiceState,
 } from 'discord.js';
 import { alertAdmins } from '../../services/admin_alerts';
 import type { GamemodeConfig } from '../../types';
@@ -24,7 +24,9 @@ import { inlineName } from '../format';
 import type { TournamentStore } from '../storage/types';
 import type { TournamentPorts } from './ports';
 import type { TournamentImageRenderer } from './images';
-import { BUTTON_PREFIX, settingsOf, TEXT } from './render';
+import { BUTTON_PREFIX } from './ids';
+import { settingsOf, TEXT } from './render';
+import type { CouncilInteraction } from './council';
 import { ButtonReply, Clock, systemClock, TournamentService } from './service';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, parseLocalDateTime } from './time';
 import { withTimeout } from './timeout';
@@ -95,6 +97,7 @@ export class TournamentManager {
   private timerIsFast = false;
   private readonly services = new Map<string, TournamentService>();
   private listener: ((interaction: Interaction) => Promise<void>) | null = null;
+  private voiceListener: ((before: VoiceState, after: VoiceState) => void) | null = null;
   private timer: NodeJS.Timeout | null = null;
   /** The tick that is running, so that a slow one is not overtaken by the next. */
   private ticking: Promise<void> | null = null;
@@ -148,6 +151,13 @@ export class TournamentManager {
 
     this.listener = (interaction) => this.track(this.onInteraction(interaction));
     this.client.on('interactionCreate', this.listener);
+    // Who joins the lounge while their match is running is moved to it at once (the tick would do it, too).
+    this.voiceListener = (before, after) => {
+      const { channelId } = after;
+      if (!channelId || channelId === before.channelId || after.guild.id !== this.guild.id) return;
+      for (const service of this.services.values()) service.joinedVoice(after.id, channelId);
+    };
+    this.client.on('voiceStateUpdate', this.voiceListener);
     this.running = true;
     this.schedule();
   }
@@ -202,6 +212,10 @@ export class TournamentManager {
     if (this.listener) {
       this.client.removeListener('interactionCreate', this.listener);
       this.listener = null;
+    }
+    if (this.voiceListener) {
+      this.client.removeListener('voiceStateUpdate', this.voiceListener);
+      this.voiceListener = null;
     }
     try {
       await withTimeout(
@@ -259,15 +273,32 @@ export class TournamentManager {
   // --- buttons -----------------------------------------------------------------------------------------------------
 
   private async onInteraction(interaction: Interaction): Promise<void> {
-    if (!interaction.isButton() || !isTournamentButton(interaction.customId)) return;
+    if (!interaction.isButton() && !interaction.isStringSelectMenu() && !interaction.isModalSubmit()) return;
+    if (!isTournamentButton(interaction.customId)) return;
     const parsed = parseButtonId(interaction.customId);
     // The place in the order of the clicks is taken before anything is awaited, see TournamentService.arrive().
     const service = this.getServices().find((candidate) => candidate.getActive()?.record.id === parsed?.tournamentId);
+    // A form can only be the first answer to a click, so nothing is awaited before it.
+    if (parsed?.action === 'cf' && interaction.isButton()) {
+      for (const candidate of this.services.values()) {
+        const modal = candidate.modalFor(interaction, parsed.tournamentId, parsed.arg);
+        if (!modal) continue;
+        try {
+          await interaction.showModal(modal);
+        } catch (error) {
+          console.error('Could not show a tournament form:', error);
+        }
+        return;
+      }
+    }
     const place = service?.arrive() ?? null;
 
-    // Acknowledge within Discord's three seconds before anything else; everything after it answers with editReply.
+    // Acknowledge within Discord's three seconds before anything else; everything after it answers with editReply:
+    // with a new message only the user sees, or on the menu the click came from.
+    const inPlace = parsed !== null && this.isMenu(interaction, parsed);
     try {
-      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      if (inPlace) await interaction.deferUpdate();
+      else await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     } catch (error) {
       console.error('Failed to ack tournament interaction:', error);
       place?.leave();
@@ -288,7 +319,7 @@ export class TournamentManager {
     try {
       await interaction.editReply(
         typeof reply === 'string'
-          ? { content: reply, allowedMentions: { parse: [] } }
+          ? { content: reply, ...(inPlace ? { components: [] } : {}), allowedMentions: { parse: [] } }
           : { content: reply.content, components: reply.components, allowedMentions: { parse: [] } },
       );
     } catch (error) {
@@ -296,8 +327,19 @@ export class TournamentManager {
     }
   }
 
+  /**
+   * Whether the click comes from a menu that only this user sees and that is theirs. Anything else gets a new answer: a
+   * made-up click must not make the bot edit a message everybody sees.
+   */
+  private isMenu(interaction: CouncilInteraction, { tournamentId, action, arg }: ParsedButtonId): boolean {
+    if (!interaction.message?.flags.has(MessageFlags.Ephemeral)) return false;
+    if (action === 'c_log') return true;
+    if (action !== 'cf') return false;
+    return this.getServices().some((service) => service.ownsMenu(interaction.user.id, tournamentId, arg));
+  }
+
   private async handleButton(
-    interaction: ButtonInteraction,
+    interaction: CouncilInteraction,
     parsed: ParsedButtonId | null,
     known: TournamentService | undefined,
   ): Promise<ButtonReply> {
@@ -309,8 +351,10 @@ export class TournamentManager {
       // Not a tournament a service is working on: finished, cancelled, of a gamemode that is gone, or made up.
       const loaded = await this.store.load(tournamentId);
       if (!loaded) return TEXT.unknownTournament;
-      if (loaded.record.status !== 'active') return TEXT.over(loaded.record.name, loaded.record.status);
       service = this.services.get(loaded.record.gamemodeId);
+      if (loaded.record.status !== 'active' && !service?.worksWhenOver(action)) {
+        return TEXT.over(loaded.record.name, loaded.record.status);
+      }
       if (!service) return TEXT.unknownTournament;
     }
     return service.handleButton({ interaction, tournamentId, arg }, action);
@@ -360,6 +404,20 @@ export class TournamentManager {
           return;
         }
         await answer((await service.info()).slice(0, 1900));
+        return;
+      }
+      case 'tournament_log':
+      case 'tournament_undo': {
+        if (!isAdmin && !(await service.isCouncil(interaction))) {
+          await answer(TEXT.councilOnly);
+          return;
+        }
+        const panel =
+          interaction.commandName === 'tournament_log'
+            ? await service.councilLog((interaction.options.getInteger('page') ?? 1) - 1)
+            : await service.councilUndo(interaction.user.id, interaction.options.getString('event', true));
+        if (typeof panel === 'string') await answer(panel);
+        else await interaction.editReply({ ...panel, allowedMentions: { parse: [] } });
         return;
       }
       case 'tournament_create': {

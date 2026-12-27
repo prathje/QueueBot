@@ -255,6 +255,18 @@ export interface MatchHandlerConfig {
   resultNeedsAcceptance?: boolean;
   /** false: no "Match Found" DM to the players (the tournament sends its own). */
   notifyPlayers?: boolean;
+  /**
+   * Voice channels of an earlier match to go on with instead of creating new ones, for team 1 and team 2 (the next
+   * game of a best-of: whoever sits in them stays). They get the permissions of this match. A channel that does not
+   * exist any more is created as usual.
+   */
+  voiceChannelIds?: readonly [string, string];
+  /**
+   * Called when the match closes, right before its voice channels are deleted, so that whoever is in them can be moved
+   * away first. 'keep' leaves the channels alone: they belong to the caller from then on. Waited for, but not longer
+   * than VOICE_CLOSE_TIMEOUT_MS; when it fails or takes too long the channels are deleted.
+   */
+  onVoiceClosing?: ((channelIds: [string | null, string | null]) => Promise<'delete' | 'keep'>) | null;
   /** Overrides for DEFAULT_MATCH_HANDLER_OPTIONS. */
   options?: MatchHandlerOptionOverrides;
 }
@@ -271,6 +283,9 @@ function cutChannelName(name: string): string {
 
 /** The waits between the attempts to post the message with the Ready button; after the last one the setup fails. */
 const FIRST_MESSAGE_RETRY_MS = [1000, 3000];
+
+/** How long the close of a match waits for `onVoiceClosing`. */
+export const VOICE_CLOSE_TIMEOUT_MS = 15 * 1000;
 
 /** setTimeout fires immediately for delays beyond a signed 32 bit integer. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -421,6 +436,8 @@ export class MatchHandler {
   private readonly rated: boolean;
   private readonly resultNeedsAcceptance: boolean;
   private readonly notifyPlayers: boolean;
+  private readonly voiceChannelIds: readonly [string, string] | null;
+  private readonly onVoiceClosing: MatchHandlerConfig['onVoiceClosing'];
   /** Players who left while the match goes on, see retirePlayer. */
   private readonly retired = new Set<string>();
   private endReported = false;
@@ -449,10 +466,17 @@ export class MatchHandler {
     this.rated = config.rated !== false;
     this.resultNeedsAcceptance = config.resultNeedsAcceptance === true;
     this.notifyPlayers = config.notifyPlayers !== false;
+    this.voiceChannelIds = config.voiceChannelIds ?? null;
+    this.onVoiceClosing = config.onVoiceClosing ?? null;
   }
 
   private isTournamentMatch(): boolean {
     return this.match.tournamentId != null || this.match.encounterId != null;
+  }
+
+  /** Who can force a result: the council in a tournament, administrators everywhere else. */
+  private decidedBy(): string {
+    return this.isTournamentMatch() ? 'the tournament council' : 'an administrator';
   }
 
   /** "Red", or "Red (<team name>)": the winner in an announcement. */
@@ -749,26 +773,63 @@ export class MatchHandler {
         `${baseChannelName} - ${TeamName.TEAM2}`,
       ];
 
-      this.voiceChannel1 = await this.guild.channels.create({
-        name: cutChannelName(names[0]),
-        type: ChannelType.GuildVoice,
-        parent: this.category,
-        permissionOverwrites: this.voiceOverwrites(this.match.teams.team1),
-      });
+      this.voiceChannel1 =
+        (await this.takeOverVoiceChannel(0, this.match.teams.team1)) ??
+        (await this.guild.channels.create({
+          name: cutChannelName(names[0]),
+          type: ChannelType.GuildVoice,
+          parent: this.category,
+          permissionOverwrites: this.voiceOverwrites(this.match.teams.team1),
+        }));
       this.match.discordVoiceChannel1Id = this.voiceChannel1.id;
 
-      this.voiceChannel2 = await this.guild.channels.create({
-        name: cutChannelName(names[1]),
-        type: ChannelType.GuildVoice,
-        parent: this.category,
-        permissionOverwrites: this.voiceOverwrites(this.match.teams.team2),
-      });
+      this.voiceChannel2 =
+        (await this.takeOverVoiceChannel(1, this.match.teams.team2)) ??
+        (await this.guild.channels.create({
+          name: cutChannelName(names[1]),
+          type: ChannelType.GuildVoice,
+          parent: this.category,
+          permissionOverwrites: this.voiceOverwrites(this.match.teams.team2),
+        }));
       this.match.discordVoiceChannel2Id = this.voiceChannel2.id;
 
       console.log(`Created voice channels for match ${this.match.id}`);
     } catch (error) {
       console.error('Error creating voice channels:', error);
       throw error;
+    }
+  }
+
+  /** The voice channel of an earlier match (see MatchHandlerConfig.voiceChannelIds), made this team's; else null. */
+  private async takeOverVoiceChannel(index: 0 | 1, team: string[]): Promise<VoiceChannel | null> {
+    const id = this.voiceChannelIds?.[index];
+    const channel = id ? this.guild.channels.cache.get(id) : undefined;
+    if (!channel || channel.type !== ChannelType.GuildVoice) return null;
+    try {
+      await channel.permissionOverwrites.set(this.voiceOverwrites(team));
+      return channel;
+    } catch (error) {
+      console.error(`Could not take over voice channel ${id} for match ${this.match.id}, creating a new one:`, error);
+      return null;
+    }
+  }
+
+  /** Asks whoever looks after the voice channels what becomes of them, see MatchHandlerConfig.onVoiceClosing. */
+  private async voiceClosing(): Promise<'delete' | 'keep'> {
+    if (!this.onVoiceClosing || (!this.voiceChannel1 && !this.voiceChannel2)) return 'delete';
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        this.onVoiceClosing([this.voiceChannel1?.id ?? null, this.voiceChannel2?.id ?? null]),
+        new Promise<'delete'>((resolve) => {
+          timer = setTimeout(() => resolve('delete'), VOICE_CLOSE_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (error) {
+      console.error(`Error before deleting the voice channels of match ${this.match.id}:`, error);
+      return 'delete';
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -826,7 +887,7 @@ export class MatchHandler {
       const winningTeam = this.match.winningTeam ?? (team1Votes > team2Votes ? 1 : 2);
       const resultDetails =
         this.match.resultSource === 'forced'
-          ? 'Result set by an administrator.'
+          ? `Result set by ${this.decidedBy()}.`
           : `Final Votes:\n${TeamName.TEAM1}: ${team1Votes}\n${TeamName.TEAM2}: ${team2Votes}`;
 
       embed.setColor(0xffd700).addFields(
@@ -1643,6 +1704,11 @@ export class MatchHandler {
     return true;
   }
 
+  /** A player who had left is back while the match still goes on (their withdrawal was undone): they vote again. */
+  restorePlayer(playerId: string): boolean {
+    return this.match.state === MatchState.IN_PROGRESS && this.retired.delete(playerId);
+  }
+
   /** The players who left while the match went on, see retirePlayer. */
   getRetiredPlayers(): string[] {
     return [...this.retired];
@@ -1784,7 +1850,7 @@ export class MatchHandler {
 
     const announcement =
       source === 'forced'
-        ? `🏆 **Match result set by an administrator:** ${this.winnerText(winningTeam)} wins!` +
+        ? `🏆 **Match result set by ${this.decidedBy()}:** ${this.winnerText(winningTeam)} wins!` +
           (detail ? `\nReason: ${detail}` : '')
         : `🏆 **Match completed!** ${this.winnerText(winningTeam)} wins!`;
     const closingNote = `GG! The match will be closed in ${this.closeDelayText()}.`;
@@ -1984,11 +2050,12 @@ export class MatchHandler {
       this.match.discordChannelId = null;
     }
     this.channel = null;
-    if (await this.deleteChannel(this.voiceChannel1, 'voice channel 1')) {
+    const keepVoice = (await this.voiceClosing()) === 'keep';
+    if (keepVoice || (await this.deleteChannel(this.voiceChannel1, 'voice channel 1'))) {
       this.match.discordVoiceChannel1Id = null;
     }
     this.voiceChannel1 = null;
-    if (await this.deleteChannel(this.voiceChannel2, 'voice channel 2')) {
+    if (keepVoice || (await this.deleteChannel(this.voiceChannel2, 'voice channel 2'))) {
       this.match.discordVoiceChannel2Id = null;
     }
     this.voiceChannel2 = null;

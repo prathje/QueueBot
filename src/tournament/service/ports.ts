@@ -38,6 +38,10 @@ export interface TournamentMatchSpec {
   onStalled(event: MatchStalledEvent): void;
   /** The match is closed: its players are free again. */
   onClose(): void;
+  /** The voice channels (Red, Blue) of the previous game of this encounter, to go on with. */
+  voiceChannelIds?: readonly [string, string];
+  /** Right before the voice channels are deleted; 'keep' leaves them to the tournament. Waited for (bounded). */
+  onVoiceClosing(channelIds: [string | null, string | null]): Promise<'delete' | 'keep'>;
 }
 
 /** A running tournament match: the part of MatchHandler the tournament layer uses. */
@@ -46,6 +50,8 @@ export interface LiveMatch {
   getState(): string;
   getMatch(): {
     discordChannelId: string | null;
+    discordVoiceChannel1Id: string | null;
+    discordVoiceChannel2Id: string | null;
     players: string[];
     outcome?: 'completed' | 'cancelled' | null;
     winningTeam?: 1 | 2 | null;
@@ -55,10 +61,14 @@ export interface LiveMatch {
     /** When everybody was ready and the map was known; null before. */
     startedAt: Date | null;
   };
+  /** Sets the winner; false when the match is not waiting for one (any more). `by` is a Discord id. */
+  forceResult(winningTeam: 1 | 2, reason?: string, by?: string): Promise<boolean>;
   forceCancel(reason?: string): Promise<void>;
   setExtraAccess(extra: readonly MatchExtraAccess[]): Promise<boolean>;
   /** A player left while the game goes on: a vote they cast stands, they cast no other. Only while it is played. */
   retirePlayer(playerId: string): boolean;
+  /** Takes a retirePlayer back: they may vote again. */
+  restorePlayer(playerId: string): boolean;
   getRetiredPlayers(): string[];
 }
 
@@ -71,6 +81,17 @@ export interface StoredGameResult {
   resultSource: 'votes' | 'forced';
   /** Discord id of who forced it. */
   forcedBy?: string;
+}
+
+/** What the log says now about a game whose match has a stored result, see TournamentPorts.correctResults. */
+export interface LoggedGame {
+  matchId: string;
+  /** null: the log has no result of this match (any more). */
+  winningTeam: 1 | 2 | null;
+  rated: boolean;
+  /** Who decided it that way, for the audit trail of the stored result. */
+  by: string;
+  reason?: string;
 }
 
 /** What becomes of a stored result: it counts for the tournament (and the ratings, if those are on), or not at all. */
@@ -102,6 +123,13 @@ export interface TournamentPorts {
    * a result that is not stored or already settled. Rejects when that could not be stored: ask again.
    */
   settleResult(matchId: string, verdict: ResultVerdict): Promise<void>;
+  /**
+   * Brings the stored results in line with what the council made of them: another winner (kept in the result's audit
+   * trail), a result that was taken back (not rated any more) or counts again. Only results that were settled are
+   * touched. When a rated one changed, all ratings of the gamemode are computed again, in the background. Repeating
+   * it changes nothing. Returns how many results changed; rejects when that could not be stored: ask again.
+   */
+  correctResults(tournamentId: string, games: readonly LoggedGame[]): Promise<number>;
   /** Resolves when the background work of settled results (the ratings) is done. */
   drain(): Promise<void>;
   /** The gamemode's results channel, null when it has none. */
