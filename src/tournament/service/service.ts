@@ -139,6 +139,8 @@ import {
 } from './render';
 import { countElection, electionOf } from './election';
 import { councilRule, Eligibility } from './eligibility';
+import { AccessDesk } from './access_desk';
+import { accessTodoOf } from './access_record';
 import { RuleDesk } from './rule_desk';
 import { ScorableGame, SCORE_TEXT, isUnusual, scoreEntry, scoreForm, sideOf, typedScore } from './scores';
 import { chosenMaps, mapVoteOf } from './map_vote';
@@ -459,6 +461,7 @@ export class TournamentService {
   private readonly weekly: WeeklyCycle;
   private readonly eligibility: Eligibility;
   private readonly rules: RuleDesk;
+  private readonly access: AccessDesk;
   /** Whether there may be follow-ups, see FollowUp. After a start of the bot that is not known. */
   private followUpsLeft = true;
   /** A step was asked for (a match ended) and waits for the lock; more requests add nothing. */
@@ -616,6 +619,23 @@ export class TournamentService {
       },
     });
     for (const [name, action] of Object.entries(this.rules.actions())) this.actions.set(name, action);
+    this.access = new AccessDesk({
+      channel: () => this.councilChannel(),
+      botId: () => this.client.user?.id,
+      now: () => this.clock.now(),
+      read: () => this.weekly.read(),
+      mutate: (change) => this.weekly.mutate(change),
+      locked: (work) => this.lock.runExclusive(work),
+      isAdmin: (interaction) =>
+        memberOf(this.guild, interaction)?.permissions.has(PermissionFlagsBits.Administrator) ?? false,
+      tournamentName: async (id) => (await this.store.load(id))?.record.name ?? null,
+      lookUpMember: (playerId) => lookUpMember(this.guild, playerId),
+      decided: () => {
+        this.desk.requestCycle();
+        this.lock.detached(() => this.kick());
+      },
+    });
+    for (const [name, action] of Object.entries(this.access.actions())) this.actions.set(name, action);
 
     this.ports = options.ports;
     this.desk = new CouncilDesk({
@@ -767,7 +787,7 @@ export class TournamentService {
     }
   }
 
-  /** Whether an id in a custom id is that of a time poll of this gamemode (the current one or one before). */
+  /** Whether an id in a custom id is that of a time poll (the current one or one before) or of a decision about the council. */
   knowsPoll(id: string): boolean {
     return this.weekly.knows(id);
   }
@@ -911,11 +931,21 @@ export class TournamentService {
   }
 
   /** /tournament_undo. The caller has checked who asks. */
-  async councilUndo(userId: string, eventId: string): Promise<Panel> {
+  async councilUndo(userId: string, eventId: string, isAdmin: boolean): Promise<Panel> {
+    if (/^\s*a\d/.test(eventId)) return this.access.undoPanel(eventId.trim(), isAdmin);
     if (/^\s*p\d/.test(eventId)) return this.weekly.undoPanel(eventId.trim());
     if (/^\s*q\d/.test(eventId)) return this.rules.undoPanel(eventId.trim());
     const id = await this.councilTournament();
     return id ? this.desk.startUndo(userId, id, eventId) : 'This gamemode has had no tournament yet.';
+  }
+
+  /** /tournament_council. The caller has checked that an administrator asks. */
+  changeCouncil(type: 'add' | 'remove', by: string, playerId: string): Promise<string> {
+    return this.access.change(type, by, playerId);
+  }
+
+  listCouncil(): Promise<string> {
+    return this.access.list();
   }
 
   /** /tournament_close_poll. The caller has checked who asks. */
@@ -2666,6 +2696,8 @@ export class TournamentService {
         if (view) views.push(view);
       }
     }
+    // What an administrator decided comes first: the seats go around it.
+    if (Object.keys(accessTodoOf(await this.weekly.read())).length > 0) await this.access.carryOut(channel);
     // The newest last: that is the one that stays.
     for (const view of views.sort((a, b) => a.at - b.at)) {
       await this.weekly.mutate((data) =>

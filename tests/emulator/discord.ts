@@ -1235,6 +1235,8 @@ export class EmulatedGuild extends Emulated {
   }> = [];
   /** test-facing: the members by user id. */
   readonly memberList = new Map<string, EmulatedMember>();
+  /** Somebody who never shows up in a test. */
+  readonly ownerId = '100000000000000000';
 
   constructor(
     private readonly discord: EmulatedDiscord,
@@ -1242,7 +1244,6 @@ export class EmulatedGuild extends Emulated {
     readonly name: string,
   ) {
     super(djs.Guild, 'Guild', [
-      'ownerId',
       'memberCount',
       'available',
       'features',
@@ -1830,6 +1831,8 @@ export class EmulatedCommandInteraction extends EmulatedInteraction {
     getBoolean(name: string, required?: boolean): boolean | null;
     /** A user option is given by the id of the user. */
     getUser(name: string, required?: boolean): EmulatedUser | null;
+    /** The option `subcommand` of `CommandOptions`. */
+    getSubcommand(): string;
   };
 
   constructor(
@@ -1873,6 +1876,10 @@ export class EmulatedCommandInteraction extends EmulatedInteraction {
         getInteger: typed<number>('number'),
         getNumber: typed<number>('number'),
         getBoolean: typed<boolean>('boolean'),
+        getSubcommand: () => {
+          if (typeof values.subcommand === 'string') return values.subcommand;
+          throw new DiscordjsTypeError(DiscordjsErrorCodes.CommandInteractionOptionNoSubcommand);
+        },
         getUser: (name: string, required = false) => {
           const id = typed<string>('string')(name, required);
           if (id === null) return null;
@@ -2285,7 +2292,7 @@ export class EmulatedDiscord {
    * Checks a slash command invocation the way the Discord client would before sending it: the command exists, the
    * user is allowed to use it, required options are there and every value is of the right type and an allowed choice.
    */
-  validateCommand(userId: string, name: string, values: CommandOptions): void {
+  validateCommand(userId: string, name: string, { subcommand, ...values }: CommandOptions): void {
     const command = this.command(name);
     if (!command) {
       const known = this.commands.map((candidate) => `/${candidate.name}`).join(', ') || 'none';
@@ -2298,7 +2305,14 @@ export class EmulatedDiscord {
       throw new Error(`/${name} is not available to this user (needs permissions ${required})`);
     }
 
-    const definitions: Json[] = command.options ?? [];
+    const subcommands = (command.options ?? []).filter(
+      (option: Json) => option.type === ApplicationCommandOptionType.Subcommand,
+    );
+    const chosen = subcommands.find((option: Json) => option.name === subcommand);
+    if ((subcommands.length > 0 || subcommand !== undefined) && !chosen) {
+      throw new Error(`/${name} has no subcommand ${JSON.stringify(subcommand)}`);
+    }
+    const definitions: Json[] = (chosen ?? command).options ?? [];
     for (const definition of definitions) {
       if (definition.required && !(definition.name in values)) {
         throw new Error(`/${name}: the required option "${definition.name}" is missing`);

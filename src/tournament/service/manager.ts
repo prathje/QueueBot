@@ -445,7 +445,7 @@ export class TournamentManager {
         const panel =
           interaction.commandName === 'tournament_log'
             ? await service.councilLog((interaction.options.getInteger('page') ?? 1) - 1)
-            : await service.councilUndo(interaction.user.id, interaction.options.getString('event', true));
+            : await service.councilUndo(interaction.user.id, interaction.options.getString('event', true), isAdmin);
         if (typeof panel === 'string') await answer(panel);
         else await interaction.editReply({ ...panel, allowedMentions: { parse: [] } });
         return;
@@ -514,6 +514,20 @@ export class TournamentManager {
           `**${inlineName(cancelled.value.record.name, 100)}** has been cancelled. It is announced in ` +
             `<#${cancelled.value.meta.channels.weeklyChannelId}> and the players who signed up are told by DM.`,
         );
+        return;
+      }
+      case 'tournament_council': {
+        if (!isAdmin) {
+          await answer('You need to be an administrator to use this command.');
+          return;
+        }
+        const what = interaction.options.getSubcommand();
+        if (what === 'list') await answer(await service.listCouncil());
+        else if (what === 'add' || what === 'remove') {
+          await answer(
+            await service.changeCouncil(what, interaction.user.id, interaction.options.getUser('user', true).id),
+          );
+        } else await answer('The bot does not know this tournament command.');
         return;
       }
       case 'tournament_close_poll': {

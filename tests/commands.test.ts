@@ -34,6 +34,7 @@ describe('slash command definitions', () => {
       'tournament_cancel',
       'tournament_start_now',
       'tournament_close_poll',
+      'tournament_council',
       'tournament_info',
       'tournament_log',
       'tournament_undo',
@@ -78,6 +79,18 @@ describe('slash command definitions', () => {
       ['gamemode', ApplicationCommandOptionType.String, false],
     ]);
     expect(options[0]).toMatchObject({ min_value: 1, max_value: 120 });
+  });
+
+  test('tournament_council has add and remove with a user, and list', () => {
+    const options = definition('tournament_council').options as any[];
+
+    expect(options.map(({ name, type }) => [name, type])).toEqual(
+      ['add', 'remove', 'list'].map((name) => [name, ApplicationCommandOptionType.Subcommand]),
+    );
+    const own = options.map((option) => option.options.map((o: any) => [o.name, o.type, o.required ?? false]));
+    const user = ['user', ApplicationCommandOptionType.User, true];
+    const gamemode = ['gamemode', ApplicationCommandOptionType.String, false];
+    expect(own).toEqual([[user, gamemode], [user, gamemode], [gamemode]]);
   });
 
   test('queue_unban takes one required user option "user"', () => {

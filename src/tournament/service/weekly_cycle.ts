@@ -116,9 +116,11 @@ export class WeeklyCycle {
     this.console = new StatusMessage(onGone);
   }
 
-  /** Whether a custom id with this id is about a poll of this gamemode, the current one or one before. */
+  /** Whether a custom id with this id is about a poll of this gamemode, the current one or one before, or a decision
+   *  about its council that an administrator made. */
   knows(id: string): boolean {
-    return this.data.poll?.id === id || this.data.past.includes(id);
+    const { poll, past, accessActions = [] } = this.data;
+    return poll?.id === id || past.includes(id) || accessActions.some(({ on }) => on === id);
   }
 
   /** The rated queue matches whoever votes needs where the voting opened then, by the data as last read. */

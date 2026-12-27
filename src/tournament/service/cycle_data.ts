@@ -2,6 +2,7 @@
  * What the Discord layer keeps per gamemode between tournaments, in the store's GamemodeData: the time poll of the
  * weekly tournament. Plain JSON with string ids and epoch milliseconds, versioned like the meta of a tournament.
  */
+import type { AccessAction, AccessTodo } from './access_record';
 import type { RuleAction } from './eligibility';
 import { MetaVersionError } from './meta';
 import type { PostRecord } from './seat_record';
@@ -90,6 +91,9 @@ export interface CycleData {
   followUps?: Record<string, FollowUp>;
   /** What the council decided about who may vote, see eligibility.ts. */
   ruleActions?: RuleAction[];
+  /** Who administrators added to the council or removed, and what of it is not on the channel yet: access_record.ts. */
+  accessActions?: AccessAction[];
+  accessTodo?: AccessTodo;
   /** Whatever else is stored (by other parts of the layer) stays. */
   [key: string]: unknown;
 }

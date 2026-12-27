@@ -3,6 +3,7 @@
  * loses (or gets back) a seat in the council, and who may vote. In the same words, posts and log as all the others. Pure.
  */
 import type { ActionRowBuilder, ButtonBuilder } from 'discord.js';
+import { accessActionsOf, describeAccess } from './access_record';
 import { Decision, undoRow } from './council_render';
 import { ClosedPoll, CycleData, hasPostsLeft } from './cycle_data';
 import { ELIGIBILITY_TEXT, RuleAction, ruleActionsOf } from './eligibility';
@@ -195,6 +196,32 @@ function ruleDecisions(data: CycleData): CycleDecision[] {
   });
 }
 
+/** Who administrators added to the council or removed from it, see access_record.ts. Only they can undo it. */
+function accessDecisions(data: CycleData): CycleDecision[] {
+  const actions = accessActionsOf(data);
+  return actions.map((action) => ({
+    key: `access:${action.id}`,
+    current: true,
+    post: action.post,
+    row: pollUndoRow(action.on, 'au', action.id),
+    setPost: (current, post) => ({
+      ...current,
+      accessActions: accessActionsOf(current).map((known) => (known.id === action.id ? { ...known, post } : known)),
+    }),
+    decision: {
+      id: action.id,
+      at: action.at,
+      actor: action.by,
+      text: `${describeAccess(action, actions)}${action.type === 'undo' ? '' : ' (only an administrator can undo this)'}`,
+      undone: action.undoneBy
+        ? { id: action.undoneBy, by: actions.find(({ id }) => id === action.undoneBy)?.by ?? 'system' }
+        : null,
+      undoable: true,
+      events: [],
+    },
+  }));
+}
+
 /** Oldest first. */
 export function cycleDecisions(data: CycleData): CycleDecision[] {
   const { poll, unposted } = data;
@@ -203,5 +230,6 @@ export function cycleDecisions(data: CycleData): CycleDecision[] {
     ...(poll ? pollDecisions(poll, poll.state === 'open') : []),
     ...seatDecisions(data),
     ...ruleDecisions(data),
+    ...accessDecisions(data),
   ].sort((a, b) => a.decision.at - b.decision.at);
 }

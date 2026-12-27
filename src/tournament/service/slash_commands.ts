@@ -84,6 +84,28 @@ export const tournamentCommands = [
     .addStringOption(gamemodeOption)
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
+  new SlashCommandBuilder()
+    .setName('tournament_council')
+    .setDescription('Add or remove members of the tournament council of this gamemode by hand (Admin only)')
+    .addSubcommand((sub) =>
+      sub
+        .setName('add')
+        .setDescription('Give somebody access to the council channel; no election takes it away')
+        .addUserOption((option) => option.setName('user').setDescription('Who').setRequired(true))
+        .addStringOption(gamemodeOption),
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('remove')
+        .setDescription('Take the access to the council channel away, also a seat from the election')
+        .addUserOption((option) => option.setName('user').setDescription('Who').setRequired(true))
+        .addStringOption(gamemodeOption),
+    )
+    .addSubcommand((sub) =>
+      sub.setName('list').setDescription('Show who is in the council, and why').addStringOption(gamemodeOption),
+    )
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
   // Not restricted in Discord: the council (whoever sees the council channel) may use it too. The bot checks.
   new SlashCommandBuilder()
     .setName('tournament_info')
