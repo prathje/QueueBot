@@ -1064,7 +1064,8 @@ export class TournamentRunner {
     const since = Math.max(this.watchingSince.get(tournamentId)!, ...restarts.map(({ at }) => at));
     // A result that is not in the log yet decides the encounter.
     const isPlayed = (encounterId: string): boolean =>
-      this.live.has(encounterId) || this.outcomes.some(({ entry }) => entry.encounterId === encounterId);
+      this.live.get(encounterId)?.ended === false ||
+      this.outcomes.some(({ entry }) => entry.encounterId === encounterId);
     const overdue = (current: TournamentState): WaitingEncounter | undefined =>
       waitingEncounters(current, now, since).find(
         ({ encounter, teams }) =>

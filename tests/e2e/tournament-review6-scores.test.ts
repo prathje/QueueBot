@@ -176,6 +176,30 @@ it('a score that is sent when the tournament is over: no second end, ratings the
   await expectRatingsFollowLog(world);
 });
 
+it('a match channel that waits for scores does not hold the forfeit of a short team up', async () => {
+  world = await World.start({
+    gamemodes: [
+      {
+        ...TEST_GAMEMODES[0],
+        tournament: { settings: { base: { bestOf: 3, extra: { scoreEntryMinutes: 10, shortTeamWaitMinutes: 5 } } } },
+      },
+    ],
+  });
+  players = world.players('p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8');
+  await runTournament(world, players);
+  const [match] = liveMatches(world);
+  await readyMatch(world, match);
+  const asked = await match.red[0].click(statusMessage(world), 'Withdraw');
+  await match.red[0].click(asked.message!, asked.message!.buttons[0].label);
+  for (const p of [match.red[1], ...match.blue]) await p.clickIn(match.channel, 'Red Wins');
+  await world.settle();
+  await world.advance(6 * MINUTE);
+  expect(stateOf(world).encounters[match.encounterId].games).toHaveLength(1);
+  const at6 = stateOf(world).encounters[match.encounterId].forfeit;
+  await world.advance(5 * MINUTE);
+  expect(at6).not.toBeNull();
+});
+
 describe('D3 the final and a score of the council', () => {
   /** Whether the winner of the last match, by 30:0, would be in the final instead of a finalist. */
   const lift = (last: TournamentMatch, winner: ScriptedPlayer) => (last.red[0] === winner ? '=30:0' : '=0:30');
