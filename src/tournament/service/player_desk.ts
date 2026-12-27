@@ -25,6 +25,7 @@ import {
   invite,
   leaveTeam,
   membersOf,
+  revokeInvite,
   teamOfPlayer,
   TeamResult,
 } from './teams';
@@ -157,6 +158,14 @@ export class PlayerDesk {
           PLAYER_TEXT.declinedInvite,
         ),
       ),
+      tr: team((context, playerId) => {
+        const invited = context.arg ?? '';
+        return this.changeTeam(
+          context,
+          (meta) => revokeInvite(meta, playerId, invited),
+          () => PLAYER_TEXT.revoked(invited),
+        );
+      }),
       tl: team((context, playerId) =>
         this.changeTeam(context, (meta) => leaveTeam(meta, playerId), PLAYER_TEXT.leftTeam),
       ),
@@ -331,7 +340,9 @@ export class PlayerDesk {
     const refusal = this.refusal(found.meta, found.record, 'premadeTeams');
     if (refusal) return refusal;
     const team = teamOfPlayer(found.meta, playerId);
-    const others = team ? membersOf(found.meta, team.id).map((member) => member.playerId) : [];
+    const others = team
+      ? [...membersOf(found.meta, team.id).map((member) => member.playerId), ...Object.keys(team.invites)]
+      : [];
     const names = new Map(Object.entries(await this.host.lookUpNames(others)));
     return teamPanel(tournamentId, found.meta, playerId, settingsOf(found.record).teamSize, notice, names);
   }

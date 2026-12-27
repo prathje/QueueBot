@@ -35,10 +35,10 @@ export interface PremadeTeam {
 /** What somebody did with teams in this tournament. Outlives their teams, so that starting over resets no limit. */
 export interface TeamRecord {
   made: number;
-  /** Invitations sent, the repeated ones included. */
+  /** The DMs about their invitations. (An older bot counted the invitations, which is as good.) */
   sent: number;
-  /** Everybody they ever invited. 'declined' is final: nobody has to say no twice. */
-  invited: Record<string, 'sent' | 'declined'>;
+  /** Everybody they ever invited, and how often. An older bot wrote a word instead: once. */
+  invited: Record<string, number | 'sent' | 'declined'>;
 }
 
 export interface TeamsMeta {
@@ -50,14 +50,22 @@ export interface TeamsMeta {
 export const MAX_TEAM_NAME = 32;
 /** Per player and tournament. */
 export const MAX_TEAMS_MADE = 5;
-export const MAX_INVITATIONS = 10;
+/** Whoever says no (or is not asked any more) can be asked again, but nobody is asked without end by the same captain. */
+export const MAX_INVITES_TO_ONE = 3;
 /** The bot sends one player at most this many DMs about invitations per tournament; the others wait in the panel. */
 export const MAX_INVITE_DMS = 5;
+/** ... and so many for one captain: inviting and taking back is no way to write to the whole server. */
+export const MAX_DMS_FOR_ONE = 15;
 
 const has = (object: object, key: string): boolean => Object.prototype.hasOwnProperty.call(object, key);
 export const teamsOf = (meta: ServiceMeta): TeamsMeta => meta.premade ?? { teams: {}, nextTeam: 1, records: {} };
 const recordOf = (teams: TeamsMeta, playerId: string): TeamRecord =>
   has(teams.records, playerId) ? teams.records[playerId] : { made: 0, sent: 0, invited: {} };
+
+const timesInvited = (record: TeamRecord, playerId: string): number => {
+  const times = has(record.invited, playerId) ? record.invited[playerId] : 0;
+  return typeof times === 'number' ? times : 1;
+};
 
 export const teamById = (meta: ServiceMeta, teamId: string | undefined): PremadeTeam | null =>
   teamId !== undefined && has(teamsOf(meta).teams, teamId) ? teamsOf(meta).teams[teamId] : null;
@@ -138,11 +146,11 @@ export type TeamRefusal =
   | 'nameTaken'
   | 'tooManyTeams'
   | 'tooManyInvitations'
+  | 'tooOften'
   | 'self'
   | 'barred'
   | 'alreadyMember'
   | 'alreadyInvited'
-  | 'declined'
   | 'notInvited'
   | 'full'
   | 'noRoom'
@@ -216,17 +224,18 @@ export function invite(
   if (has(team.invites, playerId)) return refuse('alreadyInvited');
   const { records } = teamsOf(meta);
   const record = recordOf(teamsOf(meta), captainId);
-  const before = has(record.invited, playerId) ? record.invited[playerId] : undefined;
-  if (before === 'declined') return refuse('declined');
-  if (record.sent >= MAX_INVITATIONS) return refuse('tooManyInvitations');
-  const heard = Object.values(records).filter((other) => has(other.invited, playerId)).length;
+  const before = timesInvited(record, playerId);
+  if (before >= MAX_INVITES_TO_ONE) return refuse('tooOften');
+  if (Object.keys(team.invites).length >= teamSize) return refuse('tooManyInvitations');
+  const heard = Object.values(records).reduce((sum, other) => sum + timesInvited(other, playerId), 0);
+  const tell = heard < MAX_INVITE_DMS && record.sent < MAX_DMS_FOR_ONE;
   const invited: PremadeTeam = { ...team, invites: { ...team.invites, [playerId]: { by: captainId, at } } };
   const next = withRecord(withTeam(meta, invited), captainId, {
     ...record,
-    sent: record.sent + 1,
-    invited: { ...record.invited, [playerId]: 'sent' },
+    sent: record.sent + (tell ? 1 : 0),
+    invited: { ...record.invited, [playerId]: before + 1 },
   });
-  return { ok: true, meta: next, team: invited, tell: !before && heard < MAX_INVITE_DMS };
+  return { ok: true, meta: next, team: invited, tell };
 }
 
 const withoutInvite = (team: PremadeTeam, playerId: string): PremadeTeam => {
@@ -261,13 +270,16 @@ export function acceptInvite(
 export function declineInvite(meta: ServiceMeta, playerId: string, teamId: string): TeamResult {
   const team = teamById(meta, teamId);
   if (!team || !has(team.invites, playerId)) return refuse('notInvited');
-  const { by } = team.invites[playerId];
-  const record = recordOf(teamsOf(meta), by);
-  const next = withRecord(withTeam(meta, withoutInvite(team, playerId)), by, {
-    ...record,
-    invited: { ...record.invited, [playerId]: 'declined' },
-  });
-  return { ok: true, meta: next, team };
+  return { ok: true, meta: withTeam(meta, withoutInvite(team, playerId)), team };
+}
+
+/** The captain takes an invitation back that was not answered yet, whoever was captain when it was sent. */
+export function revokeInvite(meta: ServiceMeta, captainId: string, playerId: string): TeamResult {
+  const team = teamOfPlayer(meta, captainId);
+  if (!team) return refuse('noTeam');
+  if (team.captain !== captainId) return refuse('notCaptain');
+  if (!has(team.invites, playerId)) return refuse('notInvited');
+  return { ok: true, meta: withTeam(meta, withoutInvite(team, playerId)), team };
 }
 
 /** The player stays signed up, on their own. */

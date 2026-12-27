@@ -263,3 +263,55 @@ describe('attacks', () => {
     expect(coreState(lastTournament(world)).teams.map((team) => team.name)).toContain('A');
   });
 });
+
+describe('invitations', () => {
+  it('who declines can be invited again, and the captain takes an open one back', async () => {
+    await begin(['ann', 'bob']);
+    const [ann] = players;
+    const [gus, hal, ida] = world.players('gus', 'hal', 'ida');
+    await make(ann, 'Night Shift');
+    await inviteTo(ann, gus);
+    await gus.click((await open(gus)).message!, 'Decline Night Shift');
+    expect((await inviteTo(ann, gus)).content).toContain(`${gus.mention} is invited.`);
+    expect(dmTexts(gus)).toHaveLength(2);
+    await inviteTo(ann, hal);
+    const refused = await inviteTo(ann, ida);
+    expect(refused.content).toContain('as many open invitations as a team has players');
+    expect(dmTexts(ida)).toEqual([]);
+
+    const stale = await open(hal);
+    const revoked = await ann.click((await open(ann)).message!, /Take back.*hal/);
+    expect(revoked.content).toContain(`The invitation of ${hal.mention} is taken back`);
+    expect((await hal.click(stale.message!, 'Join Night Shift')).content).toContain('not open any more');
+    expect((await inviteTo(ann, ida)).content).toContain('is invited');
+    expect((await join(gus, 'Night Shift')).content).toContain('You are in **Night Shift**');
+    expect(world.logs.error).toEqual([]);
+  });
+
+  it('attack: inviting and taking back without end reaches nobody more than three times', async () => {
+    await begin(['mallory', 'bob']);
+    const [mallory] = players;
+    const target = world.player('target');
+    await make(mallory, 'Spam');
+    for (let n = 0; n < 6; n++) {
+      await inviteTo(mallory, target);
+      await mallory.sendClick(statusMessage(world), `t:${activeTournament(world).record.id}:tr:${target.id}`);
+    }
+    expect(dmTexts(target)).toHaveLength(3);
+    expect((await inviteTo(mallory, target)).content).toContain('3 times');
+  });
+
+  it('attack: nobody but the captain takes an invitation back, whatever they send', async () => {
+    await begin(['ann', 'bob', 'mallory']);
+    const [ann, bob, mallory] = players;
+    await make(ann, 'Night Shift');
+    await inviteTo(ann, bob);
+    await make(mallory, 'Other');
+    const forged = `t:${activeTournament(world).record.id}:tr:${bob.id}`;
+    for (const player of [mallory, bob]) await player.sendClick(statusMessage(world), forged);
+    for (const arg of ['', ':__proto__', ':p1']) {
+      await ann.sendClick(statusMessage(world), `t:${activeTournament(world).record.id}:tr${arg}`);
+    }
+    expect(Object.keys(teams()[0].invites)).toEqual([bob.id]);
+  });
+});

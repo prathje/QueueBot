@@ -410,7 +410,7 @@ describe('A attacks', () => {
     await world.advance(MESSAGE_UPDATE_MS);
     expect(dmTexts(players[1]).join() + statusMessage(world).text).not.toMatch(/discord\.gg\/evil/);
   });
-  it('A6 11 invitations and re-invites: limits hold, one DM', async () => {
+  it('A6 invitations and re-invites over several teams: limits hold, three DMs', async () => {
     await begin(['ann'], { team_size: 2 });
     const t = world.player('target');
     for (let n = 0; n < 5; n++) {
@@ -420,7 +420,7 @@ describe('A attacks', () => {
       await act(players[0], 'tx');
     }
     expect((await make(players[0], 'T9')).content).toMatch(/limit/);
-    expect(dmTexts(t)).toHaveLength(1);
+    expect(dmTexts(t)).toHaveLength(3);
   });
   it('A7 an invitation does not get anybody past a full list', async () => {
     world = await startWithOneVote({

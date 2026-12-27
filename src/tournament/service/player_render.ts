@@ -22,7 +22,7 @@ import type { ServiceMeta } from './meta';
 import {
   allTeams,
   invitationsOf,
-  MAX_INVITATIONS,
+  MAX_INVITES_TO_ONE,
   MAX_TEAM_NAME,
   MAX_TEAMS_MADE,
   membersOf,
@@ -122,7 +122,9 @@ export function teamPanel(
     [
       `Your team: ${bold(team.name)} (${members.length}/${teamSize}), captain ${mention(team.captain)}`,
       `Players: ${members.map((member) => mention(member.playerId)).join(' ')}`,
-      ...(invited.length > 0 && !complete ? [`Invited, no answer yet: ${invited.map(mention).join(' ')}`] : []),
+      ...(invited.length > 0 && (captain || !complete)
+        ? [`Invited, no answer yet: ${invited.map(mention).join(' ')}`]
+        : []),
       complete
         ? 'The team is complete. **Everybody has to check in**, or the others are drafted into other teams.'
         : `It is not complete. If it stays like this, its players are drafted into other teams at the start.`,
@@ -145,6 +147,17 @@ export function teamPanel(
               ...others.map((member) =>
                 button(id, 'tk', `Take out ${nameOf(member.playerId)}`, ButtonStyle.Secondary, member.playerId),
               ),
+            ),
+          ]
+        : []),
+      ...(captain && invited.length > 0
+        ? [
+            row(
+              ...invited
+                .slice(0, 5)
+                .map((other) =>
+                  button(id, 'tr', `Take back: invitation of ${nameOf(other)}`, ButtonStyle.Secondary, other),
+                ),
             ),
           ]
         : []),
@@ -349,12 +362,13 @@ const TEAM_REFUSALS: Record<TeamRefusal, string> = {
   badName: `The name needs at least one letter or digit and at most ${MAX_TEAM_NAME} characters.`,
   nameTaken: 'Another team has this name, or the council dissolved one with it. Pick another one.',
   tooManyTeams: `You have made ${MAX_TEAMS_MADE} teams for this tournament, that is the limit.`,
-  tooManyInvitations: `You have sent ${MAX_INVITATIONS} invitations for this tournament, that is the limit.`,
+  tooManyInvitations:
+    'Your team has as many open invitations as a team has players. Take one back, or wait for an answer.',
+  tooOften: `You have invited this player ${MAX_INVITES_TO_ONE} times for this tournament, that is the limit.`,
   self: 'You are in the team already.',
   barred: 'This player cannot take part in this tournament.',
   alreadyMember: 'This player is in your team already.',
   alreadyInvited: 'This player is invited already and has not answered yet.',
-  declined: 'This player has declined an invitation of yours.',
   notInvited: 'This invitation is not open any more.',
   full: 'The team is complete.',
   noRoom: 'The tournament is full. You can press **Enrol** to get on the waitlist.',
@@ -384,6 +398,7 @@ export const PLAYER_TEXT = {
     `✉️ ${mention(playerId)} is invited${told ? '' : '. They get no DM about it: tell them to press **Team** on the tournament message'}.`,
   joinedTeam: (team: PremadeTeam): string => `✅ You are in ${bold(team.name)}. Check in when check-in opens.`,
   declinedInvite: (team: PremadeTeam): string => `You declined the invitation to ${bold(team.name)}.`,
+  revoked: (playerId: string): string => `The invitation of ${mention(playerId)} is taken back.`,
   leftTeam: (team: PremadeTeam): string => `You left ${bold(team.name)}. You are still signed up, on your own.`,
   disbanded: (team: PremadeTeam): string => `${bold(team.name)} is disbanded. Its players are still signed up.`,
   tookOut: (playerId: string): string => `${mention(playerId)} is out of the team, and still signed up.`,

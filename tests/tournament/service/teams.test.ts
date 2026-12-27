@@ -16,12 +16,14 @@ import {
   dissolveTeam,
   invite,
   leaveTeam,
-  MAX_INVITATIONS,
+  MAX_DMS_FOR_ONE,
   MAX_INVITE_DMS,
+  MAX_INVITES_TO_ONE,
   MAX_TEAMS_MADE,
   membersOf,
   restoreTeam,
   restoreWithTeam,
+  revokeInvite,
   settleTeams,
   teamNameFrom,
   teamOfPlayer,
@@ -99,27 +101,66 @@ describe('a premade team', () => {
     }
   });
 
-  it('limits teams and invitations per player, also over several teams', () => {
+  it('limits teams per player', () => {
     let meta = enrolled('a');
     for (let n = 0; n < MAX_TEAMS_MADE; n++) meta = ok(leaveTeam(ok(createTeam(meta, 'a', `t${n}`, 1)), 'a'));
     expect(refusal(createTeam(meta, 'a', 'again', 1))).toBe('tooManyTeams');
     expect(allTeams(meta)).toEqual([]);
-
-    let spam = ok(createTeam(enrolled('a'), 'a', 'Spam', 1));
-    for (let n = 0; n < MAX_INVITATIONS; n++) {
-      spam = ok(invite(spam, 'a', `x${n}`, 2, 1));
-      if (n === 4) spam = ok(createTeam(ok(leaveTeam(spam, 'a')), 'a', 'Spam 2', 1));
-    }
-    expect(refusal(invite(spam, 'a', 'one more', 2, 1))).toBe('tooManyInvitations');
   });
 
-  it('tells a player of an invitation once per inviter, and of a few at all', () => {
-    const first = ok(createTeam(enrolled('a'), 'a', 'A', 1));
-    const invited = invite(first, 'a', 'x', 2, 1);
-    expect(invited).toMatchObject({ ok: true, tell: true });
-    const again = ok(createTeam(ok(leaveTeam(ok(invited), 'a')), 'a', 'B', 1));
-    expect(invite(again, 'a', 'x', 2, 1)).toMatchObject({ ok: true, tell: false });
+  it('has as many open invitations as places, and another one when one is answered or taken back', () => {
+    let meta = ok(createTeam(enrolled('a'), 'a', 'A', 1));
+    meta = ok(invite(ok(invite(meta, 'a', 'x', 2, 1)), 'a', 'y', 2, 1));
+    expect(refusal(invite(meta, 'a', 'z', 2, 1))).toBe('tooManyInvitations');
+    expect(ok(invite(ok(declineInvite(meta, 'x', 'p1')), 'a', 'z', 2, 1))).toBeDefined();
+    const revoked = ok(revokeInvite(meta, 'a', 'y'));
+    expect(refusal(acceptInvite(revoked, 'y', 'p1', RULES, 1))).toBe('notInvited');
+    expect(refusal(revokeInvite(revoked, 'a', 'y'))).toBe('notInvited');
+    expect(ok(invite(revoked, 'a', 'z', 2, 1))).toBeDefined();
+  });
 
+  it('only the captain takes an invitation back, also one that the captain before sent', () => {
+    let meta = ok(createTeam(enrolled('a', 'b', 'c'), 'a', 'A', 1));
+    meta = ok(acceptInvite(ok(invite(meta, 'a', 'b', 3, 1)), 'b', 'p1', { ...RULES, teamSize: 3 }, 1));
+    meta = ok(invite(meta, 'a', 'x', 3, 1));
+    expect(refusal(revokeInvite(meta, 'b', 'x'))).toBe('notCaptain');
+    expect(refusal(revokeInvite(meta, 'c', 'x'))).toBe('noTeam');
+    expect(refusal(revokeInvite(meta, 'a', '__proto__'))).toBe('notInvited');
+    meta = ok(leaveTeam(meta, 'a'));
+    expect(allTeams(ok(revokeInvite(meta, 'b', 'x')))[0].invites).toEqual({});
+  });
+
+  it('nobody is asked again and again, nor does one captain write to the whole server', () => {
+    let meta = ok(createTeam(enrolled('a'), 'a', 'A', 1));
+    for (let n = 0; n < MAX_INVITES_TO_ONE; n++) {
+      const result = invite(meta, 'a', 'x', 2, 1);
+      expect(result).toMatchObject({ ok: true, tell: true });
+      meta = ok(n % 2 ? declineInvite(ok(result), 'x', 'p1') : revokeInvite(ok(result), 'a', 'x'));
+    }
+    expect(refusal(invite(meta, 'a', 'x', 2, 1))).toBe('tooOften');
+    // Another team is no way around it.
+    meta = ok(createTeam(ok(leaveTeam(meta, 'a')), 'a', 'B', 1));
+    expect(refusal(invite(meta, 'a', 'x', 2, 1))).toBe('tooOften');
+    let told = MAX_INVITES_TO_ONE;
+    for (let n = 0; n < 40; n++) {
+      const result = invite(meta, 'a', `y${n}`, 2, 1);
+      if (result.tell) told++;
+      meta = ok(revokeInvite(ok(result), 'a', `y${n}`));
+    }
+    expect(told).toBe(MAX_DMS_FOR_ONE);
+  });
+
+  it('what an older bot stored counts as one invitation, a declined one, too', () => {
+    const meta = ok(createTeam(enrolled('a'), 'a', 'A', 1));
+    const old = {
+      ...meta,
+      premade: { ...meta.premade!, records: { a: { made: 1, sent: 2, invited: { x: 'declined', y: 'sent' } } } },
+    } as ServiceMeta;
+    const again = ok(invite(old, 'a', 'x', 2, 1));
+    expect(again.premade?.records.a).toEqual({ made: 1, sent: 3, invited: { x: 2, y: 'sent' } });
+  });
+
+  it('tells a player of a few invitations at all, whoever they are from', () => {
     let meta = enrolled(...Array.from({ length: 8 }, (_, n) => `s${n}`));
     const told: unknown[] = [];
     for (let n = 0; n < 8; n++) {
@@ -130,11 +171,12 @@ describe('a premade team', () => {
     expect(told.filter(Boolean)).toHaveLength(MAX_INVITE_DMS);
   });
 
-  it('takes a no for good', () => {
+  it('a no can be asked about again', () => {
     const invited = ok(invite(ok(createTeam(enrolled('a'), 'a', 'A', 1)), 'a', 'x', 2, 1));
     const declined = ok(declineInvite(invited, 'x', 'p1'));
-    expect(refusal(invite(declined, 'a', 'x', 2, 1))).toBe('declined');
     expect(refusal(acceptInvite(declined, 'x', 'p1', RULES, 1))).toBe('notInvited');
+    const again = ok(invite(declined, 'a', 'x', 2, 1));
+    expect(allTeams(ok(acceptInvite(again, 'x', 'p1', RULES, 1)))).toHaveLength(1);
   });
 
   it('is only joined by who is invited, while there is room in it and in the tournament', () => {
