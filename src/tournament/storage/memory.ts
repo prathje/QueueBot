@@ -18,9 +18,19 @@
  */
 import type { TournamentEvent } from '../types';
 import { toJson } from './json';
-import { checkedBatch, checkedCache, limitOf, newestFirst, newRecord, oldestFirst, requireCount } from './shared';
+import {
+  checkedBatch,
+  checkedCache,
+  checkedGamemodeData,
+  limitOf,
+  newestFirst,
+  newRecord,
+  oldestFirst,
+  requireCount,
+} from './shared';
 import type {
   AppendCache,
+  GamemodeData,
   ListFilter,
   LoadedTournament,
   NewTournament,
@@ -51,6 +61,8 @@ export class InMemoryTournamentData {
   readonly tournaments = new Map<string, StoredTournament>();
   /** Last weekly number handed out, per gamemode. */
   readonly weeklyNumbers = new Map<string, number>();
+  /** Per gamemode: JSON of its GamemodeData, and the version. */
+  readonly gamemodes = new Map<string, { data: string; version: number }>();
 }
 
 export class InMemoryTournamentStore implements TournamentStore {
@@ -252,6 +264,29 @@ export class InMemoryTournamentStore implements TournamentStore {
       const next = (this.data.weeklyNumbers.get(gamemodeId) ?? 0) + 1;
       if (options.consume) this.data.weeklyNumbers.set(gamemodeId, next);
       return next;
+    });
+  }
+
+  async loadGamemodeData(gamemodeId: string): Promise<{ data: GamemodeData; version: number } | null> {
+    return this.run('loadGamemodeData', () => {
+      const stored = this.data.gamemodes.get(gamemodeId);
+      return stored ? { data: JSON.parse(stored.data) as GamemodeData, version: stored.version } : null;
+    });
+  }
+
+  async saveGamemodeData(
+    gamemodeId: string,
+    expectedVersion: number,
+    data: GamemodeData,
+  ): Promise<StoreResult<{ version: number }>> {
+    const copy = checkedGamemodeData(expectedVersion, data);
+    return this.run('saveGamemodeData', () => {
+      const actual = this.data.gamemodes.get(gamemodeId)?.version ?? 0;
+      if (actual !== expectedVersion) {
+        return { ok: false, error: { code: 'conflict', what: 'gamemode', expected: expectedVersion, actual } };
+      }
+      this.data.gamemodes.set(gamemodeId, { data: JSON.stringify(copy), version: actual + 1 });
+      return { ok: true, value: { version: actual + 1 } };
     });
   }
 

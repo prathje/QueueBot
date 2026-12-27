@@ -16,6 +16,8 @@
  *  - Uniqueness of id, active slug and weekly number: unique (partial) indexes; an E11000 becomes `duplicate`.
  *    `init()` must have built the indexes, the guarantees rest on them.
  *  - Counter: one findOneAndUpdate with `$inc` and upsert on the counter document's `_id`.
+ *  - Gamemode data: one updateOne on one document, filtered on `version` with `$inc: { version: 1 }`; the first save
+ *    inserts the document, and the unique `_id` lets only one of several inserts through.
  *  - Read-your-writes: reads and writes go to the same (primary) node with the driver's default write concern
  *    (acknowledged). A read preference of `secondary` would break it; do not set one.
  *
@@ -29,10 +31,11 @@
 import type { Model } from 'mongoose';
 import type { TournamentConfig, TournamentEvent } from '../types';
 import { isPlainObject, toJson } from './json';
-import { TournamentCounterModel, TournamentModel } from './mongo_models';
-import { checkedBatch, checkedCache, limitOf, newRecord, requireCount } from './shared';
+import { TournamentCounterModel, TournamentGamemodeModel, TournamentModel } from './mongo_models';
+import { checkedBatch, checkedCache, checkedGamemodeData, limitOf, newRecord, requireCount } from './shared';
 import type {
   AppendCache,
+  GamemodeData,
   ListFilter,
   LoadedTournament,
   NewTournament,
@@ -50,6 +53,7 @@ type Doc = Record<string, unknown>;
 export interface MongoTournamentModels {
   Tournament: AnyModel;
   Counter: AnyModel;
+  Gamemode: AnyModel;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -130,11 +134,19 @@ const counterKey = (gamemodeId: string): string => `weekly:${gamemodeId}`;
 export class MongoTournamentStore implements TournamentStore {
   private readonly Tournament: AnyModel;
   private readonly Counter: AnyModel;
+  private readonly Gamemode: AnyModel;
 
   /** The models are injectable for tests; production uses the real ones on the default mongoose connection. */
-  constructor(models: MongoTournamentModels = { Tournament: TournamentModel, Counter: TournamentCounterModel }) {
+  constructor(
+    models: MongoTournamentModels = {
+      Tournament: TournamentModel,
+      Counter: TournamentCounterModel,
+      Gamemode: TournamentGamemodeModel,
+    },
+  ) {
     this.Tournament = models.Tournament;
     this.Counter = models.Counter;
+    this.Gamemode = models.Gamemode;
   }
 
   /**
@@ -145,6 +157,7 @@ export class MongoTournamentStore implements TournamentStore {
   async init(): Promise<void> {
     await this.Tournament.createIndexes();
     await this.Counter.createIndexes();
+    await this.Gamemode.createIndexes();
   }
 
   async create(tournament: NewTournament): Promise<StoreResult<TournamentRecord>> {
@@ -302,6 +315,39 @@ export class MongoTournamentStore implements TournamentStore {
         if (!isDuplicateKey(error) || attempt >= 5) throw error;
       }
     }
+  }
+
+  async loadGamemodeData(gamemodeId: string): Promise<{ data: GamemodeData; version: number } | null> {
+    const doc = (await this.Gamemode.findOne({ _id: gamemodeId }).lean()) as Doc | null;
+    if (!doc) return null;
+    return { data: decode<GamemodeData>(doc.data, `gamemode ${gamemodeId}`), version: doc.version as number };
+  }
+
+  async saveGamemodeData(
+    gamemodeId: string,
+    expectedVersion: number,
+    data: GamemodeData,
+  ): Promise<StoreResult<{ version: number }>> {
+    const copy = encode(checkedGamemodeData(expectedVersion, data));
+    if (expectedVersion === 0) {
+      try {
+        await this.Gamemode.create({ _id: gamemodeId, version: 1, data: copy });
+        return { ok: true, value: { version: 1 } };
+      } catch (error) {
+        if (!isDuplicateKey(error)) throw error;
+      }
+    } else {
+      const result = await this.Gamemode.updateOne(
+        { _id: gamemodeId, version: expectedVersion },
+        { $set: { data: copy }, $inc: { version: 1 } },
+      );
+      if (result.matchedCount === 1) return { ok: true, value: { version: expectedVersion + 1 } };
+    }
+    const current = (await this.Gamemode.findOne({ _id: gamemodeId }).lean()) as { version: number } | null;
+    return {
+      ok: false,
+      error: { code: 'conflict', what: 'gamemode', expected: expectedVersion, actual: current?.version ?? 0 },
+    };
   }
 
   async listRecent(gamemodeId: string, limit: number): Promise<TournamentRecord[]> {

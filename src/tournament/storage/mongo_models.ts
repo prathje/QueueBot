@@ -23,7 +23,8 @@
  * event. Even the absurd case leaves a factor of five, so one document is enough. If that ever changes, the log
  * moves to its own collection behind the same interface (and needs a transaction or a commit marker then).
  *
- * And one document per counter in `tournament_counters`: { _id: 'weekly:<gamemodeId>', value }.
+ * And one document per counter in `tournament_counters`: { _id: 'weekly:<gamemodeId>', value }, and one per gamemode in
+ * `tournament_gamemodes`: { _id: <gamemodeId>, version, data }.
  */
 import { Model, Schema, model, models } from 'mongoose';
 
@@ -74,9 +75,21 @@ const TournamentCounterSchema = new Schema(
   { collection: 'tournament_counters', strict: true, versionKey: false },
 );
 
+const TournamentGamemodeSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    version: { type: Number, required: true },
+    data: { type: Schema.Types.Mixed, required: true },
+  },
+  { collection: 'tournament_gamemodes', strict: true, minimize: false, versionKey: false },
+);
+
 // `models.X ??`: the file may be loaded twice (ts-node and jest module registries), a model only defined once.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const TournamentModel: Model<any> = models.Tournament ?? model('Tournament', TournamentSchema);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export const TournamentCounterModel: Model<any> =
   models.TournamentCounter ?? model('TournamentCounter', TournamentCounterSchema);
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export const TournamentGamemodeModel: Model<any> =
+  models.TournamentGamemode ?? model('TournamentGamemode', TournamentGamemodeSchema);

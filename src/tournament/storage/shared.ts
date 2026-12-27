@@ -1,7 +1,7 @@
 /** Input checks and orderings every TournamentStore implementation shares, so they behave the same. */
 import type { TournamentEvent } from '../types';
 import { toJson } from './json';
-import type { AppendCache, NewTournament, StoreError, TournamentRecord, TournamentStatus } from './types';
+import type { AppendCache, GamemodeData, NewTournament, StoreError, TournamentRecord, TournamentStatus } from './types';
 
 export const STATUSES: readonly TournamentStatus[] = ['active', 'completed', 'cancelled'];
 export const KINDS = ['weekly', 'manual'] as const;
@@ -85,6 +85,13 @@ export function checkedBatch(events: readonly TournamentEvent[]): {
     ids,
     error: repeated === undefined ? null : { code: 'duplicate', field: 'eventId', value: repeated },
   };
+}
+
+/** A deep copy of what saveGamemodeData was given. */
+export function checkedGamemodeData(expectedVersion: number, data: GamemodeData): GamemodeData {
+  requireCount(expectedVersion, 'expectedVersion');
+  if (data === null || typeof data !== 'object' || Array.isArray(data)) throw new TypeError('data must be an object');
+  return toJson(data, 'data');
 }
 
 const byId = (a: TournamentRecord, b: TournamentRecord): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);

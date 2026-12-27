@@ -870,6 +870,56 @@ export function runStorageContract(name: string, open: () => Promise<StoreHarnes
       });
     });
 
+    describe('gamemode data', () => {
+      it('is null at first, then replaced as a whole under its version', async () => {
+        expect(await store.loadGamemodeData('gctf')).toBeNull();
+        expect(await store.saveGamemodeData('gctf', 1, { v: 1 })).toEqual({
+          ok: false,
+          error: { code: 'conflict', what: 'gamemode', expected: 1, actual: 0 },
+        });
+        expect(await store.saveGamemodeData('gctf', 0, { v: 1, a: 1 })).toEqual({ ok: true, value: { version: 1 } });
+        expect(await store.saveGamemodeData('gctf', 1, { v: 1, b: 2 })).toEqual({ ok: true, value: { version: 2 } });
+        for (const stale of [0, 1, 3]) {
+          expect(await store.saveGamemodeData('gctf', stale, { v: 1 })).toEqual({
+            ok: false,
+            error: { code: 'conflict', what: 'gamemode', expected: stale, actual: 2 },
+          });
+        }
+        expect(await store.loadGamemodeData('gctf')).toEqual({ data: { v: 1, b: 2 }, version: 2 });
+        expect(await store.loadGamemodeData('ictf')).toBeNull();
+        expect(await (await harness.restart()).loadGamemodeData('gctf')).toEqual({
+          data: { v: 1, b: 2 },
+          version: 2,
+        });
+        expect(await store.nextWeeklyNumber('gctf', { consume: false })).toBe(1);
+      });
+
+      it('lets exactly one of several concurrent saves through, also the first ones', async () => {
+        for (const expected of [0, 1]) {
+          const results = await Promise.all(
+            Array.from({ length: 10 }, (_, index) => store.saveGamemodeData('gctf', expected, { index })),
+          );
+          expect(results.filter((result) => result.ok)).toHaveLength(1);
+          const winner = results.findIndex((result) => result.ok);
+          expect(await store.loadGamemodeData('gctf')).toEqual({ data: { index: winner }, version: expected + 1 });
+        }
+      });
+
+      it('keeps any JSON as it is, takes nothing else, and shares nothing with the caller', async () => {
+        const input = copyOf(AWKWARD_JSON) as Record<string, unknown>;
+        const saving = store.saveGamemodeData('gctf', 0, input);
+        input.v = 'changed';
+        await saving;
+        const loaded = (await store.loadGamemodeData('gctf'))!;
+        expect(loaded.data).toEqual(AWKWARD_JSON);
+        loaded.data.v = 'changed';
+        expect((await store.loadGamemodeData('gctf'))!.data).toEqual(AWKWARD_JSON);
+        await expect(store.saveGamemodeData('gctf', 1, { at: new Date(0) })).rejects.toThrow('not plain JSON');
+        await expect(store.saveGamemodeData('gctf', 1, [] as never)).rejects.toThrow(TypeError);
+        await expect(store.saveGamemodeData('gctf', -1, {})).rejects.toThrow(TypeError);
+      });
+    });
+
     describe('isolation', () => {
       it('is not affected by the caller changing what it passed in, even before the call has finished', async () => {
         const input = makeTournament({ meta: { v: 1, list: [1, 2], inner: { a: 1 } } });

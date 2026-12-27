@@ -12,7 +12,11 @@ import {
   MongoTournamentStore,
   unescapeKey,
 } from '../../src/tournament/storage/mongo';
-import { TournamentCounterModel, TournamentModel } from '../../src/tournament/storage/mongo_models';
+import {
+  TournamentCounterModel,
+  TournamentGamemodeModel,
+  TournamentModel,
+} from '../../src/tournament/storage/mongo_models';
 import { T0 } from './helpers';
 import { AWKWARD_JSON, makeEvent, makeTournament, playThroughStore, runStorageContract } from './storage_contract';
 import { FakeMongo, fakeModel } from './storage_fake_mongoose';
@@ -20,6 +24,7 @@ import { FakeMongo, fakeModel } from './storage_fake_mongoose';
 const modelsOn = (db: FakeMongo): MongoTournamentModels => ({
   Tournament: fakeModel(TournamentModel, db),
   Counter: fakeModel(TournamentCounterModel, db),
+  Gamemode: fakeModel(TournamentGamemodeModel, db),
 });
 
 async function openStore(db: FakeMongo = new FakeMongo()): Promise<{ db: FakeMongo; store: MongoTournamentStore }> {

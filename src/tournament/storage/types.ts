@@ -9,7 +9,8 @@
  *   - `meta`: what the Discord layer needs across restarts (channel and message ids, deadlines, polls,
  *     enrolment, ...). Opaque to the store and to the core, versioned by the caller (`meta.v`), changed as a whole
  *     under its own optimistic counter (`metaVersion`), independent of the log.
- * Plus one counter per gamemode for the running number of the weekly tournaments.
+ * Plus, per gamemode, one counter for the running number of the weekly tournaments and one `GamemodeData` object: what
+ * the Discord layer has to know between two tournaments (the time poll, who got into the council by an election).
  *
  * Only plain JSON crosses this boundary (see json.ts): ids are strings, times are epoch milliseconds, there are no
  * Dates and no database types. The store never reads a clock and never interprets config, events or meta, with one
@@ -42,6 +43,9 @@
  *     the caller's own copy: mutating either never changes stored data.
  *  9. Fidelity. JSON in, the same JSON out: nested arrays, empty arrays and objects, nulls, unicode, any key,
  *     strings that look like dates and numbers that look like timestamps come back exactly as stored.
+ * 10. Gamemode data. `saveGamemodeData` replaces the data of a gamemode only if its version is still the expected one
+ *     (0: nothing was ever stored) and then increments it by one; of concurrent saves with the same expected version
+ *     exactly one succeeds. It touches neither the tournaments nor the counter.
  *
  * Expected outcomes (not found, duplicate, conflict) are returned as typed results. Anything else (database down,
  * data that is not JSON) rejects the promise; after a rejected write the caller must `load` to learn whether it
@@ -56,6 +60,9 @@ export type TournamentStatus = 'active' | 'completed' | 'cancelled';
 
 /** Opaque service-level data. By convention it carries its own layout version in `v`. */
 export type TournamentMeta = { [key: string]: unknown };
+
+/** Opaque service-level data of a gamemode that outlives its tournaments. Carries its layout version in `v`, too. */
+export type GamemodeData = { [key: string]: unknown };
 
 /** What `create` takes. */
 export interface NewTournament {
@@ -117,7 +124,7 @@ export type StoreError =
   /** Something that must be unique already exists. `value` is the clashing id, slug, number or event id. */
   | { code: 'duplicate'; field: 'id' | 'slug' | 'number' | 'eventId'; value: string | number }
   /** Somebody else wrote first. `actual` is the stored log length or meta version: load and retry. */
-  | { code: 'conflict'; what: 'events' | 'meta'; expected: number; actual: number };
+  | { code: 'conflict'; what: 'events' | 'meta' | 'gamemode'; expected: number; actual: number };
 
 export type StoreResult<T> = { ok: true; value: T } | { ok: false; error: StoreError };
 
@@ -171,6 +178,16 @@ export interface TournamentStore {
    * only a preview that a concurrent caller may take.
    */
   nextWeeklyNumber(gamemodeId: string, options: { consume: boolean }): Promise<number>;
+
+  /** The data of a gamemode and its version (from 1), or null when none was ever stored. */
+  loadGamemodeData(gamemodeId: string): Promise<{ data: GamemodeData; version: number } | null>;
+
+  /** Replaces the data of a gamemode as a whole, see guarantee 10. `expectedVersion` 0: there is none yet. */
+  saveGamemodeData(
+    gamemodeId: string,
+    expectedVersion: number,
+    data: GamemodeData,
+  ): Promise<StoreResult<{ version: number }>>;
 
   /** Tournaments of a gamemode in any status, newest first (createdAt, then id), at most `limit`. */
   listRecent(gamemodeId: string, limit: number): Promise<TournamentRecord[]>;

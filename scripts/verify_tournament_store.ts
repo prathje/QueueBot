@@ -19,7 +19,7 @@
  */
 import mongoose, { Connection } from 'mongoose';
 import { MongoTournamentStore } from '../src/tournament/storage/mongo';
-import { TournamentCounterModel, TournamentModel } from '../src/tournament/storage/mongo_models';
+import { TournamentCounterModel, TournamentGamemodeModel, TournamentModel } from '../src/tournament/storage/mongo_models';
 import { T0 } from '../tests/tournament/helpers';
 import {
   AWKWARD_JSON,
@@ -48,6 +48,7 @@ if (!uri) {
     const store = new MongoTournamentStore({
       Tournament: connection.model('Tournament', TournamentModel.schema),
       Counter: connection.model('TournamentCounter', TournamentCounterModel.schema),
+      Gamemode: connection.model('TournamentGamemode', TournamentGamemodeModel.schema),
     });
     await store.init();
     return store;
@@ -60,6 +61,7 @@ if (!uri) {
     const store = connections.length > 0 ? null : await connect();
     await raw('tournaments').deleteMany({});
     await raw('tournament_counters').deleteMany({});
+    await raw('tournament_gamemodes').deleteMany({});
     while (connections.length > 1) await connections.pop()!.close();
     return store ?? new MongoTournamentStore(modelsOf(connections[0]));
   };
@@ -67,6 +69,7 @@ if (!uri) {
   const modelsOf = (connection: Connection) => ({
     Tournament: connection.models.Tournament,
     Counter: connection.models.TournamentCounter,
+    Gamemode: connection.models.TournamentGamemode,
   });
 
   afterAll(async () => {
