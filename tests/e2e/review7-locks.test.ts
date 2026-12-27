@@ -114,8 +114,8 @@ describe('slash commands', () => {
     await createTournament(world, { name: 'Test Cup', team_size: 1 });
     const admin = world.admin();
     const [user] = crowd(world, 1);
-    const { commands } = jest.requireActual('../../src/commands') as typeof import('../../src/commands');
-    const definitions = commands.map((command) => command.toJSON() as any);
+    // As they are deployed.
+    const definitions = world.discord.commands as any[];
     expect(definitions.length).toBeGreaterThan(15);
     const values = (options: any[] = []): Record<string, unknown> =>
       Object.fromEntries(

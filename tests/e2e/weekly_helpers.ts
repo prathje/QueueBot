@@ -17,7 +17,10 @@ export const weeklyGamemodes = (
 ): GamemodeConfig[] =>
   TEST_GAMEMODES.map((gamemode) =>
     gamemode.id === 'duel'
-      ? { ...gamemode, tournament: { shortName: 'Duel', ...tournament, weekly: { enabled: true, ...weekly } } }
+      ? {
+          ...gamemode,
+          tournament: { enabled: true, shortName: 'Duel', ...tournament, weekly: { enabled: true, ...weekly } },
+        }
       : gamemode,
   );
 
