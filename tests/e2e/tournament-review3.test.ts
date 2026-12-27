@@ -8,9 +8,11 @@ import {
   confirmMenu,
   consoleOf,
   decide,
+  expectRatingsFollowLog,
   lastPost,
   openMenu,
   postWith,
+  ratingRows,
   stateOf,
   undo,
 } from './council_helpers';
@@ -73,30 +75,8 @@ async function byId(id: string): Promise<InteractionResult> {
   if (!done.content.startsWith('✅')) throw new Error(done.content);
   return done;
 }
-const rows = (): string[] =>
-  world
-    .ratings()
-    .map((r) => `${r.player} ${r.matchId} ${r.after.mu} ${r.after.sigma}`)
-    .sort();
-/** MatchResults that count, against what the log says, and the ratings against a full computation. */
-async function expectConsistent(stored = lastTournament(world)) {
-  await world.settle();
-  const state = coreState(stored);
-  const logged = Object.values(state.encounters)
-    .flatMap((e) =>
-      e.games.filter((g) => g.matchId && g.result).map((g) => `${g.matchId}:${g.result!.winner === 'A' ? 1 : 2}`),
-    )
-    .sort();
-  const counted = world
-    .results({ tournamentId: stored.record.id })
-    .filter((r) => r.acceptance === 'accepted')
-    .map((r) => `${r.matchId}:${r.winningTeam}`)
-    .sort();
-  expect(counted).toEqual(logged);
-  const now = rows();
-  await world.drive((world.bot as any).gamemodes.get('duel').recomputeRatings());
-  expect(now).toEqual(rows());
-}
+const rows = (): string[] => ratingRows(world);
+const expectConsistent = (stored = lastTournament(world)): Promise<void> => expectRatingsFollowLog(world, stored);
 const flip = (w: string) => (w === 'A' ? 'B' : 'A');
 
 afterEach(() => world.dispose());
@@ -470,4 +450,57 @@ it('gap: Swiss, an override changes a pairing that is still to come', async () =
   const upTo = events.slice(0, third);
   expect(actual.type === 'roundPaired' && actual.encounters.map((x) => [x.teamA, x.teamB])).toEqual(pairs(upTo));
   expect(pairs(upTo.filter((e) => e.type !== 'gameOverridden'))).not.toEqual(pairs(upTo));
+});
+
+describe('what the bot records by itself can be undone like any decision', () => {
+  it('a no-show, when the council decides about late players', async () => {
+    const [duel, ...rest] = TEST_GAMEMODES;
+    const waits = { ...duel, tournament: { settings: { base: { extra: { onReadyTimeout: 'council' as const } } } } };
+    await begin(8, UNRATED, [waits, ...rest]);
+    const [match, other] = liveMatches(world);
+    await readyMatch(world, other);
+    const late = match.red;
+    for (const player of match.blue) await player.clickIn(match.channel, 'Ready Up!');
+    await world.advance(6 * MINUTE);
+    expect(
+      stateOf(world)
+        .noShows.map((noShow) => noShow.playerId)
+        .sort(),
+    ).toEqual(late.map((player) => player.id).sort());
+    // One decision for both of them.
+    await undo(world, deputy, postWith(world, `<#${match.channel.id}>`));
+    expect(stateOf(world).noShows).toEqual([]);
+    // Taken back stays taken back: no later tick records it again.
+    await world.advance(5 * TICK_MS);
+    expect(stateOf(world).noShows).toEqual([]);
+    expect(match.doc().state).toBe('ready_up');
+  });
+
+  it('results found after a crash: each is a decision of its own', async () => {
+    await begin(8, {});
+    const [first, second] = liveMatches(world);
+    for (const match of [first, second]) await readyMatch(world, match);
+    world.tournamentStore.pause('appendEvents');
+    for (const match of [first, second]) {
+      void world
+        .admin()
+        .trySlash('match_force_result', {
+          in: councilChannel(world),
+          options: { match: match.id.slice(0, 8), team: 'red', reason: 'agreed' },
+        })
+        .catch(() => undefined);
+      await world.settle();
+    }
+    expect(world.results().length).toBe(2);
+    await world.restartBot({ kill: true });
+    await world.advance(2 * TICK_MS);
+    const resultOf = (encounterId: string) => stateOf(world).encounters[encounterId].games[0]?.result?.winner;
+    expect([first, second].map((match) => resultOf(match.encounterId))).toEqual(['A', 'A']);
+    const event = stateOf(world).events.find(
+      (candidate) => candidate.type === 'gameReported' && candidate.encounterId === first.encounterId,
+    )!;
+    await byId(event.id);
+    expect([first, second].map((match) => resultOf(match.encounterId))).toEqual([undefined, 'A']);
+    await expectConsistent();
+  });
 });

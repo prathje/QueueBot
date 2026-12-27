@@ -3,7 +3,7 @@ import { PermissionFlagsBits } from 'discord.js';
 import type { TournamentState } from '../../src/tournament/types';
 import { EmulatedMessage, InteractionResult, ScriptedPlayer, World } from '../emulator';
 import { MESSAGE_UPDATE_MS } from './helpers';
-import { coreState, councilChannel, lastTournament } from './tournament_helpers';
+import { coreState, councilChannel, lastTournament, StoredTournament } from './tournament_helpers';
 
 /** Gives somebody the council channel, as an administrator does in Discord. */
 export function appoint(world: World, name: string, gamemodeId = 'duel'): ScriptedPlayer {
@@ -111,4 +111,36 @@ export const stateOf = (world: World): TournamentState => coreState(lastTourname
 export function comparable(state: TournamentState): unknown {
   const { events: _events, reverted: _reverted, skipped: _skipped, ...rest } = state;
   return JSON.parse(JSON.stringify(rest));
+}
+
+/** Every rating as it is stored, one line each. */
+export const ratingRows = (world: World): string[] =>
+  world
+    .ratings()
+    .map((row) => `${row.player} ${row.matchId} ${row.before.mu} ${row.after.mu} ${row.after.sigma}`)
+    .sort();
+
+/** The results of its matches that the log of a tournament accepts, "<match>:<winning team>". */
+export const loggedResults = (stored: StoredTournament): string[] =>
+  Object.values(coreState(stored).encounters)
+    .flatMap((encounter) => encounter.games)
+    .filter((game) => game.matchId && game.result)
+    .map((game) => `${game.matchId}:${game.result!.winner === 'A' ? 1 : 2}`)
+    .sort();
+
+/**
+ * The stored results that count are exactly those of the log, and the ratings are those of a computation from scratch.
+ * Without the first a recomputation from wrong results would agree with ratings that are just as wrong.
+ */
+export async function expectRatingsFollowLog(world: World, stored = lastTournament(world)): Promise<void> {
+  await world.settle();
+  const results = world.results({ tournamentId: stored.record.id }).filter((row) => row.acceptance === 'accepted');
+  expect(results.map((row) => `${row.matchId}:${row.winningTeam}`).sort()).toEqual(loggedResults(stored));
+  const rated = new Set(results.filter((row) => row.rated !== false).map((row) => row.matchId));
+  const now = ratingRows(world);
+  for (const { matchId } of results) {
+    expect(`${matchId} ${now.some((row) => row.includes(` ${matchId} `))}`).toBe(`${matchId} ${rated.has(matchId)}`);
+  }
+  await world.drive((world.bot as any).gamemodes.get('duel').recomputeRatings());
+  expect(ratingRows(world)).toEqual(now);
 }

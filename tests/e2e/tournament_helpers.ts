@@ -334,6 +334,10 @@ export async function playToEnd(
       await playMatch(world, match, pick(match));
       played++;
     }
+    if (played > 500) {
+      const stuck = matches.map((match) => `${match.encounterId}: ${match.doc().state}`).join(', ');
+      throw new Error(`The matches do not end: ${stuck}`);
+    }
     await world.advance(CLOSE_MS + MESSAGE_UPDATE_MS);
   }
   throw new Error('The tournament does not end');

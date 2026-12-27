@@ -11,13 +11,15 @@ import {
   consoleOf,
   decide,
   dismiss,
+  expectRatingsFollowLog,
   lastPost,
   openMenu,
   postWith,
+  ratingRows,
   stateOf,
   undo,
 } from './council_helpers';
-import { MESSAGE_UPDATE_MS } from './helpers';
+import { MESSAGE_UPDATE_MS, startMatch, vote } from './helpers';
 import {
   activeTournament,
   checkIn,
@@ -73,18 +75,8 @@ async function playRound(winner: 'red' | 'blue' = 'red'): Promise<void> {
   }
 }
 
-/** All ratings of the gamemode, and what a computation from scratch makes of the stored results. */
-const ratings = (): unknown[] =>
-  world
-    .ratings()
-    .map((row) => `${row.player} ${row.matchId} ${row.before.mu} ${row.after.mu} ${row.after.sigma}`)
-    .sort();
-async function expectRatingsFromScratch(): Promise<void> {
-  await world.settle();
-  const now = ratings();
-  await world.drive((world.bot as any).gamemodes.get('duel').recomputeRatings());
-  expect(ratings()).toEqual(now);
-}
+const ratings = (): string[] => ratingRows(world);
+const expectRatingsFromScratch = (): Promise<void> => expectRatingsFollowLog(world);
 
 afterEach(() => world.dispose());
 
@@ -217,9 +209,15 @@ describe('results', () => {
 
   it('an override in an unrated tournament leaves the ratings alone', async () => {
     await begin(8);
+    // A match of the queue before: there are ratings that could change.
+    const others = ['q1', 'q2', 'q3', 'q4'];
+    const queued = await startMatch(world, 'duel-2v2', others);
+    await vote(queued, queued.players, 'Red Wins');
+    await world.advance(CLOSE_MS);
     const [first] = liveMatches(world);
     await playRound();
     const rated = ratings();
+    expect(rated).toHaveLength(4);
     await decide(world, judge, 'Matches & results', ['R1 M1', 'over:1:B']);
     expect(world.results({ matchId: first.id })[0]).toMatchObject({ winningTeam: 2, rated: false });
     expect(ratings()).toEqual(rated);
