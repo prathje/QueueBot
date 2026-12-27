@@ -209,6 +209,8 @@ export interface ServiceMetaV1 extends Roster {
    * that works on the record alone (settingsLevelsOf). Absent until something was changed.
    */
   settings?: SettingsOverrides;
+  /** What the council had decided about who may vote when it was created, see eligibility.ts. */
+  voteRule?: number | null;
   /** See CouncilMeta. */
   council?: CouncilMeta;
   /** The premade teams, see teams.ts. Absent until somebody makes one. */

@@ -102,7 +102,14 @@ export const votedDm = (name: string, startAt: number, channelId: string): strin
   `signed up. Check-in opens shortly before the start. If you cannot play, press **Withdraw** in <#${channelId}>.`;
 
 /** The poll in the council channel: how it stands. Closing it early is for administrators, see closePanel. */
-export function renderPollConsole(poll: Poll, mode: string, now: number, minMatches: number): StatusPayload {
+export function renderPollConsole(
+  poll: Poll,
+  mode: string,
+  now: number,
+  minMatches: number,
+  /** The rule for what opens from now on. */
+  next = minMatches,
+): StatusPayload {
   const open = poll.state === 'open' && now < poll.closesAt;
   const embed = new EmbedBuilder()
     .setTitle(`🗳️ ${mode} Weekly: time poll`.slice(0, 256))
@@ -110,7 +117,8 @@ export function renderPollConsole(poll: Poll, mode: string, now: number, minMatc
       open
         ? `Open until ${discordTimeWithRelative(poll.closesAt)}. ${plural(countVoters(poll), 'player')} voted, ` +
             `${playersNeeded(poll)} are needed at one time. An administrator can close it early with ` +
-            `\`/tournament_close_poll\`.\nWho may vote and contribute: **${ELIGIBILITY_TEXT.rule(minMatches)}**.`
+            `\`/tournament_close_poll\`.\nWho may vote and contribute: **${ELIGIBILITY_TEXT.rule(minMatches)}**.` +
+            (next === minMatches ? '' : ` In what opens from now on: **${ELIGIBILITY_TEXT.rule(next)}**.`)
         : poll.state === 'open'
           ? `Closed. The time is decided ${discordTimeWithRelative(poll.decidesAt)}` +
             `${poll.waitingFor ? ', or when the current tournament is over' : ''}.`

@@ -18,7 +18,7 @@ import type { TournamentRecord } from '../storage/types';
 import { inlineName } from '../format';
 import { NOT_COUNCIL, Panel } from './council';
 import { CycleData, emptyCycle, parseCycle, Poll, PollAction, pollIsDone, withPoll } from './cycle_data';
-import { Eligibility, ELIGIBILITY_TEXT, minimumOf } from './eligibility';
+import { councilRule, Eligibility, ELIGIBILITY_TEXT, minimumFor, minimumOf, Opened } from './eligibility';
 import { buttonId } from './ids';
 import type { ServiceMeta } from './meta';
 import { customIdsOf, OwnPosts } from './own_posts';
@@ -121,9 +121,13 @@ export class WeeklyCycle {
     return this.data.poll?.id === id || this.data.past.includes(id);
   }
 
-  /** The rated queue matches whoever votes needs, as last read. */
-  minimum(): number {
-    return minimumOf(this.data, this.host.gamemode);
+  /** The rated queue matches whoever votes needs where the voting opened then, by the data as last read. */
+  minimumFor(opened: Opened): number {
+    return minimumFor(this.data, this.host.gamemode, opened);
+  }
+
+  private minimum({ rule, openedAt }: Poll): number {
+    return this.minimumFor({ rule, at: openedAt });
   }
 
   getPoll(): Poll | null {
@@ -272,7 +276,9 @@ export class WeeklyCycle {
       consoleId: null,
       actions: [],
     };
-    const { poll } = await this.mutate((data) => (data.poll && !pollIsDone(data.poll) ? null : withPoll(data, fresh)));
+    const { poll } = await this.mutate((data) =>
+      data.poll && !pollIsDone(data.poll) ? null : withPoll(data, { ...fresh, rule: councilRule(data) }),
+    );
     if (!poll) return;
     console.log(`Weekly poll of ${this.host.gamemode.id} opened (${poll.id}), closes ${poll.closesAt}`);
     await this.show(poll);
@@ -374,7 +380,7 @@ export class WeeklyCycle {
   ): Promise<Set<string> | 'wait'> {
     const { host } = this;
     const voters = Object.keys(poll.votes).filter((playerId) => !left.has(playerId));
-    const counted = await host.eligibility.count(voters, this.minimum(), {
+    const counted = await host.eligibility.count(voters, this.minimum(poll), {
       failedAt: poll.countFailedAt,
       dueAt: poll.decidesAt,
       patienceMs: settings.countPatienceMs,
@@ -427,12 +433,17 @@ export class WeeklyCycle {
       const now = host.now();
       let failed = false;
       for (const [message, id, channel, payload] of [
-        [this.message, current.messageId, host.weeklyChannel(), renderPoll(current, host.mode, now, this.minimum())],
+        [
+          this.message,
+          current.messageId,
+          host.weeklyChannel(),
+          renderPoll(current, host.mode, now, this.minimum(current)),
+        ],
         [
           this.console,
           current.consoleId,
           host.councilChannel(),
-          renderPollConsole(current, host.mode, now, this.minimum()),
+          renderPollConsole(current, host.mode, now, this.minimum(current)),
         ],
       ] as const) {
         if ((await this.attach(message, id, channel)) === 'failed') failed = true;
@@ -535,12 +546,14 @@ export class WeeklyCycle {
   private payloadOf(key: 'messageId' | 'consoleId', poll: Poll): StatusPayload {
     const now = this.host.now();
     const { mode } = this.host;
-    const minimum = this.minimum();
+    const minimum = this.minimum(poll);
+    const next = minimumOf(this.data, this.host.gamemode);
     // What the clock changes: whether the poll is open, and (by the hour is often enough) how a date is written.
-    const print = JSON.stringify([poll, mode, minimum, now < poll.closesAt, Math.floor(now / 3_600_000)]);
+    const print = JSON.stringify([poll, mode, minimum, next, now < poll.closesAt, Math.floor(now / 3_600_000)]);
     const last = this.rendered.get(key);
     if (last?.print === print) return last.payload;
-    const payload = (key === 'messageId' ? renderPoll : renderPollConsole)(poll, mode, now, minimum);
+    const payload =
+      key === 'messageId' ? renderPoll(poll, mode, now, minimum) : renderPollConsole(poll, mode, now, minimum, next);
     this.rendered.set(key, { print, payload });
     return payload;
   }
@@ -553,7 +566,9 @@ export class WeeklyCycle {
     const playerId = interaction.user.id;
     const found: { answer: string | null } = { answer: null };
     // Taking everything back is always fine.
-    const asked = slots !== null && slots.length > 0 ? this.host.eligibility.ask(playerId) : null;
+    const current = this.data.poll;
+    const needed = current?.id === pollId ? this.minimum(current) : 0;
+    const asked = slots !== null && slots.length > 0 ? this.host.eligibility.ask(playerId, needed) : null;
     const tooNew = asked && (await asked);
     if (tooNew) return ELIGIBILITY_TEXT.refused(tooNew);
     try {
@@ -590,7 +605,7 @@ export class WeeklyCycle {
     this.render();
     const { poll } = this.data;
     if (poll?.id !== pollId) return POLL_TEXT.over;
-    const line = await this.host.eligibility.line(playerId);
+    const line = await this.host.eligibility.line(playerId, this.minimum(poll));
     return POLL_TEXT.picks(poll, playerId) + (line ? `\n${line}` : '');
   }
 

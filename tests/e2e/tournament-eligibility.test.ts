@@ -1,6 +1,7 @@
 /** Who may vote and contribute: one minimum of rated queue matches for every vote before the start. */
 import { InteractionResult, ScriptedPlayer, TEST_GAMEMODES, World } from '../emulator';
 import { appoint, auditPosts, dismiss, postWith } from './council_helpers';
+import { minimumOf } from '../../src/tournament/service/eligibility';
 import {
   activeTournament,
   checkIn,
@@ -77,6 +78,13 @@ async function begin(tournament: Record<string, unknown> = {}, names = NAMES): P
   await enrol(world, players);
 }
 const id = (): string => activeTournament(world).record.id;
+/** The tournament makes room for one that opens now, by the rule as it is now. */
+async function nextCup(): Promise<void> {
+  await world.admin().slash('tournament_cancel', { in: councilChannel(world), options: { reason: 'next' } });
+  await world.advance(TICK_MS);
+  await createTournament(world, { name: 'Next Cup', team_size: 1 });
+  await enrol(world, players);
+}
 const start = async (): Promise<void> => {
   await startNow(world);
   await checkIn(world, players);
@@ -93,6 +101,13 @@ async function setMinimum(by: ScriptedPlayer, matches: number | string): Promise
   const preview = await by.submit(await by.click(consoleMessage(), 'Who may vote'), { matches: String(matches) });
   if (!preview.message || preview.message.buttons.length === 0) return preview;
   return by.click(preview.message, 'Confirm');
+}
+/** An administrator changes the config, and the bot starts again. */
+async function configure(minRatedMatches: number): Promise<void> {
+  (world as any).gamemodes = (world as any).gamemodes.map((mode: any) =>
+    mode.id === 'duel' ? { ...mode, tournament: { ...mode.tournament, minRatedMatches } } : mode,
+  );
+  await world.restartBot();
 }
 const alerts = (): string[] => world.channel('queuebot-alerts').history.map((message) => message.content);
 
@@ -143,7 +158,9 @@ describe('the rule', () => {
     await stand(ann);
     await send(bob, 'ev', ann.id);
     await send(bob, 'mp', 'ctf_one');
-    await setMinimum(judge, 2);
+    // The administrator raises it, which holds at once after the restart.
+    await configure(2);
+    expect((await stand(players[2])).content).toContain('0 of the 2');
     expect((await send(bob, 'ev')).content).toContain('You vote for nobody now');
     expect((await send(bob, 'mv')).content).toContain('You vote for no map now');
     expect((await ann.sendClick(statusMessage(world), `t:${id()}:ew`)).content).toContain('do not stand any more');
@@ -168,14 +185,17 @@ describe('the council changes it', () => {
     await world.advance(TICK_MS);
     const first = postWith(world, 'at least 4 rated queue matches');
     expect(first.content).toContain(judge.mention);
+    await nextCup();
     expect((await stand(players[0])).content).toContain('0 of the 4');
     await setMinimum(deputy, 0);
-    await world.advance(TICK_MS);
+    await nextCup();
     expect((await stand(players[0])).content).toContain('You stand');
     // The older one is undone first: the newer one still holds.
     await deputy.click(first, 'Undo');
+    await nextCup();
     expect((await stand(players[1])).content).toContain('You stand');
     await judge.click(postWith(world, 'let everybody vote'), 'Undo');
+    await nextCup();
     expect((await stand(players[2])).content).toContain('0 of the 1');
     await world.advance(TICK_MS);
     expect(auditPosts(world).filter((post) => post.content.includes('undid `q'))).toHaveLength(2);
@@ -187,9 +207,11 @@ describe('the council changes it', () => {
     await setMinimum(judge, 4);
     await world.restartBot({ kill: true });
     await world.advance(TICK_MS);
+    await nextCup();
     expect((await stand(players[0])).content).toContain('0 of the 4');
     const options = { in: councilChannel(world), options: { event: 'q1' } };
     await deputy.click((await deputy.slash('tournament_undo', options)).message!, 'Undo');
+    await nextCup();
     expect((await stand(players[0])).content).toContain('You stand');
     expect((await deputy.slash('tournament_undo', options)).content).toContain('undone already');
   });
@@ -202,27 +224,86 @@ describe('the council changes it', () => {
     expect(cycle(world)?.ruleActions).toHaveLength(1);
   });
 
-  it('for the time poll, on its console, and for the weeks after it', async () => {
+  it('undoing it, and undoing that, in any order, each with a post of its own', async () => {
+    await begin({ minRatedMatches: 1 });
+    await setMinimum(judge, 4);
+    const now = () => minimumOf(cycle(world)! as any, { tournament: { minRatedMatches: 1 } } as any);
+    await setMinimum(deputy, 7);
+    await world.advance(TICK_MS);
+    const [four, seven] = ['at least 4 rated queue matches vote', 'at least 7 rated'].map((text) =>
+      postWith(world, text),
+    );
+    const undo = async (by: ScriptedPlayer, post = postWith(world, 'undid `q')) => {
+      const { content } = await by.click(post, 'Undo');
+      await world.advance(TICK_MS);
+      return content;
+    };
+    await undo(judge, seven);
+    expect(now()).toBe(4);
+    const undoneSeven = postWith(world, 'undid `q2`');
+    await undo(deputy, four);
+    expect(now()).toBe(1);
+    // The undo of the newer one is taken back first; then that one is undone again.
+    await undo(world.admin(), undoneSeven);
+    expect(now()).toBe(7);
+    await undo(judge, postWith(world, 'the undo of `q2`'));
+    expect(now()).toBe(1);
+    await undo(judge, postWith(world, 'undid `q1`'));
+    expect(now()).toBe(4);
+    await world.restartBot({ kill: true });
+    expect(now()).toBe(4);
+    const log = await judge.slash('tournament_log', { in: councilChannel(world) });
+    expect(log.content).toContain('the undo of `q2`');
+    const { ruleActions } = cycle(world)!;
+    expect(ruleActions!.map(({ id }) => id)).toEqual(['q1', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7']);
+    // Two at once: one undo.
+    const { customId } = four.button('Undo');
+    const both = await Promise.all([judge.sendClick(four, customId), deputy.sendClick(four, customId)]);
+    expect(both.filter(({ content }) => content.startsWith('Undone'))).toHaveLength(1);
+    expect(now()).toBe(1);
+  });
+
+  it('D5 nothing about what is open already: the poll and the tournament keep their rule, the next ones have it', async () => {
+    await begin();
+    const [ann, bob] = players;
+    await stand(ann);
+    await send(bob, 'ev', ann.id);
+    const preview = await judge.submit(await judge.click(consoleMessage(), 'Who may vote'), { matches: '1000' });
+    expect(preview.content).toContain('keep the rule they opened with');
+    await judge.click(preview.message!, 'Confirm');
+    await world.restartBot({ kill: true });
+    expect((await stand(bob)).content).toContain('You stand');
+    expect((await bob.click(statusMessage(world), '🗳️ Council')).content).not.toContain('rated queue match');
+    await start();
+    expect(lastTournament(world).meta.election?.result?.winners.map(({ playerId }) => playerId)).toEqual([ann.id]);
+  });
+
+  it('for the polls after the one that is open, which shows both rules on its console', async () => {
     world = await World.start({ gamemodes: weeklyGamemodes() });
     players = world.players(...NAMES);
     judge = appoint(world, 'judge');
     await pickAll(world, players, 1);
     await setMinimum(judge, 1);
     await world.advance(TICK_MS);
-    expect(pollMessage(world).text).toContain('at least 1 rated queue match here count');
+    expect(pollMessage(world).text).not.toContain('rated queue match');
+    expect(pollConsole(world).embed?.description).toContain('**everybody**');
     expect(pollConsole(world).embed?.description).toContain('at least 1 rated queue match');
     const { id: first } = pollOf(world);
     await advanceTo(world, POLL_CLOSE + 2 * MINUTE);
-    // Nobody who voted has played: the votes from before the change do not count.
+    expect(world.tournamentData.tournaments.size).toBe(1);
+    // The tournament the poll led to opened after the change.
+    expect((await stand(players[0])).content).toContain('0 of the 1');
+    await world.admin().slash('tournament_cancel', { in: councilChannel(world), options: { reason: 'rain' } });
+    await world.advance(2 * TICK_MS);
     expect(pollOf(world).id).not.toBe(first);
-    expect(world.tournamentData.tournaments.size).toBe(0);
+    expect(pollMessage(world).text).toContain('at least 1 rated queue match here count');
     await pickAll(world, players, 1);
     expect(pollOf(world).votes).toEqual({});
   });
 });
 
 describe('when the votes are counted', () => {
-  it('attack: votes and candidacies from before the minimum was raised do not count', async () => {
+  it('attack: votes and candidacies from before the config had a higher minimum do not count', async () => {
     await begin();
     const [ann, bob, cat, dan, mallory] = players;
     for (const player of [ann, bob, cat, dan]) await played(player, 2);
@@ -234,7 +315,7 @@ describe('when the votes are counted', () => {
     await send(ann, 'mp', 'dm_two');
     await send(bob, 'mp', 'ctf_two');
     await send(cat, 'mp', 'ctf_three');
-    await setMinimum(judge, 2);
+    await configure(2);
     await start();
     const { meta } = lastTournament(world);
     expect(meta.election?.result?.winners.map(({ playerId }) => playerId)).toEqual([ann.id]);

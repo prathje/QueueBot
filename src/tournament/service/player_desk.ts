@@ -50,6 +50,8 @@ export interface PlayerDeskHost {
   lookUpMember(playerId: string): Promise<GuildMember | 'gone' | 'unknown'>;
   /** Who may vote and contribute. */
   eligibility: Eligibility;
+  /** The rated queue matches that takes in this tournament. */
+  minimumIn(tournamentId: string): number;
   lookUpNames(playerIds: readonly string[]): Promise<Record<string, string>>;
   dmLater(playerIds: readonly string[], content: string): void;
 }
@@ -260,7 +262,9 @@ export class PlayerDesk {
     /** Only for who may vote and contribute; taking something back is for everybody. */
     restricted = false,
   ): Promise<string> {
-    const asked = restricted ? this.host.eligibility.ask(context.interaction.user.id) : null;
+    const asked = restricted
+      ? this.host.eligibility.ask(context.interaction.user.id, this.host.minimumIn(context.tournamentId))
+      : null;
     const tooNew = asked && (await asked);
     if (tooNew) return ELIGIBILITY_TEXT.refused(tooNew);
     const stored = await this.store(context, feature, (meta, record) => {
@@ -272,7 +276,10 @@ export class PlayerDesk {
 
   /** The answer to a step, and what somebody needs who wants to vote. */
   private async lead(context: ButtonContext, notice: string | null): Promise<string | null> {
-    const line = await this.host.eligibility.line(context.interaction.user.id);
+    const line = await this.host.eligibility.line(
+      context.interaction.user.id,
+      this.host.minimumIn(context.tournamentId),
+    );
     return [notice, line].filter((part) => part !== null).join('\n') || null;
   }
 

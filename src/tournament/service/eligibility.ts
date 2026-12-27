@@ -4,9 +4,11 @@
  * default, lets everybody. Against accounts that are only there to vote. No Discord, no store.
  *
  * The number comes from the config, and the council can change it for the gamemode (`RuleAction`, kept in the data of the
- * gamemode: the poll is there before the tournament is). It is asked twice: who has too few is refused when they press
- * something, and when votes are counted everybody is looked up again (`count`), so a vote that was cast before the
- * number was raised does not count either. A new kind of vote needs those two calls and nothing else.
+ * gamemode: the poll is there before the tournament is). What the council decides is for votes that open after it: a
+ * poll and a tournament keep the rule they opened with (`Opened`), so nobody can void votes that are cast already.
+ * A change of the config by an administrator holds from the restart on, unless the council had decided. The number is
+ * asked for twice: who has too few is refused when they press something, and when votes are counted everybody is looked
+ * up again (`count`). A new kind of vote needs those two calls and nothing else.
  */
 import type { GamemodeConfig } from '../../types';
 import type { CycleData } from './cycle_data';
@@ -21,18 +23,24 @@ const COUNT_MS = 60 * 1000;
 /** Decisions that are kept. The newest that stands always is. */
 const KEPT_ACTIONS = 40;
 
-/** The council changed the number. Taking it back sets `undoneBy`. */
+/** The council changed the number. Undoing that is an action, too, and can be undone. */
 export interface RuleAction {
   /** `q1`, `q2`, ...: counted per gamemode, never used twice. */
   id: string;
+  /** Absent: a change. */
+  type?: 'undo';
+  /** undo: the action it takes back. */
+  target?: string;
   at: number;
   by: string;
   before: number;
   after: number;
   /** The tournament or poll on whose console it was decided: the Undo button leads there. */
   on: string;
-  undoneBy?: { by: string; at: number };
+  /** `id`: the undo. Without one it is from before an undo was an action, and stays as it is. */
+  undoneBy?: { by: string; at: number; id?: string };
   post?: PostRecord;
+  /** The post about an undo without an id. */
   undoPost?: PostRecord;
 }
 
@@ -44,31 +52,85 @@ export const configuredMinimum = ({ tournament }: Pick<GamemodeConfig, 'tourname
 
 export const isMinimum = (value: number): boolean => Number.isInteger(value) && value >= 0 && value <= MAX_MIN_MATCHES;
 
-/** The number that holds now: of the newest decision that stands, else of the config. */
-export function minimumOf(data: CycleData, gamemode: Pick<GamemodeConfig, 'tournament'>): number {
-  const standing = ruleActionsOf(data).filter((action) => !action.undoneBy);
-  if (standing.length > 0) return standing[standing.length - 1].after;
+const standingOf = (actions: readonly RuleAction[]): RuleAction | undefined =>
+  actions.filter(({ type, undoneBy }) => type !== 'undo' && !undoneBy).slice(-1)[0];
+
+/** What the council decided: the newest decision that stands; null: nothing, the config holds. */
+export const councilRule = (data: CycleData): number | null => standingOf(ruleActionsOf(data))?.after ?? null;
+
+const orConfigured = (rule: number | null, gamemode: Pick<GamemodeConfig, 'tournament'>): number => {
+  if (rule !== null) return rule;
   const configured = configuredMinimum(gamemode);
   return isMinimum(configured) ? configured : 0;
+};
+
+/** The number for votes that open now. */
+export const minimumOf = (data: CycleData, gamemode: Pick<GamemodeConfig, 'tournament'>): number =>
+  orConfigured(councilRule(data), gamemode);
+
+/** Something that is voted on: when that was opened, and what the council had decided then (see councilRule). */
+export interface Opened {
+  at: number;
+  /** Absent: from before this was noted. It follows from the decisions and their times. */
+  rule?: number | null;
 }
 
-export function withRule(data: CycleData, action: Omit<RuleAction, 'id'>): CycleData {
-  const actions = ruleActionsOf(data);
-  const last = Number(actions[actions.length - 1]?.id.slice(1) ?? 0);
-  const next = [...actions, { id: `q${last + 1}`, ...action }];
-  const standing = next.filter((known) => !known.undoneBy).slice(-1)[0];
+/** The number for votes that are open already. */
+export function minimumFor(data: CycleData, gamemode: Pick<GamemodeConfig, 'tournament'>, opened: Opened): number {
+  if (opened.rule !== undefined) return orConfigured(opened.rule, gamemode);
+  // Those are from before an undo could be undone: what was undone stayed so.
+  const then = ruleActionsOf(data)
+    .filter(({ at }) => at <= opened.at)
+    .map(({ undoneBy, ...action }) => (undoneBy && undoneBy.at <= opened.at ? { ...action, undoneBy } : action));
+  return orConfigured(standingOf(then)?.after ?? null, gamemode);
+}
+
+const nextId = (actions: readonly RuleAction[]): string =>
+  `q${Number(actions[actions.length - 1]?.id.slice(1) ?? 0) + 1}`;
+
+function withAction(data: CycleData, next: readonly RuleAction[]): CycleData {
+  const standing = standingOf(next);
   const old = next.slice(0, -KEPT_ACTIONS).filter((known) => known === standing || !known.post);
   return { ...data, ruleActions: [...old, ...next.slice(-KEPT_ACTIONS)] };
 }
 
-/** Null: there is no such decision, or it was taken back already. */
-export function withoutRule(data: CycleData, id: string | undefined, by: string, at: number): CycleData | null {
+export function withRule(data: CycleData, action: Omit<RuleAction, 'id'>): CycleData {
   const actions = ruleActionsOf(data);
-  if (!actions.some((action) => action.id === id && !action.undoneBy)) return null;
-  return {
-    ...data,
-    ruleActions: actions.map((action) => (action.id === id ? { ...action, undoneBy: { by, at } } : action)),
-  };
+  return withAction(data, [...actions, { id: nextId(actions), ...action }]);
+}
+
+/** Marks an action as undone (or as standing again); an undo that is undone brings its own target back. */
+function toggle(actions: RuleAction[], id: string | undefined, undoneBy: RuleAction['undoneBy']): void {
+  const index = actions.findIndex((action) => action.id === id);
+  if (index < 0) return;
+  const { undoneBy: _old, ...rest } = actions[index];
+  actions[index] = { ...rest, ...(undoneBy ? { undoneBy } : {}) };
+  if (rest.type === 'undo')
+    toggle(actions, rest.target, undoneBy ? undefined : { by: rest.by, at: rest.at, id: rest.id });
+}
+
+/**
+ * Takes a decision back, also one that took another one back. Null: there is no such decision, or it was taken back
+ * already.
+ */
+export function withoutRule(
+  data: CycleData,
+  id: string | undefined,
+  by: string,
+  at: number,
+  gamemode: Pick<GamemodeConfig, 'tournament'>,
+): CycleData | null {
+  const actions = [...ruleActionsOf(data)];
+  const target = actions.find((action) => action.id === id && !action.undoneBy);
+  if (!target) return null;
+  const undo = nextId(actions);
+  toggle(actions, target.id, { by, at, id: undo });
+  const before = minimumOf(data, gamemode);
+  const after = minimumOf({ ...data, ruleActions: actions }, gamemode);
+  return withAction(data, [
+    ...actions,
+    { id: undo, type: 'undo', target: target.id, at, by, before, after, on: target.on },
+  ]);
 }
 
 const matches = (needed: number): string => `${needed} rated queue match${needed === 1 ? '' : 'es'}`;
@@ -99,8 +161,6 @@ export type Count =
   | { kind: 'everybody'; error: unknown };
 
 export interface EligibilityHost {
-  /** The number that holds now, as last read. */
-  minimum(): number;
   ratedQueueMatches(playerId: string, atMost: number): Promise<number>;
 }
 
@@ -110,12 +170,11 @@ export class Eligibility {
   constructor(private readonly host: EligibilityHost) {}
 
   /**
-   * Whether a player may vote or contribute: null when they may (or when it cannot be found out: the count looks
+   * Whether a player may vote or contribute where `needed` matches are asked for: null when they may (or when it cannot be found out: the count looks
    * again). Without a rule the answer is there at once. The answers to one player come in the order they were asked,
    * so two quick clicks are carried out in their order.
    */
-  ask(playerId: string): Promise<TooNew | null> | null {
-    const needed = this.host.minimum();
+  ask(playerId: string, needed: number): Promise<TooNew | null> | null {
     if (needed === 0) return null;
     const turn = (this.turns.get(playerId) ?? Promise.resolve()).then(async () => {
       const played = await this.played(playerId, needed);
@@ -128,8 +187,7 @@ export class Eligibility {
   }
 
   /** What to say on a panel of this player; null without a rule. */
-  async line(playerId: string): Promise<string | null> {
-    const needed = this.host.minimum();
+  async line(playerId: string, needed: number): Promise<string | null> {
     return needed === 0 ? null : ELIGIBILITY_TEXT.line(needed, await this.played(playerId, needed));
   }
 

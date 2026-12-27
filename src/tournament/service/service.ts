@@ -138,7 +138,7 @@ import {
   withdrawConfirmRow,
 } from './render';
 import { countElection, electionOf } from './election';
-import { Eligibility, minimumOf } from './eligibility';
+import { councilRule, Eligibility } from './eligibility';
 import { RuleDesk } from './rule_desk';
 import { ScorableGame, SCORE_TEXT, isUnusual, scoreEntry, scoreForm, sideOf, typedScore } from './scores';
 import { chosenMaps, mapVoteOf } from './map_vote';
@@ -520,11 +520,11 @@ export class TournamentService {
     );
 
     this.eligibility = new Eligibility({
-      minimum: () => this.weekly.minimum(),
       ratedQueueMatches: (playerId, atMost) => this.ports.ratedQueueMatches(playerId, atMost),
     });
     const players = new PlayerDesk({
       eligibility: this.eligibility,
+      minimumIn: (tournamentId) => (this.active?.record.id === tournamentId ? this.minimumIn(this.active) : 0),
       guild: this.guild,
       knownMaps: (teamSize) => knownMapsOf(this.gamemode, teamSize),
       now: () => this.clock.now(),
@@ -1395,6 +1395,7 @@ export class TournamentService {
         createdBy: input.createdBy,
         channels: this.channelIds(null),
       }),
+      ...(await this.voteRuleNow()),
       ...(input.voters
         ? enrolVoters(
             input.voters,
@@ -2529,6 +2530,22 @@ export class TournamentService {
     return started;
   }
 
+  /** What the council has decided about who may vote, for a tournament that is created now. */
+  private async voteRuleNow(): Promise<Pick<ServiceMeta, 'voteRule'>> {
+    try {
+      return { voteRule: councilRule(await this.weekly.read()) };
+    } catch (error) {
+      // Written by a newer bot: hands off, but it does not keep a tournament from being created.
+      if (error instanceof MetaVersionError) return {};
+      throw error;
+    }
+  }
+
+  /** The rated queue matches it takes to vote and contribute in this tournament. */
+  private minimumIn({ record, meta }: TournamentSnapshot): number {
+    return this.weekly.minimumFor({ at: record.createdAt, rule: meta.voteRule });
+  }
+
   /**
    * Who voted on the maps or the council, or stands for it, and played too few rated matches for that, see
    * eligibility.ts. 'wait': that cannot be read, and the start waits for it. Only for minutes, everybody is there.
@@ -2540,7 +2557,9 @@ export class TournamentService {
   ): Promise<ReadonlySet<string> | 'wait'> {
     const voters = votersIn(meta).filter((playerId) => !gone.has(playerId));
     if (voters.length === 0) return new Set();
-    const counted = await this.eligibility.count(voters, minimumOf(await this.weekly.read(), this.gamemode), {
+    // As it is stored: the minimum of an older tournament follows from the decisions.
+    await this.weekly.read();
+    const counted = await this.eligibility.count(voters, this.minimumIn({ record, meta }), {
       failedAt: meta.checkin?.countFailedAt,
       dueAt: meta.startAt,
       patienceMs,

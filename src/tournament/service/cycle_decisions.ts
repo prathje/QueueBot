@@ -5,7 +5,7 @@
 import type { ActionRowBuilder, ButtonBuilder } from 'discord.js';
 import { Decision, undoRow } from './council_render';
 import { ClosedPoll, CycleData, hasPostsLeft } from './cycle_data';
-import { ELIGIBILITY_TEXT, ruleActionsOf } from './eligibility';
+import { ELIGIBILITY_TEXT, RuleAction, ruleActionsOf } from './eligibility';
 import { PostRecord, SeatAction, seatActionsOf, seatsOf } from './seat_record';
 import { discordTimeWithRelative } from './time';
 import { playersNeeded, undoRow as pollUndoRow } from './weekly_render';
@@ -140,13 +140,23 @@ const setRulePost =
     ruleActions: ruleActionsOf(data).map((action) => (action.id === id ? { ...action, [key]: post } : action)),
   });
 
+export const describeRule = (action: RuleAction, actions: readonly RuleAction[]): string => {
+  if (action.type !== 'undo') {
+    const [now, before] = [ELIGIBILITY_TEXT.rule(action.after), ELIGIBILITY_TEXT.rule(action.before)];
+    return `let ${action.after === 0 ? '' : 'only '}${now} vote and contribute (before: ${before})`;
+  }
+  const target = actions.find(({ id }) => id === action.target);
+  if (target?.type === 'undo') return `undid \`${target.id}\` (the undo of \`${target.target}\`)`;
+  return `undid \`${action.target}\`${target ? ` (<@${target.by}> ${describeRule(target, actions)})` : ''}`;
+};
+
 /** Who may vote, see eligibility.ts. */
 function ruleDecisions(data: CycleData): CycleDecision[] {
-  return ruleActionsOf(data).flatMap((action) => {
-    const { id, by, before, after, undoneBy } = action;
-    const undoId = `${id}-undo`;
-    const text = `let only ${ELIGIBILITY_TEXT.rule(after)} vote and contribute (before: ${ELIGIBILITY_TEXT.rule(before)})`;
-    const said = after === 0 ? text.replace('let only everybody', 'let everybody') : text;
+  const actions = ruleActionsOf(data);
+  return actions.flatMap((action) => {
+    const { id, by, undoneBy } = action;
+    const undoId = undoneBy?.id ?? `${id}-undo`;
+    const said = describeRule(action, actions);
     const changed: CycleDecision = {
       key: `rule:${id}`,
       current: true,
@@ -163,7 +173,8 @@ function ruleDecisions(data: CycleData): CycleDecision[] {
         events: [],
       },
     };
-    if (!undoneBy) return [changed];
+    // An undo is an action of its own, but for those from before that was so.
+    if (!undoneBy || undoneBy.id) return [changed];
     const undone: CycleDecision = {
       key: `rule:${undoId}`,
       current: true,

@@ -15,6 +15,7 @@ import type { GamemodeConfig } from '../../types';
 import { inlineName } from '../format';
 import { NOT_COUNCIL, Panel } from './council';
 import type { CycleData } from './cycle_data';
+import { describeRule } from './cycle_decisions';
 import {
   ELIGIBILITY_TEXT,
   isMinimum,
@@ -84,8 +85,9 @@ export class RuleDesk {
       content: [
         `**Confirm:** From now on **${ELIGIBILITY_TEXT.rule(after)}** may vote and contribute`,
         `• So far: ${ELIGIBILITY_TEXT.rule(before)}. Only matches in the queues of this gamemode count.`,
-        '• It is about the time poll, the maps and the council election, also in the coming weeks.',
-        '• Votes that were cast already are looked at again when they are counted. What is counted stays.',
+        '• It is about the time poll, the maps and the council election of the coming weeks.',
+        '• It holds for polls and tournaments that open after it. A poll that is open and a tournament that is there ' +
+          'already keep the rule they opened with, and the votes in them count as before.',
         '↩️ Undo brings the number back that was there before.',
       ].join('\n'),
       components: [
@@ -106,29 +108,30 @@ export class RuleDesk {
       if (minimumOf(data, this.host.gamemode) !== before || after === before) return CHANGED;
       return {
         data: withRule(data, { at, by: interaction.user.id, before, after, on: tournamentId }),
-        answer: `✅ Now **${ELIGIBILITY_TEXT.rule(after)}** may vote and contribute. It is posted in the council channel with an **Undo** button.`,
+        answer: `✅ Now **${ELIGIBILITY_TEXT.rule(after)}** may vote and contribute in what opens from now on. It is posted in the council channel with an **Undo** button.`,
       };
     });
   }
 
   private undo({ interaction, arg }: ButtonContext): Promise<string> {
     return this.decide(interaction, (data, at) => {
-      const next = withoutRule(data, arg, interaction.user.id, at);
+      const next = withoutRule(data, arg, interaction.user.id, at, this.host.gamemode);
       if (!next) return 'That was undone already, or there is nothing to undo here.';
       return {
         data: next,
-        answer: `Undone: **${ELIGIBILITY_TEXT.rule(minimumOf(next, this.host.gamemode))}** may vote and contribute.`,
+        answer: `Undone: **${ELIGIBILITY_TEXT.rule(minimumOf(next, this.host.gamemode))}** may vote and contribute in what opens from now on.`,
       };
     });
   }
 
   /** /tournament_undo with the id of such a decision: the button that takes it back. */
   async undoPanel(id: string): Promise<Panel> {
-    const action = ruleActionsOf(await this.host.read()).find((candidate) => candidate.id === id);
+    const actions = ruleActionsOf(await this.host.read());
+    const action = actions.find((candidate) => candidate.id === id);
     if (!action) return `There is no decision \`${inlineName(id, 20)}\` that could be undone.`;
     if (action.undoneBy) return 'That was undone already.';
     return {
-      content: `Undo \`${id}\`: <@${action.by}> let only ${ELIGIBILITY_TEXT.rule(action.after)} vote.`,
+      content: `Undo \`${id}\`: <@${action.by}> ${describeRule(action, actions)}.`,
       components: [undoRow(action.on, 'qu', id)],
     };
   }

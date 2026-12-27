@@ -51,6 +51,8 @@ export interface Poll extends Ballots {
   slots: number[];
   teamSize: number;
   minTeams: number;
+  /** What the council had decided about who may vote when it opened, see eligibility.ts. */
+  rule?: number | null;
   /** Since when they cannot be counted; about this decision only if it is not from before `decidesAt`. */
   countFailedAt?: number;
   messageId: string | null;
