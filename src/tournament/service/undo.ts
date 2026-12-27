@@ -44,23 +44,50 @@ export type TakenBack =
   /** Why not, and what to do instead. */
   | { refusal: string };
 
-const STARTED = 'The tournament has started (or is over): this cannot be undone any more.';
+/** Why it is too late, and what the council can do instead: `running` while it is played. Without that there is no way. */
+function tooLate(meta: ServiceMeta, running: string | null, otherwise = 'There is no other way either.'): TakenBack {
+  if (meta.phase === 'cancelled' && !meta.run) {
+    return {
+      refusal:
+        'The tournament is cancelled. While it is, this cannot be undone: undo the cancellation first (possible as ' +
+        'long as no other tournament of this gamemode is active).',
+    };
+  }
+  const over = meta.phase === 'completed' || meta.phase === 'cancelled';
+  return {
+    refusal:
+      `The tournament ${over ? 'is over' : 'has started'}: this cannot be undone any more. ` +
+      ((over ? null : running) ?? otherwise),
+  };
+}
 
-/** `inForce`: the votes for the council are counted, and the seats go by this election: who is in it still matters. */
-export function takeBack(meta: ServiceMeta, id: string, rules: CapacityRules, now: number, inForce = false): TakenBack {
+/**
+ * `inForce`: the votes for the council are counted, and the seats go by this election: who is in it still matters.
+ * `canJoin`: standby players are still of use, so somebody can be brought in.
+ */
+export function takeBack(
+  meta: ServiceMeta,
+  id: string,
+  rules: CapacityRules,
+  now: number,
+  inForce = false,
+  canJoin = true,
+): TakenBack {
   const actions = [...(meta.council?.actions ?? [])];
   const target = actions.find((action) => action.id === id);
   if (!target || target.undoneBy) return { refusal: 'There is nothing to undo here (any more).' };
   let root = target;
   while (root.type === 'undo') {
     const next = actions.find((action) => action.id === root.target);
-    if (!next) return { refusal: 'What this took back is not known any more.' };
+    if (!next) {
+      return { refusal: 'What this took back is not known any more. Decide what you want anew on the console.' };
+    }
     root = next;
   }
   const after = [...actions];
   toggle(after, id, 'next');
   if (root.effect) return takeBackEffect(meta, root.effect, after, rules, now, inForce);
-  if (root.playerId !== undefined) return takeBackRemoval(meta, target, root, after, rules, now);
+  if (root.playerId !== undefined) return takeBackRemoval(meta, target, root, after, rules, now, canJoin);
   if (root.before) return takeBackMove(meta, target, actions, after, now);
   return { refusal: 'This cannot be undone: the match it ended is gone.' };
 }
@@ -107,12 +134,30 @@ function applies(meta: ServiceMeta, effect: CouncilEffect): boolean {
   }
 }
 
-const INSTEAD: Partial<Record<CouncilEffect['kind'], string>> = {
-  teamDissolved: 'The teams are made: change them with **Players & teams** on the console.',
-  mapRemoved: 'The maps of the tournament are fixed.',
-  candidateOut: 'The votes were never counted, or another election has replaced this one.',
-  electionClosed: 'The votes are counted. An administrator can give somebody access to this channel.',
-};
+const BY_HAND = 'An administrator can give somebody access to this channel, which the bot leaves alone.';
+
+/** An effect that is settled by now. */
+function settled(meta: ServiceMeta, effect: CouncilEffect): TakenBack {
+  switch (effect.kind) {
+    case 'teamDissolved':
+    case 'teamRestored':
+      return tooLate(meta, 'The teams are made: change them with **Players & teams** on the console.');
+    case 'mapRemoved':
+    case 'mapRestored':
+      return tooLate(meta, null, 'There is no other way either: the maps were fixed at the start.');
+    case 'electionClosed':
+    case 'electionReopened':
+      return tooLate(meta, null, `The votes are counted. ${BY_HAND}`);
+    case 'candidateOut':
+    case 'candidateBack':
+      return tooLate(
+        meta,
+        null,
+        `${electionOf(meta).result ? 'Another election has replaced this one' : 'The votes were never counted'}, so it ` +
+          `would change nothing about who has a seat. ${BY_HAND}`,
+      );
+  }
+}
 
 function takeBackEffect(
   meta: ServiceMeta,
@@ -125,7 +170,7 @@ function takeBackEffect(
   const key = keyOf(decided);
   const early = beforeStart(meta, now);
   if (!early && (isBeforeStartOnly(decided) || !(inForce || meta.phase === 'checkin'))) {
-    return { refusal: `${STARTED} ${INSTEAD[decided.kind] ?? ''}`.trim() };
+    return settled(meta, decided);
   }
   const standing = after.filter(
     (action) => action.type === 'effect' && !action.undoneBy && action.effect && keyOf(action.effect) === key,
@@ -242,16 +287,23 @@ function takeBackRemoval(
   after: readonly CouncilAction[],
   rules: CapacityRules,
   now: number,
+  canJoin: boolean,
 ): TakenBack {
   const playerId = root.playerId as string;
   if (!beforeStart(meta, now)) {
-    return {
-      refusal:
-        `${STARTED} ` +
-        (root.type === 'removed'
-          ? `To let <@${playerId}> play after all, use **Players & teams** → **Standby players** on the console.`
-          : 'The sign-up is over; who plays is removed with **Players & teams** on the console.'),
-    };
+    if (root.type !== 'removed') {
+      return tooLate(meta, 'Who plays (or waits for a place) is removed with **Players & teams** on the console.');
+    }
+    return canJoin
+      ? tooLate(
+          meta,
+          `To let <@${playerId}> play after all, use **Players & teams** → **Standby players** on the console.`,
+        )
+      : tooLate(
+          meta,
+          null,
+          'There is no other way either: nobody can join any more, only the final is left (or nothing).',
+        );
   }
   const current = Object.prototype.hasOwnProperty.call(meta.enrolments, playerId) ? meta.enrolments[playerId] : null;
   const currentTeam = teamById(meta, current?.teamId) ?? undefined;
@@ -340,9 +392,7 @@ function takeBackMove(
   now: number,
 ): TakenBack {
   if (!beforeStart(meta, now)) {
-    return {
-      refusal: `${STARTED} If it must not be played now, use **Cancel the tournament** on the console.`,
-    };
+    return tooLate(meta, 'If it must not be played now, use **Cancel the tournament** on the console.');
   }
   const moves = (actions: readonly CouncilAction[]) => actions.filter((action) => action.type === 'startMoved');
   const lastOf = (actions: readonly CouncilAction[]) =>

@@ -1284,7 +1284,7 @@ function undoScreen(ctx: FlowContext, id: string): Screen {
   }
 
   const inForce = currentElection(ctx);
-  const taken = takeBack(meta, decision.id, rules, now, inForce);
+  const taken = takeBack(meta, decision.id, rules, now, inForce, standbyInUse(state));
   if ('refusal' in taken) return text(taken.refusal);
   return confirm({
     title,
@@ -1296,7 +1296,7 @@ function undoScreen(ctx: FlowContext, id: string): Screen {
       kind: 'meta',
       action: { type: 'undo', target: decision.id, ...taken.action },
       change: (current, at) => {
-        const fresh = takeBack(current, decision.id, rules, at, inForce);
+        const fresh = takeBack(current, decision.id, rules, at, inForce, standbyInUse(state));
         return 'refusal' in fresh ? null : fresh.meta;
       },
       ...(inForce ? { whenOver: true } : {}),

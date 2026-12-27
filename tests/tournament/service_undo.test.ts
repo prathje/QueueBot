@@ -217,3 +217,47 @@ describe('what the players did in the meantime stays', () => {
     expect(undo(meta, 'm3', now)).toMatch(/Players & teams/);
   });
 });
+
+describe('what cannot be undone any more says what to do instead, or that there is nothing', () => {
+  /** One decision of each kind before the start; then the tournament is in this phase. */
+  const after = (phase: 'running' | 'completed' | 'cancelled', started = true): ServiceMeta => {
+    let meta = signedUp();
+    meta = must(effect(meta, { kind: 'mapRemoved', map: 'ctf_a' }, T0 + 1));
+    meta = must(dissolve(meta, T0 + 1));
+    meta = must(effect(meta, { kind: 'candidateOut', playerId: '3' } as CouncilEffect, T0 + 1));
+    meta = must(remove(meta, 'removed', '5', T0 + 2));
+    meta = move(meta, START + 30 * MINUTE, T0 + 3);
+    return { ...meta, phase, ...(started ? { run: {} } : {}) } as ServiceMeta;
+  };
+  const refusals = (meta: ServiceMeta, canJoin: boolean): string[] =>
+    meta.council!.actions!.map(({ id }) => {
+      const taken = takeBack(meta, id, RULES, START + 60 * MINUTE, false, canJoin);
+      if (!('refusal' in taken)) throw new Error(`${id} can be undone`);
+      return taken.refusal;
+    });
+
+  it('while it is played', () => {
+    const [map, team, candidate, player, start] = refusals(after('running'), true);
+    expect(map).toContain('no other way');
+    expect(team).toContain('**Players & teams**');
+    expect(candidate).toMatch(/never counted.*An administrator can give somebody access to this channel/);
+    expect(player).toContain('**Standby players**');
+    expect(start).toContain('**Cancel the tournament**');
+    // Nobody is needed any more: the menu does not offer it either.
+    expect(refusals(after('running'), false)[3]).toMatch(/no other way.*nobody can join/);
+  });
+
+  it('when it is over there is no menu to send anybody to', () => {
+    for (const phase of ['completed', 'cancelled'] as const) {
+      for (const refusal of refusals(after(phase), false)) {
+        expect(refusal).toMatch(/is over.*(no other way|An administrator can)/);
+        expect(refusal).not.toContain('on the console');
+      }
+    }
+  });
+
+  it('a tournament that was cancelled before its start can go on, and then this can be undone', () => {
+    for (const refusal of refusals(after('cancelled', false), false))
+      expect(refusal).toContain('undo the cancellation');
+  });
+});
