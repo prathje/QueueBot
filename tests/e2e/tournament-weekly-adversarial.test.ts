@@ -211,6 +211,7 @@ describe('the number and the one tournament at a time', () => {
   });
 });
 
+// Four weeks of fake time with real matches: 8 s of work on an idle machine, spread evenly. Room for a busy one.
 it('four weeks in a row: played, skipped, played over a restart in the poll, played over a restart in a match', async () => {
   await begin();
   const players: ScriptedPlayer[] = world.players(...HONEST, 'eve', 'fay');
@@ -250,4 +251,4 @@ it('four weeks in a row: played, skipped, played over a restart in the poll, pla
   expect(cycle(world)?.past.length).toBeGreaterThanOrEqual(3);
   expect(pollOf(world)).toMatchObject({ state: 'open', closesAt: POLL_CLOSE + 4 * WEEK });
   expect(world.logs.error).toEqual([]);
-});
+}, 90_000);
