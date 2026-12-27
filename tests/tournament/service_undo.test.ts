@@ -1,0 +1,219 @@
+/**
+ * Taking back the council's decisions from before the start, in any order: whatever was decided about sign-ups, premade
+ * teams, the maps, the election and the start, once all of it is undone everything is as it was.
+ */
+import { applyEffect, CouncilEffect } from '../../src/tournament/service/effects';
+import { stand } from '../../src/tournament/service/election';
+import { applyEnrolment, CapacityRules } from '../../src/tournament/service/enrolment';
+import { proposeMap } from '../../src/tournament/service/map_vote';
+import { CouncilAction, newMeta, ServiceMeta } from '../../src/tournament/service/meta';
+import { moveStart, startTimesOf } from '../../src/tournament/service/start_times';
+import {
+  acceptInvite,
+  createTeam,
+  invite,
+  membersOf,
+  settleTeams,
+  teamById,
+  teamsOf,
+} from '../../src/tournament/service/teams';
+import { takeBack, withAction } from '../../src/tournament/service/undo';
+import { createRng } from '../../src/tournament/rng';
+
+const MINUTE = 60_000;
+const T0 = 1_800_000_000_000;
+const START = T0 + 7 * 24 * 60 * MINUTE;
+const RULES: CapacityRules = { teamSize: 2, minTeams: 2 };
+const PLAYERS = ['1', '2', '3', '4', '5', '6', '7'];
+
+const ok = (result: { ok: true; meta: ServiceMeta } | { ok: false; refusal: string }): ServiceMeta => {
+  if (!result.ok) throw new Error(result.refusal);
+  return result.meta;
+};
+const act = (meta: ServiceMeta, type: 'enrol' | 'withdraw' | 'remove' | 'reinstate', playerId: string, at: number) => {
+  const { roster, changed } = applyEnrolment(meta, { type, playerId, at }, RULES);
+  // The teams follow, as they do with every change the service stores.
+  return changed ? settleTeams({ ...meta, enrolments: roster.enrolments, nextSeq: roster.nextSeq }) : null;
+};
+
+function signedUp(): ServiceMeta {
+  const channels = {
+    weeklyChannelId: 'w',
+    councilChannelId: 'c',
+    loungeVoiceId: 'l',
+    councilVoiceId: 'v',
+    lfgChannelId: null,
+    matchCategoryId: null,
+  };
+  let meta = newMeta({ startAt: START, checkinMinutes: 30, timezone: 'UTC', createdBy: 'admin', channels });
+  PLAYERS.forEach((playerId, index) => (meta = act(meta, 'enrol', playerId, T0 + index) as ServiceMeta));
+  meta = ok(createTeam(meta, '1', 'Foxes', T0));
+  meta = ok(invite(meta, '1', '4', 2, T0));
+  meta = ok(acceptInvite(meta, '4', 'p1', RULES, T0));
+  meta = ok(proposeMap(meta, '2', 'ctf_a', ['ctf_a', 'ctf_b'], T0));
+  return ok(stand(meta, '3', T0));
+}
+
+/** What is to be the same again: not since when, nor who was told what. */
+const essence = (meta: ServiceMeta): unknown => ({
+  start: startTimesOf(meta),
+  phase: meta.phase,
+  sign: Object.values(meta.enrolments).map(({ playerId, status, seq, checkedInAt, teamId }) => [
+    playerId,
+    status,
+    seq,
+    checkedInAt ?? null,
+    teamId ?? null,
+  ]),
+  teams: Object.values(teamsOf(meta).teams)
+    .map((team) => [team.id, team.name, team.captain, membersOf(meta, team.id).map((member) => member.playerId)])
+    .sort(),
+  maps: meta.mapVote?.proposals,
+  closed: meta.election?.closed === true,
+  barred: meta.election?.barred ?? [],
+});
+
+const by = { by: 'judge' };
+function decide(meta: ServiceMeta, change: ServiceMeta | null, action: Omit<CouncilAction, 'id' | 'by'>) {
+  return change && withAction(change, { ...action, ...by });
+}
+function remove(meta: ServiceMeta, type: 'removed' | 'readmitted', playerId: string, at: number): ServiceMeta | null {
+  const enrolment = meta.enrolments[playerId];
+  const team = teamById(meta, enrolment.teamId);
+  const changed = act(meta, type === 'removed' ? 'remove' : 'reinstate', playerId, at);
+  return decide(meta, changed, { at, type, playerId, enrolment, ...(team ? { team } : {}) });
+}
+const effect = (meta: ServiceMeta, what: CouncilEffect, at: number): ServiceMeta | null =>
+  decide(meta, applyEffect(what, meta, RULES), { at, type: 'effect', effect: what });
+const dissolve = (meta: ServiceMeta, at: number): ServiceMeta | null => {
+  const team = teamById(meta, 'p1');
+  const members = membersOf(meta, 'p1').map((member) => member.playerId);
+  return team && effect(meta, { kind: 'teamDissolved', team, members }, at);
+};
+const move = (meta: ServiceMeta, startAt: number, at: number): ServiceMeta => {
+  const before = startTimesOf(meta);
+  const moved = moveStart(meta, { ...before, startAt, checkinOpensAt: startAt - 30 * MINUTE }, at);
+  return withAction(moved, { ...by, at, type: 'startMoved', before, after: startTimesOf(moved) });
+};
+function undo(meta: ServiceMeta, id: string, at: number): ServiceMeta | string {
+  const taken = takeBack(meta, id, RULES, at);
+  if ('refusal' in taken) return taken.refusal;
+  return withAction(settleTeams(taken.meta), { ...taken.action, ...by, at, type: 'undo', target: id });
+}
+const undone = (meta: ServiceMeta, ids: string[], at: number): ServiceMeta =>
+  ids.reduce((current, id, index) => {
+    const next = undo(current, id, at + index);
+    if (typeof next === 'string') throw new Error(`${id}: ${next}`);
+    return next;
+  }, meta);
+const must = (meta: ServiceMeta | null): ServiceMeta => {
+  if (!meta) throw new Error('not possible');
+  return meta;
+};
+
+it.each(Array.from({ length: Number(process.env.EVENINGS ?? 300) }, (_, index) => index + 1))(
+  'any decisions, undone in any order (%i)',
+  (seed) => {
+    const rng = createRng(seed);
+    const pick = <T>(items: readonly T[]): T => items[Math.floor(rng() * items.length)];
+    const before = signedUp();
+    let meta = before;
+    let now = T0 + MINUTE;
+    const story: string[] = [];
+    const decisions = (): Array<() => ServiceMeta | string | null> => [
+      () => remove(meta, 'removed', pick(PLAYERS), now),
+      () => remove(meta, 'removed', pick(['1', '4']), now),
+      () => remove(meta, 'readmitted', pick(PLAYERS), now),
+      () => dissolve(meta, now),
+      () => effect(meta, { kind: 'mapRemoved', map: 'ctf_a' }, now),
+      () => effect(meta, { kind: 'electionClosed' }, now),
+      () => effect(meta, { kind: 'candidateOut', playerId: '3' }, now),
+      () => move(meta, meta.startAt + 30 * MINUTE, now),
+      () => move(meta, now + 60 * MINUTE, now),
+      () => undo(meta, pick((meta.council?.actions ?? []).map(({ id }) => id).concat('m1')), now),
+      () => undo(meta, pick((meta.council?.actions ?? []).map(({ id }) => id).concat('m1')), now),
+    ];
+    for (let step = 0; step < 12; step++) {
+      now += 1000;
+      const next = pick(decisions())();
+      if (next && typeof next !== 'string') {
+        meta = next;
+        const { id, type, target, playerId } = meta.council!.actions!.slice(-1)[0];
+        story.push(`${id} ${type} ${target ?? playerId ?? ''}`);
+      }
+    }
+    // Whatever stands and is no undo is taken back, in any order.
+    for (;;) {
+      now += 1000;
+      const left = meta.council?.actions?.filter((action) => action.type !== 'undo' && !action.undoneBy) ?? [];
+      if (left.length === 0) break;
+      const { id } = pick(left);
+      story.push(`undo ${id}`);
+      const next = undo(meta, id, now);
+      if (typeof next === 'string') throw new Error(`${next}\n${story.join('\n')}`);
+      meta = next;
+    }
+    try {
+      expect(essence(meta)).toEqual(essence(before));
+    } catch (error) {
+      (error as Error).message += `\n${story.join('\n')}`;
+      throw error;
+    }
+  },
+);
+
+describe('what the players did in the meantime stays', () => {
+  const now = T0 + 60 * MINUTE;
+  it('who was let back in and withdrew by themselves is not signed up by the undo', () => {
+    let meta = must(remove(signedUp(), 'removed', '5', now));
+    meta = must(remove(meta, 'readmitted', '5', now + 1));
+    meta = must(act(meta, 'enrol', '5', now + 2));
+    meta = must(act(meta, 'withdraw', '5', now + 3));
+    meta = undone(meta, ['m1', 'm2'], now + 4);
+    expect(meta.enrolments['5'].status).toBe('withdrawn');
+  });
+
+  it('who was let back in and signed up again gets the old place back', () => {
+    const before = signedUp();
+    let meta = must(remove(before, 'removed', '5', now));
+    meta = must(remove(meta, 'readmitted', '5', now + 1));
+    meta = must(act(meta, 'enrol', '5', now + 2));
+    expect(meta.enrolments['5'].seq).toBeGreaterThan(before.enrolments['5'].seq);
+    meta = undone(meta, ['m1'], now + 4);
+    expect(meta.enrolments['5'].seq).toBe(before.enrolments['5'].seq);
+  });
+
+  it('a team its players made anew is no reason to lose track: the undo says why it cannot', () => {
+    let meta = must(dissolve(signedUp(), now));
+    meta = ok(createTeam(meta, '1', 'Wolves', now + 1));
+    meta = must(act(meta, 'withdraw', '4', now + 2));
+    expect(undo(meta, 'm1', now + 3)).toMatch(/None of its players is free/);
+  });
+
+  it('a check-in for a start that was moved away does not come back with its player', () => {
+    let meta = move(signedUp(), now + 10 * MINUTE, now);
+    expect(meta.phase).toBe('checkin');
+    meta = { ...meta, enrolments: { ...meta.enrolments, '5': { ...meta.enrolments['5'], checkedInAt: now } } };
+    meta = must(remove(meta, 'removed', '5', now + 1));
+    meta = undone(meta, ['m1', 'm2'], now + 2);
+    expect(meta.phase).toBe('registration');
+    expect(meta.enrolments['5']).toMatchObject({ status: 'enrolled' });
+    expect(meta.enrolments['5'].checkedInAt).toBeUndefined();
+  });
+
+  it('the undo of the undo brings the check-ins back', () => {
+    let meta = move(signedUp(), now + 10 * MINUTE, now);
+    meta = { ...meta, enrolments: { ...meta.enrolments, '5': { ...meta.enrolments['5'], checkedInAt: now } } };
+    meta = undone(meta, ['m1', 'm2'], now + 2);
+    expect(meta).toMatchObject({ phase: 'checkin', startAt: now + 10 * MINUTE });
+    expect(meta.enrolments['5'].checkedInAt).toBe(now);
+  });
+
+  it('after the start it is refused, and says what to do instead', () => {
+    let meta = must(remove(signedUp(), 'removed', '5', now));
+    meta = { ...must(dissolve(move(meta, now + 10 * MINUTE, now), now)), phase: 'running' };
+    expect(undo(meta, 'm1', now)).toMatch(/Players & teams.*Standby players/);
+    expect(undo(meta, 'm2', now)).toMatch(/Cancel the tournament/);
+    expect(undo(meta, 'm3', now)).toMatch(/Players & teams/);
+  });
+});

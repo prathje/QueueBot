@@ -795,6 +795,10 @@ export const TEXT = {
     'did not fill another team. If somebody drops out you take the place and get a DM. Until only the final is left ' +
     'you cannot join queues; ' +
     'press Withdraw on the tournament message if you do not want to wait.',
+  broughtInDm: (name: string, place: number): string =>
+    `🔁 The council has brought you into **${inlineName(name, 100)}**: you are on **standby** (place ${place}). If ` +
+    'somebody drops out you take the place and get a DM. Until only the final is left you cannot join queues; press ' +
+    'Withdraw on the tournament message if you do not want to wait.',
   droppedNoCheckinDm: (name: string): string =>
     `**${inlineName(name, 100)}** has started without you: you did not check in.`,
   substitutedInDm: (name: string, teamName: string, gameGoesOn: boolean): string =>

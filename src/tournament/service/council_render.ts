@@ -126,6 +126,8 @@ export function describeEvent(state: TournamentState, event: TournamentEvent): s
       return `replaced ${mention(event.out)} by ${mention(event.in)} in **${teamLabel(state, event.teamId)}**`;
     case 'playerReinstated':
       return `brought ${mention(event.playerId)} back into **${teamLabel(state, event.teamId)}**`;
+    case 'standbyAdded':
+      return `brought ${mention(event.playerId)} in as a standby player`;
     case 'settingsChanged':
       return `changed settings (${targetName(event.target)}): ${patchText(event.patch)}`;
     case 'swissRoundAdded':
@@ -351,6 +353,27 @@ export function effectLines(before: TournamentState, after: TournamentState, now
   return lines;
 }
 
+/**
+ * What a decision leads to beyond itself, for telling whether it still leads to what was shown. Without what changes by
+ * itself while the tournament is played (the expected end, the standings).
+ */
+export function consequencePrint(before: TournamentState, after: TournamentState): string {
+  const decided = (state: TournamentState): string[] =>
+    Object.values(state.encounters)
+      .filter((encounter) => encounterOutcome(encounter).decided)
+      .map((encounter) => encounter.id);
+  const [was, is] = [new Set(decided(before)), new Set(decided(after))];
+  return JSON.stringify([
+    [...was].filter((id) => !is.has(id)),
+    [...is].filter((id) => !was.has(id)),
+    getPhase(before),
+    getPhase(after),
+    getFinalRanking(after)?.[0]?.teamId,
+    getWarnings(after).length > getWarnings(before).length,
+    after.skipped.length - before.skipped.length,
+  ]);
+}
+
 /** What the console shows at the top: warnings that wait for the council. */
 export function warningLines(state: TournamentState): string[] {
   return getWarnings(state)
@@ -384,6 +407,8 @@ function publicText(state: TournamentState, event: TournamentEvent): string | nu
       return `${mention(event.in)} plays for ${mention(event.out)} in **${teamLabel(state, event.teamId, 40)}**`;
     case 'playerReinstated':
       return `${mention(event.playerId)} is back in **${teamLabel(state, event.teamId, 40)}**`;
+    case 'standbyAdded':
+      return `${mention(event.playerId)} is a standby player now`;
     case 'settingsChanged':
       return `Changed by the council (${targetName(event.target)}): ${patchText(event.patch)}`;
     case 'swissRoundAdded':

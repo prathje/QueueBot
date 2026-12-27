@@ -296,7 +296,8 @@ export function restoreEnrolment(
   at: number,
 ): Roster {
   const enrolments = { ...roster.enrolments };
-  if (before) enrolments[playerId] = { ...before, statusSince: at };
+  // Since when somebody is out by themselves does not change by this.
+  if (before) enrolments[playerId] = isActive(before) ? { ...before, statusSince: at } : { ...before };
   else delete enrolments[playerId];
   return settle(enrolments, roster.nextSeq, rules, at).roster;
 }

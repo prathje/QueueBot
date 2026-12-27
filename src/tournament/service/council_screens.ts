@@ -7,6 +7,7 @@
 import {
   acknowledgeWarning,
   addSwissRound,
+  admitToStandby,
   changeSettings,
   dropSwissRound,
   forfeitEncounter,
@@ -44,6 +45,7 @@ import { EventBatch } from './core_log';
 import {
   Decision,
   decisionsOf,
+  consequencePrint,
   effectLines,
   findDecision,
   gameLabel,
@@ -54,21 +56,21 @@ import {
   teamLabel,
   warningLines,
 } from './council_render';
-import { applyEffect, CouncilEffect, describeEffect, inverseOf, isBeforeStartOnly } from './effects';
+import { applyEffect, CouncilEffect, isBeforeStartOnly } from './effects';
 import { electionOf, seatHolders, standings } from './election';
 import { activeEnrolments, applyEnrolment, CapacityRules } from './enrolment';
 import { openProposals, rankMaps } from './map_vote';
 import { MAX_START_AHEAD_MS } from './limits';
 import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
-import { RunSettings, runSettingsOf, standbyInUse } from './running';
-import { allTeams, membersOf, restoreWithTeam, teamById } from './teams';
+import { participantsOf, RunSettings, runSettingsOf, standbyInUse } from './running';
+import { beforeStart, MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './start_times';
+import { allTeams, membersOf, teamById } from './teams';
 import { discordTime, discordTimeWithRelative, parseLocalDateTime, START_FORMAT } from './time';
+import { takeBack } from './undo';
 
 const MINUTE = 60_000;
 /** Discord: at most this many options in a menu; two are kept for turning the page. */
 const PAGE = 23;
-/** Who gets their start back, or a tournament that goes on, has at least this long to check in. */
-export const MIN_NOTICE_MINUTES = 10;
 
 export interface FlowContext {
   record: TournamentRecord;
@@ -101,7 +103,7 @@ export type Execution =
       kind: 'meta';
       action: Pick<
         CouncilAction,
-        'type' | 'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'target' | 'effect'
+        'type' | 'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'target' | 'effect' | 'checkins'
       >;
       change(meta: ServiceMeta, now: number): ServiceMeta | null;
     }
@@ -163,9 +165,11 @@ function logProposal(
     lines?: string[];
     lead: EventType[];
     run: Extract<Execution, { kind: 'log' }>['run'];
+    /** What it leads to is part of what is confirmed: should that have changed, it is shown again. */
+    printEffects?: boolean;
   },
 ): Screen {
-  const { lead, run, lines, undo, ...rest } = input;
+  const { lead, run, lines, undo, printEffects, ...rest } = input;
   const batch = new EventBatch(ctx.state);
   const error = run(batch, { now: ctx.now, actor: 'preview', role: 'council' });
   if (error) return text(`That is not possible: ${error.message}.`);
@@ -173,6 +177,7 @@ function logProposal(
   batch.advance(ctx.now);
   return confirm({
     ...rest,
+    ...(printEffects ? { fingerprint: `${rest.fingerprint}:${consequencePrint(ctx.state, batch.state)}` } : {}),
     lines: [...(lines ?? []), ...effectLines(ctx.state, batch.state, ctx.now)],
     undo: undo ?? UNDO_LOG,
     execute: { kind: 'log', lead, run },
@@ -461,7 +466,6 @@ function effectProposal(
   ctx: FlowContext,
   effect: CouncilEffect,
   shown: Pick<Proposal, 'title' | 'lines' | 'undo' | 'danger'>,
-  undoes?: string,
 ): Screen {
   const possible = (meta: ServiceMeta, now: number): boolean =>
     beforeStart(meta, now) || (!isBeforeStartOnly(effect) && (meta.phase === 'checkin' || meta.phase === 'running'));
@@ -471,10 +475,10 @@ function effectProposal(
   if (!applyEffect(effect, ctx.meta, ctx.rules)) return text(STALE);
   return confirm({
     ...shown,
-    fingerprint: `effect:${undoes ?? ''}:${JSON.stringify(effect)}`,
+    fingerprint: `effect:${JSON.stringify(effect)}`,
     execute: {
       kind: 'meta',
-      action: undoes ? { type: 'undo', target: undoes, effect } : { type: 'effect', effect },
+      action: { type: 'effect', effect },
       change: (current, at) => (possible(current, at) ? applyEffect(effect, current, ctx.rules) : null),
     },
   });
@@ -575,6 +579,16 @@ function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
   });
 }
 
+/** Who has signed up and is not part of the tournament: removed before the start, not checked in, or out by now. */
+export function outsidersOf({ meta, state }: Pick<FlowContext, 'meta' | 'state'>): string[] {
+  if (!standbyInUse(state) || state.teams.length === 0) return [];
+  const inside = new Set(participantsOf(state));
+  return Object.values(meta.enrolments)
+    .filter(({ playerId }) => !inside.has(playerId))
+    .sort((a, b) => Number(b.status === 'removed') - Number(a.status === 'removed') || a.seq - b.seq)
+    .map(({ playerId }) => playerId);
+}
+
 function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const { state, meta } = ctx;
   if (meta.phase === 'registration' || meta.phase === 'checkin') return signUpScreen(ctx, path);
@@ -593,8 +607,14 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
               ? 'withdrawn'
               : `${team.players.length} players${team.formerPlayers.length > 0 ? `, ${team.formerPlayers.length} left` : ''}`,
           })),
-        ...(state.standby.length > 0
-          ? [{ value: 'standby', label: 'Standby players', description: `${state.standby.length} waiting` }]
+        ...(state.standby.length > 0 || outsidersOf(ctx).length > 0
+          ? [
+              {
+                value: 'standby',
+                label: 'Standby players',
+                description: `${state.standby.length} waiting; bring somebody in who is not part of it`,
+              },
+            ]
           : []),
       ],
       'Pick a team',
@@ -610,6 +630,12 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
       team ? `${name}${team.withdrawn ? ' is withdrawn' : ''}` : name,
       [
         ...(team?.players ?? state.standby).map((id) => ({ value: `p:${id}`, label: `${nameOf(ctx, id)}…` })),
+        ...(team ? [] : outsidersOf(ctx)).map((id) => ({
+          value: `admit:${id}`,
+          label: `Bring ${nameOf(ctx, id)} in as a standby player`,
+          description:
+            meta.enrolments[id].status === 'removed' ? 'removed before the start' : 'signed up, but not part of it now',
+        })),
         ...(team?.formerPlayers ?? []).map((id) => ({
           value: `back:${id}`,
           label: `Bring ${nameOf(ctx, id)} back`,
@@ -648,6 +674,17 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   }
   const colon = action.indexOf(':');
   const playerId = action.slice(colon + 1);
+  if (!team && action.startsWith('admit:')) {
+    if (!outsidersOf(ctx).includes(playerId)) return text(STALE);
+    return logProposal(ctx, {
+      title: `Bring <@${playerId}> into the tournament as a standby player`,
+      lines: ['They wait at the end of the standby list, cannot join queues meanwhile, and get a DM.'],
+      undo: 'Undo takes them out again (also of a team, if they got a place by then).',
+      fingerprint: `people:${print}`,
+      lead: ['standbyAdded'],
+      run: run((batch, as, reason) => batch.run((s) => admitToStandby(s, { playerId, reason }, as))),
+    });
+  }
   if (team && action.startsWith('back:')) {
     if (!team.formerPlayers.includes(playerId)) return text(STALE);
     const free = team.players.length < resolveSettings(settingsLevels(state)).teamSize;
@@ -739,7 +776,7 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
         (batch, as) => {
           const now = batch.state.teams.find((t) => t.id === team?.id);
           if (substitute === undefined && now && !now.withdrawn) {
-            batch.run((s) => withdrawTeam(s, { teamId: now.id, reason: 'short of a player' }, as));
+            batch.run((s) => withdrawTeam(s, { teamId: now.id, shortOf: playerId, reason: 'short of a player' }, as));
           }
         },
         (batch, as) => {
@@ -1010,44 +1047,6 @@ function pauseScreen(ctx: FlowContext, on: boolean): Screen {
   });
 }
 
-export const startTimesOf = (meta: ServiceMeta): StartTimes => ({
-  startAt: meta.startAt,
-  checkinOpensAt: meta.checkinOpensAt,
-  checkinMinutes: meta.checkinMinutes,
-});
-
-/**
- * The meta with another start. Check-in that is open stays open unless it would open later than now again; who has
- * checked in stays checked in. A time that has passed becomes one with a last chance to check in.
- */
-export function moveStart(meta: ServiceMeta, to: StartTimes, now: number): ServiceMeta {
-  const late = to.startAt <= now;
-  const startAt = late ? now + MIN_NOTICE_MINUTES * MINUTE : to.startAt;
-  const open = to.checkinOpensAt <= now || late;
-  const checkinOpensAt = open ? Math.min(to.checkinOpensAt, now) : to.checkinOpensAt;
-  const { checkin: _announced, ...announcements } = meta.announcements;
-  return {
-    ...meta,
-    startAt,
-    checkinOpensAt,
-    checkinMinutes: Math.max(1, Math.round((startAt - checkinOpensAt) / MINUTE)),
-    phase: open ? 'checkin' : 'registration',
-    checkinNotified: open,
-    // The council decided on this time: it is not postponed again for being short of check-in.
-    ...(open
-      ? {
-          checkin: {
-            ...(meta.phase === 'checkin' && meta.checkin ? meta.checkin : { openedAt: now, seenAt: now, downMs: 0 }),
-            shortenedTo: Math.max(1, Math.round((startAt - now) / MINUTE)),
-          },
-        }
-      : { announcements }),
-  };
-}
-
-const beforeStart = (meta: ServiceMeta, now: number): boolean =>
-  (meta.phase === 'registration' || meta.phase === 'checkin') && now < meta.startAt;
-
 /** "+30" (minutes) or a date and time in the time zone of the tournament. */
 export function parsePostponement(meta: ServiceMeta, raw: string, now: number): { at: number } | { error: string } {
   const typed = raw.trim();
@@ -1170,6 +1169,7 @@ function undoScreen(ctx: FlowContext, id: string): Screen {
       undo: 'This undo can be undone itself, which brings the decision back.',
       fingerprint,
       danger: true,
+      printEffects: true,
       lead: ['eventReverted'],
       run: (batch, as, reason) => {
         for (const event of [...decision.events].reverse()) {
@@ -1182,59 +1182,21 @@ function undoScreen(ctx: FlowContext, id: string): Screen {
     });
   }
 
-  const action = (meta.council?.actions ?? []).find((candidate) => candidate.id === decision.id) as CouncilAction;
-  if (action.effect) {
-    const inverse = inverseOf(action.effect, meta);
-    const lines = [`With this the council ${describeEffect(inverse)}.`];
-    return effectProposal(ctx, inverse, { title, lines, undo: 'This undo can be undone itself.' }, action.id);
-  }
-  if (!beforeStart(meta, now)) {
-    return text(
-      'The tournament has started (or is over): this cannot be undone any more.' +
-        (action.playerId === undefined ? '' : ' Use **Players & teams** instead.'),
-    );
-  }
-  if (action.playerId !== undefined) {
-    const { playerId } = action;
-    const current = Object.prototype.hasOwnProperty.call(meta.enrolments, playerId) ? meta.enrolments[playerId] : null;
-    return confirm({
-      title,
-      lines: [
-        action.enrolment?.status === 'removed'
-          ? 'They are barred from the tournament again.'
-          : 'They get back the place in the list that they had.',
-      ],
-      undo: 'This undo can be undone itself.',
-      fingerprint: `${fingerprint}:${JSON.stringify(current?.status)}`,
-      execute: {
-        kind: 'meta',
-        action: {
-          type: 'undo',
-          target: action.id,
-          playerId,
-          enrolment: current,
-          ...(current && teamById(meta, current.teamId) ? { team: teamById(meta, current.teamId)! } : {}),
-        },
-        change: (m, at) => restoreWithTeam(m, playerId, action.enrolment ?? null, action.team, rules, at),
-      },
-    });
-  }
-  const { before } = action;
-  if (!before) return text(STALE);
-  const after = startTimesOf(moveStart(meta, before, now));
+  const taken = takeBack(meta, decision.id, rules, now);
+  if ('refusal' in taken) return text(taken.refusal);
   return confirm({
     title,
-    lines: [
-      `The start is then ${discordTimeWithRelative(after.startAt)}` +
-        (after.startAt !== before.startAt ? ' (the old time has passed).' : '.'),
-      'It is announced in the weekly channel, and everybody who signed up gets a DM.',
-    ],
+    lines: taken.lines,
     undo: 'This undo can be undone itself.',
-    fingerprint: `${fingerprint}:${meta.startAt}`,
+    // What it does has to be what was shown; the minutes until the start are not.
+    fingerprint: `${fingerprint}:${JSON.stringify([taken.lines.length, taken.action.effect, meta.startAt, taken.action.enrolment?.status])}`,
     execute: {
       kind: 'meta',
-      action: { type: 'undo', target: action.id, before: startTimesOf(meta), after },
-      change: (m, at) => (beforeStart(m, at) ? moveStart(m, before, at) : null),
+      action: { type: 'undo', target: decision.id, ...taken.action },
+      change: (current, at) => {
+        const fresh = takeBack(current, decision.id, rules, at);
+        return 'refusal' in fresh ? null : fresh.meta;
+      },
     },
   });
 }

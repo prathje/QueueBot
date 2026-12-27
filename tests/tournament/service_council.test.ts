@@ -10,7 +10,7 @@ import {
   withdrawTeam,
 } from '../../src/tournament/commands';
 import { bundle, EventBatch } from '../../src/tournament/service/core_log';
-import { withAction } from '../../src/tournament/service/council';
+import { withAction } from '../../src/tournament/service/undo';
 import {
   auditText,
   describeEvent,
@@ -22,7 +22,8 @@ import {
   metaDecisions,
   publicLines,
 } from '../../src/tournament/service/council_render';
-import { moveStart, pageOf, parsePostponement, startTimesOf } from '../../src/tournament/service/council_screens';
+import { pageOf, parsePostponement } from '../../src/tournament/service/council_screens';
+import { moveStart, startTimesOf } from '../../src/tournament/service/start_times';
 import type { ServiceMeta } from '../../src/tournament/service/meta';
 import type { TournamentState } from '../../src/tournament/types';
 import { council, errorCode, MINUTE, run, started, system, T0 } from './helpers';

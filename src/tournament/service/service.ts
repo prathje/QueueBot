@@ -61,11 +61,13 @@ import {
   CouncilInteraction,
   LogDecision,
   MetaDecision,
+  NOT_COUNCIL,
   Panel,
   RefusedError,
-  withAction,
 } from './council';
-import { MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './council_screens';
+import { MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './start_times';
+import { withAction } from './undo';
+import { withFollowUp } from './cycle_data';
 import {
   activeEnrolments,
   applyEnrolment,
@@ -248,6 +250,8 @@ export interface ButtonContext {
  * has lasted this long. Somebody signing up and withdrawing in a hurry moves others to and fro; they hear nothing.
  */
 export const NOTICE_SETTLE_MS = 60 * 1000;
+/** The cached phase of a tournament that was over and goes on, until its meta says so too, see finishReopening. */
+const REOPENED = 'reopened';
 /** Registration in which nothing was changed for this long is quiet, see TournamentService.wantsFrequentTicks. */
 export const QUIET_AFTER_MS = 10 * 60 * 1000;
 /** How often a write is tried again when somebody else changed the meta in between. */
@@ -416,12 +420,14 @@ export class TournamentService {
    * looked up yet (after a start of the bot).
    */
   private deskId: string | null | undefined = undefined;
-  /** The length of the log whose settings are known to be in the meta, see syncSettings. */
   /** When it was last looked up whether the elected council members are still in the server. */
   private seatsChecked = 0;
+  /** The length of the log whose settings are known to be in the meta, see syncSettings. */
   private settingsChecked: { tournamentId: string; events: number } | null = null;
   /** The time poll of the weekly tournament and what comes of it, see weekly_cycle.ts. */
   private readonly weekly: WeeklyCycle;
+  /** Whether there may be follow-ups, see FollowUp. After a start of the bot that is not known. */
+  private followUpsLeft = true;
   /** A step was asked for (a match ended) and waits for the lock; more requests add nothing. */
   private kickQueued = false;
 
@@ -546,10 +552,11 @@ export class TournamentService {
       now: () => this.clock.now(),
       channel: () => this.councilChannel(),
       access: () => this.councilAccess(),
+      mayDecide: (member) => isCouncilMember(this.councilChannel(), member),
       lookUpNames: (playerIds) => this.lookUpNames(playerIds),
       undecidedMatches: (tournamentId) => this.runner.undecidedMatches(tournamentId),
       undecidedMatch: (matchId) => this.runner.undecidedMatch(matchId),
-      notePublicly: (matchId, by, note) => this.runner.notePublicly(matchId, by, note),
+      noteForced: (matchId, by, note) => this.runner.noteForced(matchId, by, note),
       change: (tournamentId, change) => this.lock.runExclusive(() => this.mutate(tournamentId, change)),
       decideInLog: (decision) => this.decideInLog(decision),
       decideInMeta: (decision) => this.decideInMeta(decision),
@@ -617,7 +624,7 @@ export class TournamentService {
    * whose check-in is far away and where nothing happened for a while: registration can be open for days.
    */
   wantsFrequentTicks(): boolean {
-    if (this.tickFailed || this.weekly.wantsFrequentTicks()) return true;
+    if (this.tickFailed || this.followUpsLeft || this.weekly.wantsFrequentTicks()) return true;
     return this.active !== null && !this.isQuiet(this.active.meta);
   }
 
@@ -1311,8 +1318,14 @@ export class TournamentService {
    * Cancels the active tournament of the gamemode: says so in the weekly channel (and the LFG channel), tells the
    * signed-up players by DM (best effort) and closes it in the store.
    */
-  async cancel(input: { by: string; reason: string }): Promise<ServiceResult<TournamentSnapshot>> {
+  async cancel(input: {
+    by: string;
+    reason: string;
+    /** Asked when it is their turn: whether they may (still) decide this. */
+    allowed?: () => boolean;
+  }): Promise<ServiceResult<TournamentSnapshot>> {
     return this.lock.runExclusive(async () => {
+      if (input.allowed && !input.allowed()) return { ok: false, error: NOT_COUNCIL };
       const now = this.clock.now();
       const reason = plainName(input.reason, 300);
       let record: TournamentRecord | null;
@@ -1329,6 +1342,26 @@ export class TournamentService {
       }
       if (!record) return { ok: false, error: 'This gamemode has no active tournament.' };
       const name = inlineName(record.name, 100);
+      try {
+        const known = await this.finishReopening({ record, meta: parseMeta(record.meta) });
+        if (known.meta.phase === 'running') {
+          // A game that was decided before this counts, also when the cancellation is undone.
+          await this.runner.storeDecided(known);
+          if (this.runner.pendingOutcomes() > 0) throw new Error('a result is waiting to be stored');
+          const log = await loadLog(this.store, record.id);
+          if (log && getPhase(log.state) === 'completed') {
+            this.lock.detached(() => this.kick());
+            return { ok: false, error: `**${name}** was just played to the end and cannot be cancelled.` };
+          }
+        }
+      } catch (error) {
+        console.error(`Could not cancel the tournament of gamemode ${this.gamemode.id}:`, error);
+        return {
+          ok: false,
+          error:
+            '⚠️ The tournament could not be cancelled (the storage failed), nothing has changed. Please try again.',
+        };
+      }
       try {
         // The decision is stored first. Everything after it is finishing work that the tick repeats until it is
         // done.
@@ -1384,6 +1417,7 @@ export class TournamentService {
       if (!played) return;
       this.runState = { tournamentId: id, state: played };
       await this.runner.settleRest(id, played);
+      await this.runner.correctResults(id, played);
     });
 
     await steps.run('status message', () => this.finishStatusMessage(current, null));
@@ -1590,6 +1624,8 @@ export class TournamentService {
       if (this.deskId === undefined) this.deskId = await this.councilTournament();
       // Outside the lock, and nobody waits for it.
       if (this.deskId) this.desk.request(this.deskId);
+      // Also about a tournament that is over, while another one is active.
+      this.desk.requestBehind();
     } catch (error) {
       this.tickFailed = true;
       this.busyAt = this.clock.now();
@@ -1604,6 +1640,7 @@ export class TournamentService {
     // Before anything else: an update of the ratings that failed is overdue.
     this.ports.refreshRatings();
     await steps.run('tournament', () => this.tickSteps());
+    await steps.run('follow-ups', () => this.followUp());
     let created = false;
     await steps.run('weekly', async () => {
       created = await this.weekly.step();
@@ -1660,6 +1697,7 @@ export class TournamentService {
       return;
     }
     let current = this.remember({ record, meta })!;
+    current = await this.finishReopening(current);
 
     // A cancellation that was decided but not finished (the bot went down, or a step failed).
     if (current.meta.phase === 'cancelled') {
@@ -2776,6 +2814,91 @@ export class TournamentService {
     return stored;
   }
 
+  /**
+   * A decision made a tournament that was over go on. Its log says so (the cached phase, which is stored together with
+   * the decision); this brings the meta and what is remembered of the end in line. Comes before anything else that is
+   * done with the tournament, also after a restart in between.
+   */
+  private async finishReopening(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
+    const { id, phase, status } = snapshot.record;
+    if (phase !== REOPENED || status !== 'active') return snapshot;
+    const wasCancelled = snapshot.meta.phase === 'cancelled';
+    const state = (await loadLog(this.store, id))?.state;
+    if (!state) throw new TournamentGoneError(id);
+    const current = await this.mutate(id, (meta) => this.reopenedMeta(meta));
+    for (const key of [`final:${id}`, `category:${id}`]) this.attempts.delete(key);
+    for (const key of [...this.postedIds.keys()]) {
+      if (key.startsWith(`${id}:cancelled:`) || key.startsWith(`${id}:completed:`)) this.postedIds.delete(key);
+    }
+    this.finalImages = null;
+    this.runner.reopen(id, state);
+    if (wasCancelled) this.announceGoesOn(current, state);
+    const synced = await this.syncCachedPhase(current);
+    if (synced.record.phase === REOPENED) throw new Error(`tournament ${id} could not be opened again yet`);
+    return synced;
+  }
+
+  /** Stored before a decision about a tournament that stays over, see FollowUp. */
+  private async noteFollowUp(tournamentId: string, events: number): Promise<void> {
+    this.followUpsLeft = true;
+    await this.weekly.mutate((data) => {
+      const known = data.followUps?.[tournamentId]?.events ?? events;
+      return withFollowUp(data, tournamentId, { events: Math.min(known, events) });
+    });
+  }
+
+  /**
+   * What decisions about tournaments that are over leave to do: the stored results (and with them the ratings) follow
+   * the log, the corrected ranking is posted, and the council gets its audit post. Repeated until it is done, however
+   * often the bot dies in between.
+   */
+  private async followUp(): Promise<void> {
+    if (!this.followUpsLeft) return;
+    const { followUps } = await this.weekly.mutate(() => null);
+    for (const [id, { events }] of Object.entries(followUps ?? {})) {
+      const loaded = await loadLog(this.store, id);
+      const { record, state } = loaded ?? {};
+      // An active one goes on (or is finished) by its own steps.
+      if (record && state && record.status !== 'active' && state.events.length !== events) {
+        await this.runner.correctResults(id, state);
+        if (getPhase(state) === 'completed') {
+          await this.postCorrectedRanking({ record, meta: parseMeta(record.meta) }, state);
+        }
+        if (!this.desk.hasPosted(id, state.events.length)) {
+          this.desk.request(id);
+          continue;
+        }
+      }
+      await this.weekly.mutate((data) => withFollowUp(data, id, null));
+    }
+    this.followUpsLeft = Object.keys((await this.weekly.mutate(() => null)).followUps ?? {}).length > 0;
+  }
+
+  private async postCorrectedRanking(snapshot: TournamentSnapshot, state: TournamentState): Promise<void> {
+    const { record, meta } = snapshot;
+    const content = completedAnnouncement(record, state, true);
+    const channels = { weekly: this.weeklyChannel(meta), results: this.ports.resultsChannel() };
+    for (const where of ['weekly', 'results'] as const) {
+      const { followUps } = await this.weekly.mutate(() => null);
+      const followUp = followUps?.[record.id];
+      if (!followUp || followUp.told?.[where]) continue;
+      const key = `corrected:${record.id}:${state.events.length}:${where}`;
+      if (!this.postedIds.has(key)) {
+        try {
+          const message = await channels[where]?.send({ content, allowedMentions: { parse: [] } });
+          this.postedIds.set(key, message?.id ?? null);
+        } catch (error) {
+          console.error('Could not post the corrected ranking:', error);
+          if (!this.giveUp(key, `CORRECTED RANKING NOT POSTED: ${record.name}`, error)) throw error;
+        }
+      }
+      await this.weekly.mutate((data) => {
+        const known = data.followUps?.[record.id];
+        return known ? withFollowUp(data, record.id, { ...known, told: { ...known.told, [where]: true } }) : null;
+      });
+    }
+  }
+
   /** The meta of a tournament that was over and goes on; null when it is in that state already. */
   private reopenedMeta(meta: ServiceMeta): ServiceMeta | null {
     const now = this.clock.now();
@@ -2806,7 +2929,10 @@ export class TournamentService {
     await this.lock.runExclusive(async () => {
       const first = await this.store.load(id);
       if (!first) throw new RefusedError(TEXT.unknownTournament);
-      let snapshot: TournamentSnapshot = { record: first.record, meta: parseMeta(first.record.meta) };
+      let snapshot: TournamentSnapshot = await this.finishReopening({
+        record: first.record,
+        meta: parseMeta(first.record.meta),
+      });
       if (first.record.status === 'active' && snapshot.meta.phase === 'running') {
         // A game that was decided before this counts; the decision must not turn it into something else.
         await this.runner.storeDecided(snapshot);
@@ -2840,11 +2966,9 @@ export class TournamentService {
           }
         }
       }
-      if (reopened) {
-        // The meta first: were it the other way round and the bot died, the tick would finish the end once more.
-        snapshot = await this.mutate(id, (meta) => this.reopenedMeta(meta));
-        cache = { status: 'active', phase: snapshot.meta.phase };
-      }
+      // With this phase the log says by itself that the meta has yet to follow, see finishReopening.
+      if (reopened) cache = { status: 'active', phase: REOPENED };
+      else if (isOver) await this.noteFollowUp(id, before.events.length);
 
       let attempted: TournamentEvent[] = [];
       let state: TournamentState;
@@ -2893,28 +3017,14 @@ export class TournamentService {
     const loaded = await this.store.load(id);
     if (!loaded) return;
     let snapshot: TournamentSnapshot = { record: loaded.record, meta: parseMeta(loaded.record.meta) };
+    snapshot = await this.finishReopening(snapshot);
     snapshot = await this.syncSettings(snapshot, state);
 
     if (done.reopened) {
-      for (const key of [`final:${id}`, `category:${id}`]) this.attempts.delete(key);
-      for (const key of [...this.postedIds.keys()]) {
-        if (key.startsWith(`${id}:cancelled:`) || key.startsWith(`${id}:completed:`)) this.postedIds.delete(key);
-      }
-      this.finalImages = null;
-      this.runner.reopen(id, state);
-      if (before.cancelled) this.announceGoesOn(snapshot, state);
       await this.runTick();
     } else if (done.isOver) {
       // Another tournament is active, or it stays cancelled: only the results (and the ranking) are corrected.
-      await this.runner.correctResults(id, state);
-      if (getPhase(state) === 'completed') {
-        const content = completedAnnouncement(snapshot.record, state, true);
-        for (const channel of [this.weeklyChannel(snapshot.meta), this.ports.resultsChannel()]) {
-          await channel
-            ?.send({ content, allowedMentions: { parse: [] } })
-            .catch((error) => console.error('Could not post the corrected ranking:', error));
-        }
-      }
+      await this.followUp();
     } else if (state.cancelled && !before.cancelled) {
       // A cancellation that had been undone is back.
       snapshot = await this.mutate(id, (meta) =>
@@ -2953,6 +3063,8 @@ export class TournamentService {
     for (const playerId of new Set([...everybody(before), ...everybody(after)])) {
       const [was, is] = [teamOf(before, playerId), teamOf(after, playerId)];
       if (is && !is.withdrawn && was?.id !== is.id) texts.set(playerId, TEXT.putIntoTeamDm(name, is.name));
+      else if (!is && !was && after.standby.includes(playerId) && !before.standby.includes(playerId))
+        texts.set(playerId, TEXT.broughtInDm(name, after.standby.indexOf(playerId) + 1));
       else if (!is && !after.standby.includes(playerId)) texts.set(playerId, TEXT.removedByCouncilDm(name));
       else if (!is && was) texts.set(playerId, TEXT.standbyDm(name, after.standby.indexOf(playerId) + 1));
       else if (is && was && is.withdrawn && !was.withdrawn) texts.set(playerId, TEXT.teamOutByCouncilDm(name, is.name));

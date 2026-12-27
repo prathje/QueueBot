@@ -1,0 +1,370 @@
+/**
+ * Taking back the council's decisions that are not in the core's log (CouncilAction). Pure.
+ *
+ * The decisions can be undone in any order, and an undo is a decision like any other. So an undo does not simply put
+ * back what its decision replaced (that may hold what another decision did): what applies follows from the decisions
+ * that still stand after it, and what the players did themselves in the meantime stays.
+ */
+import { applyEffect, CouncilEffect, describeEffect, inverseOf, isBeforeStartOnly } from './effects';
+import { electionOf } from './election';
+import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment, isActive } from './enrolment';
+import { mapVoteOf } from './map_vote';
+import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
+import { beforeStart, checkinsOf, moveStart, startTimesOf, withCheckins } from './start_times';
+import { membersOf, PremadeTeam, restoreWithTeam, teamById, teamsOf } from './teams';
+import { discordTimeWithRelative } from './time';
+
+/** Marks an action as undone (or as standing again); an undo that is undone brings its own target back. */
+function toggle(actions: CouncilAction[], id: string, undoneBy: string | undefined): void {
+  const index = actions.findIndex((action) => action.id === id);
+  if (index < 0) return;
+  const { undoneBy: _old, ...rest } = actions[index];
+  actions[index] = { ...rest, ...(undoneBy ? { undoneBy } : {}) };
+  const { type, target } = actions[index];
+  if (type === 'undo' && target) toggle(actions, target, undoneBy ? undefined : id);
+}
+
+/** The meta with one more action in its record. */
+export function withAction(meta: ServiceMeta, action: Omit<CouncilAction, 'id'>): ServiceMeta {
+  const actions = [...(meta.council?.actions ?? [])];
+  const id = `m${actions.length + 1}`;
+  if (action.type === 'undo' && action.target) toggle(actions, action.target, id);
+  actions.push({ id, ...action });
+  return { ...meta, council: { ...meta.council, actions } };
+}
+
+export type TakenBack =
+  | {
+      /** Without the record of the undo itself. */
+      meta: ServiceMeta;
+      /** What the record needs so that this undo can be undone. */
+      action: Pick<CouncilAction, 'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'effect' | 'checkins'>;
+      lines: string[];
+    }
+  /** Why not, and what to do instead. */
+  | { refusal: string };
+
+const STARTED = 'The tournament has started (or is over): this cannot be undone any more.';
+
+export function takeBack(meta: ServiceMeta, id: string, rules: CapacityRules, now: number): TakenBack {
+  const actions = [...(meta.council?.actions ?? [])];
+  const target = actions.find((action) => action.id === id);
+  if (!target || target.undoneBy) return { refusal: 'There is nothing to undo here (any more).' };
+  let root = target;
+  while (root.type === 'undo') {
+    const next = actions.find((action) => action.id === root.target);
+    if (!next) return { refusal: 'What this took back is not known any more.' };
+    root = next;
+  }
+  const after = [...actions];
+  toggle(after, id, 'next');
+  if (root.effect) return takeBackEffect(meta, root.effect, after, rules, now);
+  if (root.playerId !== undefined) return takeBackRemoval(meta, target, root, after, rules, now);
+  if (root.before) return takeBackMove(meta, target, actions, after, now);
+  return { refusal: 'This cannot be undone: the match it ended is gone.' };
+}
+
+const stillStands = (action: CouncilAction | undefined): string =>
+  action
+    ? `Nothing changes by this alone: \`${action.id}\` still stands.`
+    : 'Nothing changes: it is like this already.';
+
+// --- maps, teams, the election -----------------------------------------------------------------------------------
+
+const keyOf = (effect: CouncilEffect): string => {
+  switch (effect.kind) {
+    case 'teamDissolved':
+    case 'teamRestored':
+      return `team:${effect.team.id}`;
+    case 'mapRemoved':
+    case 'mapRestored':
+      return `map:${effect.map}`;
+    case 'electionClosed':
+    case 'electionReopened':
+      return 'election';
+    case 'candidateOut':
+    case 'candidateBack':
+      return `candidate:${effect.playerId}`;
+  }
+};
+
+/** Whether the tournament is as the decision wants it. */
+function applies(meta: ServiceMeta, effect: CouncilEffect): boolean {
+  switch (effect.kind) {
+    case 'teamDissolved':
+    case 'teamRestored':
+      return teamById(meta, effect.team.id) === null;
+    case 'mapRemoved':
+    case 'mapRestored':
+      return mapVoteOf(meta).proposals.some((proposal) => proposal.map === effect.map && proposal.removed === true);
+    case 'electionClosed':
+    case 'electionReopened':
+      return electionOf(meta).closed === true;
+    case 'candidateOut':
+    case 'candidateBack':
+      return electionOf(meta).barred?.includes(effect.playerId) === true;
+  }
+}
+
+const INSTEAD: Partial<Record<CouncilEffect['kind'], string>> = {
+  teamDissolved: 'The teams are made: change them with **Players & teams** on the console.',
+  mapRemoved: 'The maps of the tournament are fixed.',
+  electionClosed: 'The votes are counted. An administrator can give somebody access to this channel.',
+};
+
+function takeBackEffect(
+  meta: ServiceMeta,
+  decided: CouncilEffect,
+  after: readonly CouncilAction[],
+  rules: CapacityRules,
+  now: number,
+): TakenBack {
+  const key = keyOf(decided);
+  const early = beforeStart(meta, now);
+  if (!early && (isBeforeStartOnly(decided) || (meta.phase !== 'checkin' && meta.phase !== 'running'))) {
+    return { refusal: `${STARTED} ${INSTEAD[decided.kind] ?? ''}`.trim() };
+  }
+  const standing = after.filter(
+    (action) => action.type === 'effect' && !action.undoneBy && action.effect && keyOf(action.effect) === key,
+  );
+  const wanted = standing.length > 0;
+  if (applies(meta, decided) === wanted) {
+    return { meta, action: {}, lines: [stillStands(standing[standing.length - 1])] };
+  }
+  let effect: CouncilEffect = wanted ? decided : inverseOf(decided, meta);
+  if (decided.kind === 'teamDissolved') {
+    const team = teamById(meta, decided.team.id);
+    if (wanted && team) {
+      const members = membersOf(meta, team.id).map((member) => member.playerId);
+      effect = { kind: 'teamDissolved', team, members };
+    } else {
+      effect = teamToRestore(meta, decided, after);
+    }
+  }
+  const applied = applyEffect(effect, meta, rules);
+  const changed =
+    applied && effect.kind === 'teamRestored' ? withFirstCaptain(applied, effect.team.id, after) : applied;
+  if (!changed && effect.kind === 'teamRestored') {
+    // Its players are off the list by other decisions: each comes back into the team when theirs is undone.
+    const { members } = effect;
+    const away = after.filter(
+      ({ type, playerId, undoneBy }) => type === 'removed' && !undoneBy && members.includes(playerId as string),
+    );
+    if (away.length > 0) {
+      const ids = away.map((action) => `\`${action.id}\``).join(', ');
+      return {
+        meta,
+        action: {},
+        lines: [`None of its players is signed up: they come back into it when ${ids} is undone.`],
+      };
+    }
+  }
+  if (!changed) {
+    return {
+      refusal:
+        decided.kind === 'teamDissolved'
+          ? 'None of its players is free: they are in other teams by now, or not signed up any more. When they are ' +
+            'free this can be undone; they can also make the team again themselves.'
+          : 'That is not possible (any more): the tournament has changed.',
+    };
+  }
+  return { meta: changed, action: { effect }, lines: [`With this the council ${describeEffect(effect)}.`] };
+}
+
+type Dissolved = Extract<CouncilEffect, { kind: 'teamDissolved' | 'teamRestored' }>;
+
+const dissolves = (action: CouncilAction, teamId: string): boolean =>
+  action.effect?.kind === 'teamDissolved' && action.effect.team.id === teamId;
+
+/** The team a player was in when a decision last took them out of one, as far as these decisions tell. */
+function lastTeamOf(actions: readonly CouncilAction[], playerId: string): string | undefined {
+  for (const { playerId: about, team, effect } of [...actions].reverse()) {
+    if (about === playerId && team) return team.id;
+    if (effect?.kind === 'teamDissolved' && effect.members.includes(playerId)) return effect.team.id;
+  }
+  return undefined;
+}
+
+/**
+ * The team as it was when it was dissolved the last time, and with those of its players who were removed before that
+ * and are back since.
+ */
+function teamToRestore(meta: ServiceMeta, decided: Dissolved, actions: readonly CouncilAction[]): CouncilEffect {
+  const teamId = decided.team.id;
+  let index = actions.length - 1;
+  while (index >= 0 && !dissolves(actions[index], teamId)) index--;
+  const last = (actions[index]?.effect ?? decided) as Dissolved;
+  const back = activeEnrolments(meta)
+    .map((enrolment) => enrolment.playerId)
+    .filter((playerId) => {
+      const about = (from: number, to: number) =>
+        actions.slice(from, to).some((action) => action.playerId === playerId);
+      const removed = actions.some(
+        (action) => action.playerId === playerId && action.type === 'removed' && !action.undoneBy,
+      );
+      return (
+        !removed &&
+        lastTeamOf(actions.slice(0, index), playerId) === teamId &&
+        about(0, index) &&
+        about(index, Infinity)
+      );
+    });
+  return { kind: 'teamRestored', team: last.team, members: [...new Set([...last.members, ...back])] };
+}
+
+/** The captain a team had before the council had anything to do with it leads it again, if they are back in it. */
+function withFirstCaptain(meta: ServiceMeta, teamId: string, actions: readonly CouncilAction[]): ServiceMeta {
+  const team = teamById(meta, teamId);
+  const captain = actions
+    .map(({ team: known, effect }) => (known?.id === teamId ? known : effect && 'team' in effect ? effect.team : null))
+    .find((known) => known?.id === teamId)?.captain;
+  if (!team || !captain || team.captain === captain) return meta;
+  if (!membersOf(meta, teamId).some((member) => member.playerId === captain)) return meta;
+  return { ...meta, premade: { ...teamsOf(meta), teams: { ...teamsOf(meta).teams, [teamId]: { ...team, captain } } } };
+}
+
+// --- the sign-up list ---------------------------------------------------------------------------------------------
+
+/** How a player's sign-up was at some moment: before the action with this index, or now. */
+interface Known {
+  index: number;
+  enrolment: Enrolment | null;
+  team: PremadeTeam | undefined;
+}
+
+function takeBackRemoval(
+  meta: ServiceMeta,
+  target: CouncilAction,
+  root: CouncilAction,
+  after: readonly CouncilAction[],
+  rules: CapacityRules,
+  now: number,
+): TakenBack {
+  const playerId = root.playerId as string;
+  if (!beforeStart(meta, now)) {
+    return {
+      refusal:
+        `${STARTED} ` +
+        (root.type === 'removed'
+          ? `To let <@${playerId}> play after all, use **Players & teams** → **Standby players** on the console.`
+          : 'The sign-up is over; who plays is removed with **Players & teams** on the console.'),
+    };
+  }
+  const current = Object.prototype.hasOwnProperty.call(meta.enrolments, playerId) ? meta.enrolments[playerId] : null;
+  const currentTeam = teamById(meta, current?.teamId) ?? undefined;
+  const action = { playerId, enrolment: current, ...(currentTeam ? { team: currentTeam } : {}) };
+  const about = after.map((entry, index) => ({ entry, index })).filter(({ entry }) => entry.playerId === playerId);
+  const standing = about.filter(({ entry }) => entry.type !== 'undo' && !entry.undoneBy);
+  const last = standing[standing.length - 1]?.entry;
+  const enrolment = (type: 'remove' | 'reinstate', line: string): TakenBack => {
+    const result = applyEnrolment(meta, { type, playerId, at: now }, rules);
+    if (!result.changed) return { meta, action, lines: [stillStands(last)] };
+    const { enrolments, nextSeq } = result.roster;
+    return { meta: { ...meta, enrolments, nextSeq }, action, lines: [line] };
+  };
+  if (last?.type === 'removed') return enrolment('remove', 'They are barred from the tournament again.');
+
+  // Not barred. The newest sign-up (or withdrawal) of their own counts: not one that a decision made.
+  const byCouncil = (record: Enrolment): boolean =>
+    record.status === 'removed' ||
+    (record.status === 'withdrawn' && about.some(({ entry }) => entry.at === record.statusSince));
+  const history: Known[] = [
+    ...about.map(({ entry, index }) => ({ index, enrolment: entry.enrolment ?? null, team: entry.team })),
+    { index: after.length, enrolment: current, team: currentTeam },
+  ];
+  const own = history.reverse().find((known) => known.enrolment && !byCouncil(known.enrolment));
+  const removal = standing.reverse().find(({ entry }) => entry.type === 'removed');
+  if (!own?.enrolment || (removal && own.index <= removal.index)) {
+    return enrolment('reinstate', 'They can sign up again.');
+  }
+  let restored = own.enrolment;
+  if (own.index === after.length) {
+    // They signed up again meanwhile: they only get back their place in the list.
+    const had = target.enrolment;
+    if (root.type !== 'removed' || !had || !isActive(had) || !isActive(restored) || had.seq >= restored.seq) {
+      return { meta, action, lines: ['Nothing changes: what they did themselves in the meantime stays.'] };
+    }
+    restored = { ...restored, seq: had.seq, signedUpAt: had.signedUpAt };
+  }
+  // Checked in for a start that was moved away.
+  if (meta.phase === 'registration') {
+    const { checkedInAt: _checkedInAt, ...rest } = restored;
+    restored = rest;
+  }
+  const team = teamToRejoin(meta, playerId, own, after);
+  const back = restoreWithTeam(meta, playerId, restored, team, rules, now);
+  return {
+    meta: team ? withFirstCaptain(back, team.id, after) : back,
+    action,
+    lines: [isActive(restored) ? 'They get back the place in the list that they had.' : 'They can sign up again.'],
+  };
+}
+
+/** The premade team they were in, unless the council dissolved it (and that stands). */
+function teamToRejoin(
+  meta: ServiceMeta,
+  playerId: string,
+  own: Known,
+  actions: readonly CouncilAction[],
+): PremadeTeam | undefined {
+  const dissolved = (teamId: string): boolean =>
+    actions.some(
+      ({ type, effect, undoneBy }) =>
+        type === 'effect' && !undoneBy && effect?.kind === 'teamDissolved' && effect.team.id === teamId,
+    );
+  if (own.team) return dissolved(own.team.id) ? undefined : own.team;
+  // They were in none because it was dissolved, which was taken back only after this: then it is back without them. It
+  // may not list them, if they were off the list themselves when it was dissolved.
+  const at = (id: string | undefined): number => actions.findIndex((action) => action.id === id);
+  for (let index = own.index - 1; index >= 0; index--) {
+    const { effect, undoneBy } = actions[index];
+    if (effect?.kind !== 'teamDissolved' || dissolved(effect.team.id) || at(undoneBy) < own.index) continue;
+    const wasAway =
+      lastTeamOf(actions.slice(0, index), playerId) === effect.team.id &&
+      actions.slice(index + 1, own.index).some((action) => action.playerId === playerId);
+    if (effect.members.includes(playerId) || wasAway) return teamById(meta, effect.team.id) ?? effect.team;
+  }
+  return undefined;
+}
+
+// --- the start -------------------------------------------------------------------------------------------------------
+
+function takeBackMove(
+  meta: ServiceMeta,
+  target: CouncilAction,
+  before: readonly CouncilAction[],
+  after: readonly CouncilAction[],
+  now: number,
+): TakenBack {
+  if (!beforeStart(meta, now)) {
+    return {
+      refusal: `${STARTED} If it must not be played now, use **Cancel the tournament** on the console.`,
+    };
+  }
+  const moves = (actions: readonly CouncilAction[]) => actions.filter((action) => action.type === 'startMoved');
+  const lastOf = (actions: readonly CouncilAction[]) =>
+    moves(actions)
+      .filter((action) => !action.undoneBy)
+      .pop();
+  const startBy = (actions: readonly CouncilAction[]): StartTimes | undefined =>
+    lastOf(actions)?.after ?? moves(actions)[0]?.before;
+  const [was, is] = [startBy(before), startBy(after)];
+  if (!is) return { refusal: 'The start before that is not known any more.' };
+  if (was && was.startAt === is.startAt && was.checkinOpensAt === is.checkinOpensAt) {
+    return { meta, action: {}, lines: [stillStands(lastOf(after))] };
+  }
+  let moved = moveStart(meta, is, now);
+  const checkins = checkinsOf(meta);
+  const cleared = moved.phase === 'registration' && Object.keys(checkins).length > 0;
+  if (moved.phase === 'checkin' && target.checkins) moved = withCheckins(moved, target.checkins);
+  return {
+    meta: moved,
+    action: { before: startTimesOf(meta), after: startTimesOf(moved), ...(cleared ? { checkins } : {}) },
+    lines: [
+      `The start is then ${discordTimeWithRelative(moved.startAt)}` +
+        (moved.startAt !== is.startAt ? ' (the old time has passed).' : '.'),
+      ...(cleared ? ['Check-in closes until then: everybody has to check in again.'] : []),
+      'It is announced in the weekly channel, and everybody who signed up gets a DM.',
+    ],
+  };
+}

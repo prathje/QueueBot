@@ -111,10 +111,18 @@ interface LiveEntry {
   autoMove: boolean;
   /** null while the match is being set up. */
   handle: LiveMatch | null;
+  /** The voice channels of the game before that it takes over. */
+  kept?: KeptVoice;
   /** The match has an outcome (completed or cancelled); its channels are still there until it closes. */
   ended: boolean;
   /** The time for a result ran out: when the council was last told, and how many reminders it got. */
   undecided?: { toldAt: number; reminders: number };
+}
+
+/** Said by the council about a result it forces: why (for the council), and what everybody may read. */
+export interface ForcedNote {
+  reason?: string;
+  publicNote?: string;
 }
 
 /** The voice channels of an encounter between two of its games: the players stay in them, see voiceClosing. */
@@ -123,6 +131,8 @@ interface KeptVoice {
   channelIds: [string, string];
   players: string[];
   since: number;
+  /** As LiveEntry.autoMove. */
+  autoMove: boolean;
 }
 
 /** Where a game stood at some moment, for the council. */
@@ -313,8 +323,8 @@ export class TournamentRunner {
   private readonly keptVoice = new Map<string, KeptVoice>();
   /** Per tournament: the length of the log for which the stored results are known to say what the log says. */
   private readonly corrected = new Map<string, number>();
-  /** See notePublicly. */
-  private readonly publicNotes = new Map<string, Map<string, string>>();
+  /** See noteForced. */
+  private readonly forcedNotes = new Map<string, Map<string, ForcedNote>>();
   private readonly voice: VoiceMover;
   private stopped = false;
 
@@ -369,10 +379,10 @@ export class TournamentRunner {
     return this.outcomes.length;
   }
 
-  /** What everybody may read about the result the council forces on this match; stored with the result. */
-  notePublicly(matchId: string, by: string, note: string): void {
+  /** What somebody of the council says about the result they force on this match; stored with the result. */
+  noteForced(matchId: string, by: string, note: ForcedNote): void {
     // By person: two may decide the match at the same moment, and only one of them does.
-    this.publicNotes.set(matchId, new Map(this.publicNotes.get(matchId)).set(by, note));
+    this.forcedNotes.set(matchId, new Map(this.forcedNotes.get(matchId)).set(by, note));
   }
 
   // --- the step ----------------------------------------------------------------------------------------------------
@@ -506,6 +516,7 @@ export class TournamentRunner {
               refuse('the game has a result already');
               continue;
             }
+            const first = batch.events.length;
             const reported = batch.run((current) =>
               reportGame(
                 current,
@@ -523,6 +534,7 @@ export class TournamentRunner {
               continue;
             }
             verdicts.set(result.matchId, { accepted: true, rated });
+            bundle(batch.events.slice(first), ['gameReported']);
             batch.advance(now);
           }
           return batch.events;
@@ -704,10 +716,11 @@ export class TournamentRunner {
       }
       if (reported.events.length > 0) {
         const decision = bundle(batch.events, ['gameReported']);
-        const publicNote = forced ? this.publicNotes.get(entry.matchId)?.get(event.forcedBy ?? '') : undefined;
+        const said = forced ? this.forcedNotes.get(entry.matchId)?.get(event.forcedBy ?? '') : undefined;
         const lead = batch.events.find((candidate) => candidate.id === decision);
-        if (lead && publicNote) lead.publicNote = publicNote;
-        const note = this.resultNote(state, outcome);
+        if (lead && said?.publicNote) lead.publicNote = said.publicNote;
+        if (lead?.type === 'gameReported' && said?.reason) lead.reason = said.reason;
+        const note = this.resultNote(state, outcome, said?.reason);
         notes.push(decision ? { council: note, undo: decision } : note);
       }
       batch.advance(now);
@@ -755,7 +768,7 @@ export class TournamentRunner {
   }
 
   /** "Red wins", for the council: how the votes stood and how long the game took. A very short game is flagged. */
-  private resultNote(state: TournamentState, outcome: Outcome): string {
+  private resultNote(state: TournamentState, outcome: Outcome, reason?: string): string {
     const { entry, event, game } = outcome;
     const name = (teamId: string): string => `**${inlineName(this.teamName(state, teamId), 60)}**`;
     const redWon = event.winningTeam === 1;
@@ -767,9 +780,10 @@ export class TournamentRunner {
     const link = game.channelId ? ` <#${game.channelId}>` : '';
     if (event.resultSource === 'forced') {
       const by = event.forcedBy ? ` (<@${event.forcedBy}>)` : '';
+      const why = reason ?? event.detail;
       return (
         `🛠️ The result of ${where} was set by the council${by}: ${winner} wins against ${loser}` +
-        `${event.detail ? ` (${inlineName(event.detail, 200)})` : ''}. ${facts}`
+        `${why ? ` (${inlineName(why, 200)})` : ''}. ${facts}`
       );
     }
     const limit = runSettingsOf(state.encounters[entry.encounterId]?.settings ?? { extra: {} }).suspiciousGameMinutes;
@@ -965,6 +979,7 @@ export class TournamentRunner {
         continue;
       }
       const notReady = event.notReadyPlayers ?? [];
+      let undo: string | null = null;
       try {
         const now = this.host.now();
         await appendToLog(
@@ -997,6 +1012,7 @@ export class TournamentRunner {
                 ),
               );
             }
+            undo = bundle(batch.events, ['noShowRecorded']);
             return batch.events;
           },
           this.cacheFor(snapshot.meta),
@@ -1010,7 +1026,9 @@ export class TournamentRunner {
       await this.host.tellCouncil(
         snapshot.record.id,
         `⏱️ Ready-up timed out in **${inlineName(entry.title, 100)}**: ${link}. Not ready: ${mentions(notReady)}. ` +
-          `The match waits for you (setting \`onReadyTimeout: council\`). ${how}`,
+          `The match waits for you (setting \`onReadyTimeout: council\`). ${how}` +
+          (undo ? '\nThe no-shows are recorded; Undo clears them.' : ''),
+        undo ?? undefined,
       );
     }
   }
@@ -1155,6 +1173,10 @@ export class TournamentRunner {
       }
     }
 
+    for (const [encounterId, kept] of this.keptVoice) {
+      const encounter = state.encounters[encounterId];
+      if (kept.tournamentId === tournamentId && encounter) kept.autoMove = this.autoMove(state, encounter);
+    }
     this.releaseKeptVoice(tournamentId, (id) => !state.paused && active.some(({ encounter }) => encounter.id === id));
     this.gatherAll(tournamentId, state);
     snapshot = await this.announce(snapshot, state, failures);
@@ -1318,7 +1340,8 @@ export class TournamentRunner {
     };
     const kept = this.keptVoice.get(encounter.id);
     this.keptVoice.delete(encounter.id);
-    if (kept) {
+    if (kept) entry.kept = kept;
+    if (kept && entry.autoMove) {
       // Who was replaced between the games does not stay with the team.
       const left = kept.players.filter((playerId) => !teamA.includes(playerId) && !teamB.includes(playerId));
       void this.voice.release(tournamentId, left, kept.channelIds);
@@ -1358,7 +1381,7 @@ export class TournamentRunner {
       },
       onClose: () => {
         this.voice.forget(entry.matchId);
-        this.publicNotes.delete(entry.matchId);
+        this.forcedNotes.delete(entry.matchId);
         if (this.live.get(encounter.id) === entry) this.live.delete(encounter.id);
         if (!this.stopped) this.host.kick();
       },
@@ -1370,6 +1393,8 @@ export class TournamentRunner {
       entry.handle = await this.host.ports.createMatch(spec);
     } catch (error) {
       if (this.live.get(encounter.id) === entry) this.live.delete(encounter.id);
+      // The next attempt takes the channels over, or the players get back to the lounge should none come soon.
+      if (kept?.channelIds.some((id) => this.host.guild.channels.cache.has(id))) this.keptVoice.set(encounter.id, kept);
       await this.creationFailed(tournamentId, names.title, encounter.id, error);
       return null;
     }
@@ -1481,6 +1506,8 @@ export class TournamentRunner {
    * back to the lounge first, so that nobody is thrown out of voice.
    */
   private async voiceClosing(entry: LiveEntry, channelIds: [string | null, string | null]): Promise<'delete' | 'keep'> {
+    // The match could not be set up: they stay for the next attempt.
+    if (!entry.handle && entry.kept && !this.stopped) return 'keep';
     if (!entry.autoMove) return 'delete';
     const players = [...entry.teamA, ...entry.teamB];
     const [red, blue] = channelIds;
@@ -1490,6 +1517,7 @@ export class TournamentRunner {
         channelIds: [red, blue],
         players,
         since: this.host.now(),
+        autoMove: entry.autoMove,
       });
       return 'keep';
     }
@@ -1530,7 +1558,7 @@ export class TournamentRunner {
   }
 
   private async deleteKeptVoice(kept: KeptVoice): Promise<void> {
-    await this.voice.release(kept.tournamentId, kept.players, kept.channelIds);
+    if (kept.autoMove) await this.voice.release(kept.tournamentId, kept.players, kept.channelIds);
     for (const id of kept.channelIds) {
       try {
         await this.host.guild.channels.cache.get(id)?.delete();
@@ -1780,7 +1808,7 @@ export class TournamentRunner {
             batch.run((current) =>
               withdrawTeam(
                 current,
-                { teamId: team.id, reason: 'a player withdrew and there is no standby player' },
+                { teamId: team.id, shortOf: playerId, reason: 'a player withdrew and there is no standby player' },
                 AS_COUNCIL(now),
               ),
             );
@@ -1876,6 +1904,8 @@ export class TournamentRunner {
   reopen(tournamentId: string, state: TournamentState): void {
     this.released.set(tournamentId, new Set(participantsOf(state)));
     this.corrected.delete(tournamentId);
+    // A result that was stored while the tournament was over.
+    this.recovered.delete(tournamentId);
     // Every game gets its link again.
     this.linked.clear();
   }

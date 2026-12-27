@@ -19,6 +19,7 @@ import {
   ButtonInteraction,
   ButtonStyle,
   Guild,
+  GuildMember,
   Message,
   ModalBuilder,
   ModalSubmitInteraction,
@@ -47,15 +48,16 @@ import {
   renderConsole,
   undoRow,
 } from './council_render';
-import { FlowContext, pageOf, Proposal, Screen, screenOf } from './council_screens';
+import { FlowContext, outsidersOf, pageOf, Proposal, Screen, screenOf } from './council_screens';
 import { activeEnrolments } from './enrolment';
 import { buttonId } from './ids';
-import { CouncilAction, CouncilMeta, parseMeta, ServiceMeta } from './meta';
+import { CouncilMeta, parseMeta, ServiceMeta } from './meta';
 import type { LiveMatch } from './ports';
 import { capacityRulesOf, TEXT } from './render';
 import type { RunnerSnapshot } from './runner';
 import { isGone } from './status_message';
 import { withTimeout } from './timeout';
+import { withAction } from './undo';
 
 /** A menu that was not touched for this long has expired. */
 export const FLOW_TTL_MS = 15 * 60 * 1000;
@@ -68,6 +70,11 @@ const POSTS_AT_ONCE = 10;
 /** A change of the council channel this long ago can still be the reason for what the diff found. */
 const AUDIT_WINDOW_MS = 10 * 60 * 1000;
 const FORCE_MS = 20 * 1000;
+/**
+ * A request of a sync that takes longer is given up and repeated with the next one: the audit log must not end because
+ * one answer never comes. Longer than discord.js itself waits for an answer, so nothing is posted twice.
+ */
+const REQUEST_MS = 60 * 1000;
 const STOP_MS = 10 * 1000;
 
 export type CouncilInteraction =
@@ -77,6 +84,8 @@ export type CouncilInteraction =
   | ModalSubmitInteraction;
 type Row = ActionRowBuilder<ButtonBuilder> | ActionRowBuilder<StringSelectMenuBuilder>;
 export type Panel = string | { content: string; components: Row[] };
+
+export const NOT_COUNCIL = 'You are not in the council (any more).';
 
 /** Nothing was changed; the message says why. */
 export class RefusedError extends Error {}
@@ -101,17 +110,23 @@ export interface DeskHost {
   now(): number;
   channel(): TextChannel | null;
   access(): MatchExtraAccess[];
+  /** Whether this member is in the council at this moment. */
+  mayDecide(member: GuildMember | null): boolean;
   lookUpNames(playerIds: readonly string[]): Promise<Record<string, string>>;
   undecidedMatches(tournamentId: string): FlowContext['live'];
   undecidedMatch(matchId: string): LiveMatch | null;
-  /** What everybody may read about a forced result; it goes into the log with the result. */
-  notePublicly(matchId: string, by: string, note: string): void;
+  /** Why somebody forces a result (for the council) and what everybody may read; it goes into the log with the result. */
+  noteForced(matchId: string, by: string, note: { reason?: string; publicNote?: string }): void;
   /** Changes the meta under the lock. */
   change(tournamentId: string, change: (meta: ServiceMeta) => ServiceMeta | null): Promise<RunnerSnapshot>;
   /** Both run under the lock, store the decision and bring matches, messages and players in line with it. */
   decideInLog(decision: LogDecision): Promise<void>;
   decideInMeta(decision: MetaDecision): Promise<void>;
-  cancel(input: { by: string; reason: string }): Promise<{ ok: true } | { ok: false; error: string }>;
+  cancel(input: {
+    by: string;
+    reason: string;
+    allowed: () => boolean;
+  }): Promise<{ ok: true } | { ok: false; error: string }>;
   detached<T>(start: () => T): T;
 }
 
@@ -129,8 +144,11 @@ interface Flow {
   /** The state of a confirm step: it is being carried out, or done. */
   state: 'open' | 'busy' | 'done';
   touchedAt: number;
+  /** Who clicked last, for asking again whether they are in the council when it is their turn. */
+  member: GuildMember | null;
 }
 
+const TOO_LATE = 'The match was decided a moment ago.';
 const EXPIRED =
   'This menu has expired (it was left open too long, or the bot was restarted). Nothing was changed. Open it again from ' +
   'the console.';
@@ -146,24 +164,7 @@ export const CONSOLE_ROOTS = [
   'votes',
 ];
 
-/** Marks an action as undone (or as standing again); an undo that is undone brings its own target back. */
-function toggle(actions: CouncilAction[], id: string, undoneBy: string | undefined): void {
-  const index = actions.findIndex((action) => action.id === id);
-  if (index < 0) return;
-  const { undoneBy: _old, ...rest } = actions[index];
-  actions[index] = { ...rest, ...(undoneBy ? { undoneBy } : {}) };
-  const { type, target } = actions[index];
-  if (type === 'undo' && target) toggle(actions, target, undoneBy ? undefined : id);
-}
-
-/** The meta with one more action in its record. */
-export function withAction(meta: ServiceMeta, action: Omit<CouncilAction, 'id'>): ServiceMeta {
-  const actions = [...(meta.council?.actions ?? [])];
-  const id = `m${actions.length + 1}`;
-  if (action.type === 'undo' && action.target) toggle(actions, action.target, id);
-  actions.push({ id, ...action });
-  return { ...meta, council: { ...meta.council, actions } };
-}
+const answer = <T>(request: Promise<T>): Promise<T> => withTimeout(request, REQUEST_MS, 'a request to Discord');
 
 export class CouncilDesk {
   private readonly flows = new Map<string, Flow>();
@@ -173,6 +174,8 @@ export class CouncilDesk {
   private stopped = false;
   /** The tournaments whose last sync did not get everything done: it has to be repeated. */
   private readonly behind = new Set<string>();
+  /** The length of the log at the last sync that got everything done. */
+  private readonly synced = new Map<string, number>();
 
   /** What is posted but not stored yet: by tournament and decision. */
   private readonly posted = new Map<string, { id: string | null; undone?: boolean }>();
@@ -206,6 +209,7 @@ export class CouncilDesk {
       seen: { events: 0, actions: 0 },
       state: 'open',
       touchedAt: now,
+      member: null,
     };
     this.flows.set(flow.token, flow);
     return flow;
@@ -285,6 +289,10 @@ export class CouncilDesk {
     if (flow.state === 'busy') return 'This is being carried out already.';
     if (flow.state === 'done') return 'This was carried out already.';
     flow.touchedAt = this.host.now();
+    flow.member =
+      interaction.member && 'displayName' in interaction.member
+        ? interaction.member
+        : (this.host.guild.members.cache.get(interaction.user.id) ?? null);
     const { screen } = flow;
 
     if (step === 'pick' && interaction.isStringSelectMenu() && screen?.kind === 'menu') {
@@ -313,12 +321,16 @@ export class CouncilDesk {
         return this.show(flow);
       }
       if (screen?.kind !== 'confirm') return EXPIRED;
-      const typed = (name: string, max: number): string | undefined =>
-        interaction.fields.getTextInputValue(name).trim().slice(0, max) || undefined;
+      const typed = (name: string, max: number): string | undefined => {
+        const value = interaction.fields.getTextInputValue(name).trim().slice(0, max);
+        return /[\p{L}\p{N}\p{P}\p{S}]/u.test(plainName(value, max).replace(/^\?$/, '')) ? value : undefined;
+      };
+      const reason = typed('reason', 300);
+      if (screen.proposal.needsReason && reason === undefined) return this.show(flow, '⚠️ A reason is needed.');
       return this.confirm(
         flow,
         screen.proposal,
-        typed('reason', 300),
+        reason,
         screen.proposal.execute.kind === 'cancel' ? undefined : typed('note', 200),
       );
     }
@@ -329,7 +341,7 @@ export class CouncilDesk {
   }
 
   /** The tournament as the menus see it. */
-  private async contextOf(tournamentId: string, withNames: boolean): Promise<FlowContext | null> {
+  private async contextOf(tournamentId: string, withNames: boolean, outsiders = false): Promise<FlowContext | null> {
     const loaded = await loadLog(this.host.store, tournamentId);
     if (!loaded) return null;
     const { record, state } = loaded;
@@ -337,7 +349,11 @@ export class CouncilDesk {
     const names = new Map(Object.entries(meta.run?.names ?? {}));
     if (withNames) {
       const wanted = meta.run
-        ? [...state.standby, ...state.teams.flatMap((team) => [...team.players, ...team.formerPlayers])]
+        ? [
+            ...state.standby,
+            ...state.teams.flatMap((team) => [...team.players, ...team.formerPlayers]),
+            ...(outsiders ? outsidersOf({ meta, state }) : []),
+          ]
         : [
             ...activeEnrolments(meta).map((enrolment) => enrolment.playerId),
             ...Object.values(meta.enrolments)
@@ -361,7 +377,11 @@ export class CouncilDesk {
   }
 
   private async show(flow: Flow, notice?: string): Promise<Panel> {
-    const ctx = await this.contextOf(flow.tournamentId, ['people', 'votes'].includes(flow.path[0]));
+    const ctx = await this.contextOf(
+      flow.tournamentId,
+      ['people', 'votes'].includes(flow.path[0]),
+      flow.path[1] === 'standby',
+    );
     if (!ctx) return TEXT.unknownTournament;
     const screen = screenOf(ctx, flow.path);
     flow.screen = screen;
@@ -469,6 +489,11 @@ export class CouncilDesk {
     return { by: `<@${decision.actor}>`, text: decision.text };
   }
 
+  /** Asked when it is their turn: their click may have waited for the lock, or their menu been open for a while. */
+  private requireCouncil(flow: Flow): void {
+    if (!this.host.mayDecide(flow.member)) throw new RefusedError(NOT_COUNCIL);
+  }
+
   /** Carries a confirmed proposal out. Returns what to add to the answer. */
   private async carryOut(flow: Flow, shown: Proposal, reason?: string, note?: string): Promise<string> {
     const { tournamentId, userId } = flow;
@@ -481,9 +506,11 @@ export class CouncilDesk {
       // Not under the lock: ending a match takes as long as Discord takes. The match itself is the judge of who is
       // first; its result reaches the log like any other.
       const match = this.host.undecidedMatch(execute.matchId);
-      if (note) this.host.notePublicly(execute.matchId, userId, note);
+      this.requireCouncil(flow);
+      // The reason is for the council alone: the match, which tells its players, does not get it.
+      if (note || reason) this.host.noteForced(execute.matchId, userId, { reason, publicNote: note });
       const forced = match
-        ? await withTimeout(match.forceResult(execute.team, reason, userId), FORCE_MS, 'setting the result').catch(
+        ? await withTimeout(match.forceResult(execute.team, undefined, userId), FORCE_MS, 'setting the result').catch(
             (error) => {
               // The result stands as soon as the match has it; what is slow is telling everybody.
               if (match.getMatch().outcome !== 'completed') throw error;
@@ -491,29 +518,45 @@ export class CouncilDesk {
             },
           )
         : false;
-      if (!forced) throw new RefusedError('The match was decided a moment ago.');
+      if (!forced) throw new RefusedError(TOO_LATE);
       return posted;
     }
     if (execute.kind === 'restart') {
       const match = this.host.undecidedMatch(execute.matchId);
-      if (!match || ['completed', 'cancelled'].includes(match.getState())) {
-        throw new RefusedError('The match was decided a moment ago.');
-      }
-      await this.host.change(tournamentId, (meta) =>
-        withAction(meta, {
-          at: this.host.now(),
+      const decided = (): boolean => !match || ['completed', 'cancelled'].includes(match.getState());
+      const at = this.host.now();
+      const recorded = await this.host.change(tournamentId, (meta) => {
+        this.requireCouncil(flow);
+        if (decided()) throw new RefusedError(TOO_LATE);
+        return withAction(meta, {
+          at,
           by: userId,
           type: 'restarted',
           title: execute.title,
           ...(reason ? { reason } : {}),
           ...(note ? { publicNote: note } : {}),
-        }),
-      );
-      await withTimeout(match.forceCancel('The council starts the game again'), FORCE_MS, 'ending the match');
+        });
+      });
+      if (match)
+        await withTimeout(match.forceCancel('The council starts the game again'), FORCE_MS, 'ending the match');
+      if (match?.getMatch().outcome === 'completed') {
+        // The last vote came in while the decision was being stored: it did not happen.
+        const id = recorded.meta.council?.actions?.find((action) => action.at === at && action.by === userId)?.id;
+        await this.host.change(tournamentId, (meta) => {
+          const actions = meta.council?.actions ?? [];
+          if (actions[actions.length - 1]?.id !== id) return null;
+          return { ...meta, council: { ...meta.council, actions: actions.slice(0, -1) } };
+        });
+        throw new RefusedError(TOO_LATE);
+      }
       return 'The new match follows in a moment. The players find it in the tournament message.';
     }
     if (execute.kind === 'cancel') {
-      const cancelled = await this.host.cancel({ by: userId, reason: reason ?? '' });
+      const cancelled = await this.host.cancel({
+        by: userId,
+        reason: reason ?? '',
+        allowed: () => this.host.mayDecide(flow.member),
+      });
       if (!cancelled.ok) throw new RefusedError(cancelled.error);
       return posted;
     }
@@ -521,6 +564,7 @@ export class CouncilDesk {
       await this.host.decideInMeta({
         tournamentId,
         change: (meta) => {
+          this.requireCouncil(flow);
           const now = this.host.now();
           const fresh = this.recheck(flow, shown, { ...ctx, meta, now });
           const changed = fresh.execute.kind === 'meta' ? fresh.execute.change(meta, now) : null;
@@ -541,6 +585,7 @@ export class CouncilDesk {
       by: userId,
       ...(reason ? { reason } : {}),
       change: (state) => {
+        this.requireCouncil(flow);
         const now = this.host.now();
         const live = this.host.undecidedMatches(tournamentId);
         const { execute: fresh } = this.recheck(flow, shown, { ...ctx, state, live, now });
@@ -636,6 +681,16 @@ export class CouncilDesk {
     });
   }
 
+  /** Whether everything about a tournament is posted that its log said when it had this length. */
+  hasPosted(tournamentId: string, events: number): boolean {
+    return this.host.channel() === null || (this.synced.get(tournamentId) ?? -1) >= events;
+  }
+
+  /** Asks again for everything the last sync could not do. */
+  requestBehind(): void {
+    for (const id of this.behind) this.request(id);
+  }
+
   /** Whether something in the council channel has to be tried again. */
   isBehind(): boolean {
     return this.behind.size > 0;
@@ -693,8 +748,10 @@ export class CouncilDesk {
       const console = await this.syncConsole(channel, snapshot, state);
       const posts = await this.syncPosts(channel, snapshot, state);
       await this.syncMembers(channel, snapshot);
-      if (console && posts) this.behind.delete(tournamentId);
-      else this.behind.add(tournamentId);
+      if (console && posts) {
+        this.behind.delete(tournamentId);
+        this.synced.set(tournamentId, events.length);
+      } else this.behind.add(tournamentId);
     } catch (error) {
       this.behind.add(tournamentId);
       console.error(`Could not bring the council channel in line for tournament ${tournamentId}:`, error);
@@ -711,9 +768,9 @@ export class CouncilDesk {
     if (id !== null) {
       try {
         // Asked every time: somebody may have deleted it.
-        const message = await channel.messages.fetch({ message: id, force: true });
+        const message = await answer(channel.messages.fetch({ message: id, force: true }));
         if (this.shownConsole.get(id) !== text) {
-          await message.edit(payload);
+          await answer(message.edit(payload));
           this.shownConsole.set(id, text);
         }
       } catch (error) {
@@ -727,7 +784,7 @@ export class CouncilDesk {
     }
     if (id === null) {
       if (over) return true;
-      const message = await channel.send({ ...payload });
+      const message = await answer(channel.send({ ...payload }));
       id = message.id;
       this.unsavedConsole.set(record.id, id);
       this.shownConsole.set(id, text);
@@ -775,21 +832,25 @@ export class CouncilDesk {
             continue;
           }
           sent++;
-          const message = await channel.send({
-            content: markedText(auditText(decision), decision.undone),
-            allowedMentions: { parse: [] },
-            ...(decision.undoable && !undone ? { components: [undoRow(record.id, decision.id)] } : {}),
-          });
+          const message = await answer(
+            channel.send({
+              content: markedText(auditText(decision), decision.undone),
+              allowedMentions: { parse: [] },
+              ...(decision.undoable && !undone ? { components: [undoRow(record.id, decision.id)] } : {}),
+            }),
+          );
           note({ id: message.id, undone });
           continue;
         }
         if (known.id !== null && (known.undone ?? false) !== undone) {
-          const message: Message = await channel.messages.fetch(known.id);
-          await message.edit({
-            content: markedText(message.content, decision.undone),
-            components: undone || !decision.undoable ? [] : [undoRow(record.id, decision.id)],
-            allowedMentions: { parse: [] },
-          });
+          const message: Message = await answer(channel.messages.fetch(known.id));
+          await answer(
+            message.edit({
+              content: markedText(message.content, decision.undone),
+              components: undone || !decision.undoable ? [] : [undoRow(record.id, decision.id)],
+              allowedMentions: { parse: [] },
+            }),
+          );
           note({ id: known.id, undone });
         } else if (this.posted.has(key)) {
           changed[decision.id] = known;
@@ -844,7 +905,7 @@ export class CouncilDesk {
       for (const entry of before) {
         if (!now.includes(entry)) lines.push(`➖ ${who(entry)} was removed from the council${by(entry)}.`);
       }
-      await channel.send({ content: lines.join('\n').slice(0, 1990), allowedMentions: { parse: [] } });
+      await answer(channel.send({ content: lines.join('\n').slice(0, 1990), allowedMentions: { parse: [] } }));
     }
     if (same && meta.council?.members !== undefined && !this.unsavedMembers.has(record.id)) return;
     this.unsavedMembers.set(record.id, now);
@@ -863,7 +924,7 @@ export class CouncilDesk {
       AuditLogEvent.ChannelOverwriteDelete,
     ]) {
       try {
-        const { entries } = await guild.fetchAuditLogs({ type, limit: 20 });
+        const { entries } = await answer(guild.fetchAuditLogs({ type, limit: 20 }));
         const newestLast = [...entries.values()].sort((a, b) => a.createdTimestamp - b.createdTimestamp);
         for (const entry of newestLast) {
           const about = (entry.extra as { id?: string } | null)?.id;

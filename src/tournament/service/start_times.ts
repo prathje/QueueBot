@@ -1,0 +1,71 @@
+/** Moving the start of a tournament, as the council can. Pure. */
+import { activeEnrolments } from './enrolment';
+import type { ServiceMeta, StartTimes } from './meta';
+
+const MINUTE = 60_000;
+/** Who gets their start back, or a tournament that goes on, has at least this long to check in. */
+export const MIN_NOTICE_MINUTES = 10;
+
+export const startTimesOf = (meta: ServiceMeta): StartTimes => ({
+  startAt: meta.startAt,
+  checkinOpensAt: meta.checkinOpensAt,
+  checkinMinutes: meta.checkinMinutes,
+});
+
+export const beforeStart = (meta: ServiceMeta, now: number): boolean =>
+  (meta.phase === 'registration' || meta.phase === 'checkin') && now < meta.startAt;
+
+/** When each signed-up player checked in. */
+export const checkinsOf = (meta: ServiceMeta): Record<string, number> =>
+  Object.fromEntries(
+    activeEnrolments(meta).flatMap(({ playerId, checkedInAt }) =>
+      checkedInAt != null ? [[playerId, checkedInAt]] : [],
+    ),
+  );
+
+/** The check-ins of those who are signed up and have none. */
+export function withCheckins(meta: ServiceMeta, checkins: Record<string, number>): ServiceMeta {
+  const enrolments = { ...meta.enrolments };
+  for (const { playerId, checkedInAt } of activeEnrolments(meta)) {
+    if (checkedInAt != null || !Object.prototype.hasOwnProperty.call(checkins, playerId)) continue;
+    enrolments[playerId] = { ...enrolments[playerId], checkedInAt: checkins[playerId] };
+  }
+  return { ...meta, enrolments };
+}
+
+function withoutCheckins(meta: ServiceMeta): ServiceMeta {
+  const { checkin: _checkin, ...rest } = meta;
+  const enrolments = Object.fromEntries(
+    Object.entries(meta.enrolments).map(([playerId, { checkedInAt: _at, ...enrolment }]) => [playerId, enrolment]),
+  );
+  return { ...rest, enrolments };
+}
+
+/**
+ * The meta with another start. Check-in that is open stays open unless it would open later than now again: then nobody
+ * is checked in any more. A time that has passed becomes one with a last chance to check in.
+ */
+export function moveStart(meta: ServiceMeta, to: StartTimes, now: number): ServiceMeta {
+  const late = to.startAt <= now;
+  const startAt = late ? now + MIN_NOTICE_MINUTES * MINUTE : to.startAt;
+  const open = to.checkinOpensAt <= now || late;
+  const checkinOpensAt = open ? Math.min(to.checkinOpensAt, now) : to.checkinOpensAt;
+  const { checkin: _announced, ...announcements } = meta.announcements;
+  return {
+    ...(open ? meta : withoutCheckins(meta)),
+    startAt,
+    checkinOpensAt,
+    checkinMinutes: Math.max(1, Math.round((startAt - checkinOpensAt) / MINUTE)),
+    phase: open ? 'checkin' : 'registration',
+    checkinNotified: open,
+    // The council decided on this time: it is not postponed again for being short of check-in.
+    ...(open
+      ? {
+          checkin: {
+            ...(meta.phase === 'checkin' && meta.checkin ? meta.checkin : { openedAt: now, seenAt: now, downMs: 0 }),
+            shortenedTo: Math.max(1, Math.round((startAt - now) / MINUTE)),
+          },
+        }
+      : { announcements }),
+  };
+}

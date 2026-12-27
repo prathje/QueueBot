@@ -53,11 +53,24 @@ export interface Poll extends Ballots {
   told?: { players?: boolean; channel?: boolean; message?: boolean };
 }
 
+/**
+ * What is left to do after a decision about a tournament that is over (and stays over). No tick looks at such a
+ * tournament, so this is stored before the decision is, and goes when all of it is done.
+ */
+export interface FollowUp {
+  /** The length of the log before the decision. Still that long: the decision never got there, and nothing is due. */
+  events: number;
+  /** Where the corrected ranking was posted (or given up). */
+  told?: { weekly?: boolean; results?: boolean };
+}
+
 export interface CycleData {
   v: typeof CYCLE_VERSION;
   poll: Poll | null;
   /** Ids of the polls before. */
   past: string[];
+  /** By tournament. */
+  followUps?: Record<string, FollowUp>;
   /** Whatever else is stored (by other parts of the layer) stays. */
   [key: string]: unknown;
 }
@@ -79,3 +92,11 @@ export const withPoll = (data: CycleData, poll: Poll): CycleData => ({
 
 export const pollIsDone = ({ state, told }: Poll): boolean =>
   state !== 'open' && told?.players === true && told.channel === true && told.message === true;
+
+/** Sets what is left to do about a tournament; null: nothing. */
+export function withFollowUp(data: CycleData, tournamentId: string, followUp: FollowUp | null): CycleData {
+  const { [tournamentId]: _old, ...others } = data.followUps ?? {};
+  const followUps = followUp ? { ...others, [tournamentId]: followUp } : others;
+  const { followUps: _all, ...rest } = data;
+  return Object.keys(followUps).length > 0 ? { ...rest, followUps } : (rest as CycleData);
+}

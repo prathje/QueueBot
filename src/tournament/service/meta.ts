@@ -151,6 +151,8 @@ export interface CouncilAction {
   /** startMoved. */
   before?: StartTimes;
   after?: StartTimes;
+  /** undo of a move that opened check-in: who had checked in, for when it is undone. */
+  checkins?: Record<string, number>;
   /** restarted: the game. */
   title?: string;
   /** undo: the action it takes back. */
