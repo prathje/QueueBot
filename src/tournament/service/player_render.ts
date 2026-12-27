@@ -7,12 +7,17 @@ import {
   ButtonBuilder,
   ButtonStyle,
   ModalBuilder,
+  StringSelectMenuBuilder,
+  StringSelectMenuOptionBuilder,
   TextInputBuilder,
   TextInputStyle,
   UserSelectMenuBuilder,
 } from 'discord.js';
 import { inlineName, plainName } from '../format';
 import { buttonId } from './ids';
+import { candidatesOf, ElectionRefusal, electionOf, standings, voteOf } from './election';
+import { isActive } from './enrolment';
+import { MAX_PROPOSALS, MapRefusal, mapVoteOf, mapVotesOf, MIN_POOL, openProposals, rankMaps } from './map_vote';
 import type { ServiceMeta } from './meta';
 import {
   allTeams,
@@ -165,6 +170,149 @@ export const teamNameForm = (id: string): ModalBuilder =>
       ),
     );
 
+// --- maps --------------------------------------------------------------------------------------------------------
+
+const tally = (votes: number, what: string): string => `\`${String(votes).padStart(2)}\` ${what}`;
+const menu = (id: string, action: string, placeholder: string, options: StringSelectMenuOptionBuilder[]) =>
+  new StringSelectMenuBuilder().setCustomId(buttonId(id, action)).setPlaceholder(placeholder).addOptions(options);
+const option = (value: string, label: string, chosen = false): StringSelectMenuOptionBuilder =>
+  new StringSelectMenuOptionBuilder().setValue(value).setLabel(plainName(label, 90)).setDefault(chosen);
+const menuRow = (select: StringSelectMenuBuilder): ActionRowBuilder<StringSelectMenuBuilder> =>
+  new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select);
+
+export function mapPanel(
+  id: string,
+  meta: ServiceMeta,
+  playerId: string,
+  known: readonly string[],
+  size: number,
+  notice: string | null,
+): PlayerPanel {
+  const ranked = rankMaps(meta);
+  const { proposals } = mapVoteOf(meta);
+  const mine = proposals.find((proposal) => proposal.by === playerId);
+  const enrolled = isActive(meta.enrolments[playerId]);
+  const own = mapVotesOf(meta, playerId);
+  const free = known.filter((map) => !proposals.some((proposal) => proposal.map === map));
+  const propose = enrolled && !mine && free.length > 0 && proposals.length < MAX_PROPOSALS;
+  return panel(
+    notice,
+    [
+      `**Maps** — the ${size} with the most votes are played. With fewer than ${Math.min(size, MIN_POOL)} it is the ` +
+        'usual pool.',
+      ...ranked.map((map) => tally(map.votes, `${inlineName(map.map, 60)}${own.includes(map.map) ? ' ✅' : ''}`)),
+      ...(ranked.length === 0 ? ['*Nobody has proposed a map yet.*'] : []),
+      enrolled
+        ? mine
+          ? `You proposed ${inlineName(mine.map, 60)}${mine.removed ? ' (taken out by the council)' : ''}.`
+          : 'You can propose one map, which cannot be changed later.'
+        : 'Enrol to propose a map and to vote.',
+    ],
+    [
+      ...(enrolled && ranked.length > 0
+        ? [
+            menuRow(
+              menu(
+                id,
+                'mv',
+                'Vote: pick all maps you like',
+                // In the order they were proposed: it does not jump while somebody picks.
+                openProposals(meta).map(({ map }) => option(map, map, own.includes(map))),
+              )
+                .setMinValues(0)
+                .setMaxValues(ranked.length),
+            ),
+          ]
+        : []),
+      // A row takes one menu of 25 maps; three rows are more maps than any gamemode has.
+      ...(propose ? [0, 25, 50].filter((from) => from < free.length) : []).map((from) =>
+        menuRow(
+          menu(
+            id,
+            'mp',
+            from === 0 ? 'Propose a map' : 'Propose a map (more)',
+            free.slice(from, from + 25).map((map) => option(map, map)),
+          ).setCustomId(buttonId(id, 'mp', from === 0 ? undefined : String(from))),
+        ),
+      ),
+      row(button(id, 'mm', '🔄 Refresh')),
+    ],
+  );
+}
+
+// --- the council election ----------------------------------------------------------------------------------------
+
+export function electionPanel(
+  id: string,
+  meta: ServiceMeta,
+  playerId: string,
+  seats: number,
+  notice: string | null,
+  names: ReadonlyMap<string, string>,
+): PlayerPanel {
+  const list = standings(meta);
+  const closed = electionOf(meta).closed === true;
+  const enrolled = isActive(meta.enrolments[playerId]);
+  const stands = candidatesOf(meta).includes(playerId);
+  const vote = voteOf(meta, playerId);
+  return panel(
+    notice,
+    [
+      `**Council election** — ${seats === 1 ? 'one seat' : `${seats} seats`}. The council settles disputes and can ` +
+        'change results. The votes are counted when check-in closes; **only who has checked in counts**, voters and ' +
+        'candidates. A candidate needs a vote of somebody else.',
+      ...list.map((entry) =>
+        tally(entry.votes, `${mention(entry.playerId)}${entry.playerId === vote ? ' ✅ your vote' : ''}`),
+      ),
+      ...(list.length === 0 ? ['*Nobody stands. If it stays so, the council does not change.*'] : []),
+      ...(closed ? ['The council has closed the election.'] : enrolled ? [] : ['Enrol to stand and to vote.']),
+    ],
+    [
+      ...(enrolled && !closed && list.length > 0
+        ? [
+            menuRow(
+              menu(
+                id,
+                'ev',
+                'Your one vote',
+                candidatesOf(meta).map((candidate) =>
+                  option(candidate, names.get(candidate) || candidate, candidate === vote),
+                ),
+              )
+                .setMinValues(0)
+                .setMaxValues(1),
+            ),
+          ]
+        : []),
+      row(
+        ...(enrolled && !closed
+          ? [stands ? button(id, 'ew', 'Do not stand any more') : button(id, 'es', 'Stand', ButtonStyle.Primary)]
+          : []),
+        button(id, 'em', '🔄 Refresh'),
+      ),
+    ],
+  );
+}
+
+const MAP_REFUSALS: Record<MapRefusal, string> = {
+  notEnrolled: 'Enrol first: the maps are chosen by the players of the tournament.',
+  unknownMap: 'This is not a map of this gamemode.',
+  proposedAlready: 'You have proposed a map already. You can vote for the others.',
+  takenOut: 'The council has taken this map out of the vote.',
+  known: 'This map is proposed already. Vote for it.',
+  tooMany: 'There are enough proposals. Vote for one of them.',
+  stale: 'One of these maps is not in the vote any more. Please pick again.',
+};
+const ELECTION_REFUSALS: Record<ElectionRefusal, string> = {
+  notEnrolled: 'Enrol first: the council is elected by the players of the tournament.',
+  closed: 'The council has closed the election.',
+  barred: 'The council has taken you out of this election.',
+  standsAlready: 'You stand already.',
+  standsNot: 'You do not stand.',
+  tooMany: 'There are enough candidates. Vote for one of them.',
+  stale: 'This player does not stand any more. Please pick again.',
+};
+
 const TEAM_REFUSALS: Record<TeamRefusal, string> = {
   notEnrolled: 'Enrol first: a team is made by a player of the tournament.',
   inTeam: 'You are in a team already. Leave it first.',
@@ -193,6 +341,15 @@ export const PLAYER_TEXT = {
   isBot: 'That is a bot.',
   cannotSee: 'This player cannot see the channel of the tournament, so they cannot take part.',
   unknownPlayer: 'This player could not be looked up. Please try again in a moment.',
+  mapRefusal: (refusal: MapRefusal): string => `❌ ${MAP_REFUSALS[refusal]}`,
+  proposed: (map: string): string => `✅ You proposed ${inlineName(map, 60)}, with your vote.`,
+  votedMaps: (count: number): string =>
+    count > 0 ? `✅ Your votes are stored (${count}).` : 'You vote for no map now.',
+  electionRefusal: (refusal: ElectionRefusal): string => `❌ ${ELECTION_REFUSALS[refusal]}`,
+  stands: '✅ You stand for the council. Check in when check-in opens, or it does not count.',
+  standsDown: 'You do not stand any more. The votes for you are gone.',
+  voted: '✅ Your vote is stored. Check in when check-in opens, or it does not count.',
+  votedNobody: 'You vote for nobody now.',
   teamRefusal: (refusal: TeamRefusal): string => `❌ ${TEAM_REFUSALS[refusal]}`,
   made: (team: PremadeTeam): string => `✅ Your team ${bold(team.name)} is there. Invite your players below.`,
   invited: (playerId: string, told: boolean): string =>

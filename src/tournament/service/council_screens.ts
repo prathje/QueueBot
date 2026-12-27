@@ -55,7 +55,9 @@ import {
   warningLines,
 } from './council_render';
 import { applyEffect, CouncilEffect, describeEffect, inverseOf, isBeforeStartOnly } from './effects';
+import { electionOf, seatHolders, standings } from './election';
 import { activeEnrolments, applyEnrolment, CapacityRules } from './enrolment';
+import { openProposals, rankMaps } from './map_vote';
 import { MAX_START_AHEAD_MS } from './limits';
 import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
 import { RunSettings, runSettingsOf, standbyInUse } from './running';
@@ -383,6 +385,77 @@ function gamesScreen(ctx: FlowContext, path: readonly string[]): Screen {
 
 // --- players and teams -------------------------------------------------------------------------------------------
 
+/** What the players vote on: the maps, and who joins the council. */
+function votesScreen(ctx: FlowContext, path: readonly string[]): Screen {
+  const { meta } = ctx;
+  const [key] = path;
+  const open = beforeStart(meta, ctx.now);
+  const election = electionOf(meta);
+  if (key === undefined) {
+    const candidates = election.result
+      ? (seatHolders(meta, () => true) ?? []).map((playerId) => ({ playerId, votes: null }))
+      : standings(meta);
+    return menu(
+      '**Maps & election** — pick a map to take it out of the vote, or a player to take them out of the election' +
+        `${election.result ? ' (they lose their seat in the council)' : ''}.`,
+      [
+        ...(open && !election.closed ? [{ value: 'close', label: 'Close the election now' }] : []),
+        ...candidates.map(({ playerId, votes }) => ({
+          value: `out:${playerId}`,
+          label: nameOf(ctx, playerId),
+          description: votes === null ? 'elected' : `candidate, votes: ${votes}`,
+        })),
+        ...(open ? rankMaps(meta) : []).map((proposal) => ({
+          value: `map:${proposal.map}`.slice(0, 100),
+          label: `Map ${plainName(proposal.map, 60)}`,
+          description: `votes: ${proposal.votes}`,
+        })),
+      ],
+      'Pick a map or a player',
+    );
+  }
+  if (key === 'close') {
+    return effectProposal(
+      ctx,
+      { kind: 'electionClosed' },
+      {
+        title: 'Close the council election now',
+        lines: ['Nobody can stand or vote any more. The votes are counted when check-in closes, as planned.'],
+        undo: 'Undo opens it again.',
+      },
+    );
+  }
+  if (key.startsWith('out:')) {
+    const playerId = key.slice(4);
+    return effectProposal(
+      ctx,
+      { kind: 'candidateOut', playerId },
+      {
+        title: `Take <@${playerId}> out of the council election`,
+        lines: [
+          election.result
+            ? 'The access the bot gave them is taken back. Access given by an administrator stays.'
+            : 'They cannot stand again. The votes for them do not count.',
+        ],
+        undo: 'Undo lets them back in, with their votes.',
+        danger: true,
+      },
+    );
+  }
+  const proposal = openProposals(meta).find(({ map }) => `map:${map}`.slice(0, 100) === key);
+  if (!proposal) return text(STALE);
+  return effectProposal(
+    ctx,
+    { kind: 'mapRemoved', map: proposal.map },
+    {
+      title: `Take the map **${inlineName(proposal.map, 60)}** out of the vote`,
+      lines: [`Proposed by <@${proposal.by}>. It cannot be proposed again.`],
+      undo: 'Undo puts it back, with its votes.',
+      danger: true,
+    },
+  );
+}
+
 /** A decision about what the players decide themselves, see effects.ts. */
 function effectProposal(
   ctx: FlowContext,
@@ -390,7 +463,9 @@ function effectProposal(
   shown: Pick<Proposal, 'title' | 'lines' | 'undo' | 'danger'>,
   undoes?: string,
 ): Screen {
-  if (isBeforeStartOnly(effect) && !beforeStart(ctx.meta, ctx.now)) {
+  const possible = (meta: ServiceMeta, now: number): boolean =>
+    beforeStart(meta, now) || (!isBeforeStartOnly(effect) && (meta.phase === 'checkin' || meta.phase === 'running'));
+  if (!possible(ctx.meta, ctx.now)) {
     return text('The tournament has started (or is over): this cannot be changed any more.');
   }
   if (!applyEffect(effect, ctx.meta, ctx.rules)) return text(STALE);
@@ -400,8 +475,7 @@ function effectProposal(
     execute: {
       kind: 'meta',
       action: undoes ? { type: 'undo', target: undoes, effect } : { type: 'effect', effect },
-      change: (current, at) =>
-        isBeforeStartOnly(effect) && !beforeStart(current, at) ? null : applyEffect(effect, current, ctx.rules),
+      change: (current, at) => (possible(current, at) ? applyEffect(effect, current, ctx.rules) : null),
     },
   });
 }
@@ -743,8 +817,11 @@ interface SettingField {
   optional?: boolean;
   /** Means nothing for a stage or a kind. */
   baseOnly?: boolean;
+  /** About what the players decide before the start. */
+  untilStart?: boolean;
 }
 
+const numbers = (...values: number[]) => values.map((value) => ({ value: String(value), patch: value }));
 const ON_OFF = [
   { value: 'on', patch: true },
   { value: 'off', patch: false },
@@ -764,7 +841,11 @@ const SETTING_FIELDS: readonly SettingField[] = [
     key: 'autoMoveVoice',
     choices: ON_OFF,
   },
-  { key: 'premadeTeams', extra: true, choices: ON_OFF, baseOnly: true },
+  { key: 'premadeTeams', extra: true, choices: ON_OFF, baseOnly: true, untilStart: true },
+  { key: 'mapVoting', extra: true, choices: ON_OFF, baseOnly: true, untilStart: true },
+  { key: 'mapPoolSize', extra: true, choices: numbers(3, 5, 7, 9), baseOnly: true, untilStart: true },
+  { key: 'councilElection', extra: true, choices: ON_OFF, baseOnly: true, untilStart: true },
+  { key: 'councilSeats', extra: true, choices: numbers(1, 2, 3, 4, 5), baseOnly: true, untilStart: true },
 ];
 
 const TARGETS: Record<string, SettingsTarget> = {
@@ -845,7 +926,9 @@ function settingsScreen(ctx: FlowContext, path: readonly string[]): Screen {
   }
   const target = Object.prototype.hasOwnProperty.call(TARGETS, scope) ? TARGETS[scope] : undefined;
   if (!target) return text(STALE);
-  const fields = SETTING_FIELDS.filter((field) => target.level === 'base' || !field.baseOnly);
+  const fields = SETTING_FIELDS.filter(
+    (field) => (target.level === 'base' || !field.baseOnly) && !(field.untilStart && !beforeStart(ctx.meta, ctx.now)),
+  );
   if (key === undefined) {
     return menu(
       `Settings for the ${targetName(target).replace(/^the /, '')} — which one?`,
@@ -1176,6 +1259,8 @@ export function screenOf(ctx: FlowContext, path: readonly string[]): Screen {
       return cancelScreen(ctx);
     case 'warnings':
       return warningsScreen(ctx);
+    case 'votes':
+      return votesScreen(ctx, rest);
     case 'undo':
       return undoScreen(ctx, rest[0] ?? '');
     default:

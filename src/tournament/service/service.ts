@@ -55,7 +55,16 @@ import {
   syncCouncilVoice,
 } from './channels';
 import { appendToLog, EventBatch, loadLog } from './core_log';
-import { CouncilDesk, CouncilInteraction, LogDecision, MetaDecision, Panel, RefusedError, withAction } from './council';
+import {
+  CONSOLE_ROOTS,
+  CouncilDesk,
+  CouncilInteraction,
+  LogDecision,
+  MetaDecision,
+  Panel,
+  RefusedError,
+  withAction,
+} from './council';
 import { MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './council_screens';
 import {
   activeEnrolments,
@@ -111,9 +120,13 @@ import {
   settingsOf,
   signUpOpen,
   startedAnnouncement,
+  decidedLines,
   TEXT,
   withdrawConfirmRow,
 } from './render';
+import { countElection, electionOf, seatHolders } from './election';
+import { chosenMaps, mapVoteOf } from './map_vote';
+import { syncSeats } from './seats';
 import { PlayerDesk } from './player_desk';
 import { PLAYER_TEXT } from './player_render';
 import type { TournamentPorts } from './ports';
@@ -127,6 +140,7 @@ import {
   participantsOf,
   queueBlockedOf,
   runSettingsOf,
+  knownMapsOf,
 } from './running';
 import { EditOutcome, isGone, renderImages, StatusMessage, StatusView, uploadOf } from './status_message';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, formatLocalDateTime, isValidTimeZone } from './time';
@@ -246,6 +260,8 @@ const MAX_ATTEMPTS = 5;
 export const CLICK_TURN_MS = 2500;
 /** Looking up the display names of the players: this many at a time, and no longer than this in total. */
 const NAME_LOOKUPS = 8;
+/** How often it is looked up whether the elected council members are still in the server. */
+const SEATS_CHECK_MS = 5 * 60 * 1000;
 const NAME_LOOKUP_MS = 5 * 1000;
 /** While check-in is open the bot notes this often that it is there, see CheckinRecord. */
 const CHECKIN_NOTE_MS = 60 * 1000;
@@ -397,6 +413,8 @@ export class TournamentService {
    */
   private deskId: string | null | undefined = undefined;
   /** The length of the log whose settings are known to be in the meta, see syncSettings. */
+  /** When it was last looked up whether the elected council members are still in the server. */
+  private seatsChecked = 0;
   private settingsChecked: { tournamentId: string; events: number } | null = null;
   /** The time poll of the weekly tournament and what comes of it, see weekly_cycle.ts. */
   private readonly weekly: WeeklyCycle;
@@ -434,7 +452,7 @@ export class TournamentService {
       anyComponent: true,
       run,
     });
-    for (const root of ['games', 'people', 'settings', 'pause', 'resume', 'postpone', 'cancel', 'warnings']) {
+    for (const root of CONSOLE_ROOTS) {
       this.actions.set(
         `c_${root}`,
         council(({ interaction, tournamentId }) => this.desk.start(interaction.user.id, tournamentId, root)),
@@ -455,6 +473,7 @@ export class TournamentService {
 
     const players = new PlayerDesk({
       guild: this.guild,
+      knownMaps: (teamSize) => knownMapsOf(this.gamemode, teamSize),
       now: () => this.clock.now(),
       change: (tournamentId, change) => this.change(tournamentId, change),
       read: async (tournamentId) => {
@@ -1647,6 +1666,7 @@ export class TournamentService {
     }
     await step('status message', () => this.ensureStatusMessage(current));
     if (current.meta.phase === 'running') {
+      await step('council seats', () => this.syncElected(current));
       // The teams are announced before the first round is.
       await step('announcements', () => this.postAnnouncements(current));
       await step('play', () => this.play(current, (error) => steps.note(error)));
@@ -2226,11 +2246,22 @@ export class TournamentService {
     }
     this.runState = { tournamentId: record.id, state };
 
-    const started = await this.mutate(record.id, (current) =>
-      current.phase === 'checkin'
-        ? { ...current, phase: 'running', run: { startedAt: now, names, announced: {} } }
-        : null,
-    );
+    // The votes are counted once, here. Nobody can vote since the start time, so counting again after a crash gives the same.
+    const run = runSettingsOf(settings);
+    const goneVoters = await this.goneOf([
+      ...new Set([...Object.keys(mapVoteOf(meta).votes), ...Object.entries(electionOf(meta).votes).flat()]),
+    ]);
+    const known = knownMapsOf(this.gamemode, settings.teamSize);
+    const started = await this.mutate(record.id, (current) => {
+      if (current.phase !== 'checkin') return null;
+      const mapPool = run.mapVoting ? chosenMaps(current, run.mapPoolSize, known, goneVoters) : null;
+      return {
+        ...current,
+        phase: 'running',
+        run: { startedAt: now, names, announced: {}, ...(mapPool ? { mapPool } : {}) },
+        ...(run.councilElection ? { election: countElection(current, run.councilSeats, goneVoters, now) } : {}),
+      };
+    });
     if (started.meta.phase !== 'running') return started;
     console.log(
       `Tournament ${record.name} (${record.id}): started with ${state.teams.length} teams, ` +
@@ -2280,18 +2311,52 @@ export class TournamentService {
    * Who checked in but is not a member of the server any more. Discord is asked for each of them, for a limited time;
    * only its clear "no such member" counts. Nobody is out because a lookup failed.
    */
-  private async checkedInButGone(meta: ServiceMeta): Promise<Set<string>> {
+  private checkedInButGone(meta: ServiceMeta): Promise<Set<string>> {
+    const checkedIn = activeEnrolments(meta).filter((enrolment) => enrolment.checkedInAt != null);
+    return this.goneOf(checkedIn.map((enrolment) => enrolment.playerId));
+  }
+
+  private async goneOf(playerIds: readonly string[]): Promise<Set<string>> {
     const gone = new Set<string>();
     await forEachBounded(
-      activeEnrolments(meta).filter((enrolment) => enrolment.checkedInAt != null),
+      playerIds,
       { limit: NAME_LOOKUPS, ms: NAME_LOOKUP_MS, what: 'checking that the players are still in the server' },
-      async ({ playerId }) => {
+      async (playerId) => {
         const member = await lookUpMember(this.guild, playerId);
         if (member === 'gone') gone.add(playerId);
         else if (member !== 'unknown') this.displayNames.set(playerId, member.displayName ?? member.user.username);
       },
     );
     return gone;
+  }
+
+  /** Gives those who were elected their access to the council channel, and takes it from who has no seat any more. */
+  private async syncElected(snapshot: TournamentSnapshot): Promise<TournamentSnapshot | void> {
+    let { meta } = snapshot;
+    const channel = this.permanent?.council;
+    if (!meta.election?.result?.winners.length || !channel) return;
+    const loaded = this.runState?.tournamentId === snapshot.record.id ? this.runState : null;
+    const state = loaded?.state ?? (await loadLog(this.store, snapshot.record.id))?.state;
+    if (!state) return;
+    const present = new Set(participantsOf(state));
+    const holders = (): string[] => seatHolders(meta, (playerId) => present.has(playerId)) ?? [];
+
+    // An overwrite outlives its member: who left would have the access again when they come back.
+    if (this.clock.now() - this.seatsChecked >= SEATS_CHECK_MS) {
+      this.seatsChecked = this.clock.now();
+      const gone = await this.goneOf(holders());
+      if (gone.size > 0) {
+        snapshot = await this.mutate(snapshot.record.id, (current) =>
+          current.election
+            ? { ...current, election: { ...current.election, left: [...(current.election.left ?? []), ...gone] } }
+            : null,
+        );
+        meta = snapshot.meta;
+      }
+    }
+    const host = { channel, now: () => this.clock.now(), mutate: this.weekly.mutate.bind(this.weekly) };
+    await syncSeats(host, snapshot.record.id, holders());
+    return snapshot;
   }
 
   /** Keeps `record.phase` (the store's cache, which lists read) equal to the phase in the meta. */
@@ -2502,7 +2567,9 @@ export class TournamentService {
         const dropped = state.noShows
           .filter((noShow) => noShow.kind === 'missedCheckIn' && noShow.playerId !== undefined)
           .map((noShow) => noShow.playerId as string);
-        await post(kind, 'weeklyMessageId', weeklyChannelId, () => startedAnnouncement(record, state, dropped, gone));
+        await post(kind, 'weeklyMessageId', weeklyChannelId, () =>
+          startedAnnouncement(record, state, dropped, gone, decidedLines(meta)),
+        );
       } else if (kind === 'completed') {
         if (!state) continue;
         // No pings anywhere: the players get a DM.

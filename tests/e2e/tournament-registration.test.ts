@@ -939,6 +939,7 @@ describe('the status message', () => {
       'Format',
       'Enrolled (0 players, 0 teams)',
       'Waitlist (0)',
+      'Council election (3 seats)',
       'To run',
       'Layout',
     ]);
@@ -946,6 +947,7 @@ describe('the status message', () => {
       Format: 'Teams of 2 · 10-minute maps · best of 1, final best of 3 · at most 2 h 30',
       Enrolled: '*Nobody yet.*',
       Waitlist: '*Empty.*',
+      'Council election': 'Nobody stands. If it stays so, the council does not change.',
       'To run': '⚠️ **8 more players needed to run** (at least 4 teams of 2).\n2 more players unlock another team.',
       Layout:
         '0 teams -> no layout yet, at least 4 teams are needed\nWith 4 teams: round robin, 3 rounds + final, about 1 h 31',
@@ -958,6 +960,8 @@ describe('the status message', () => {
       ['Withdraw', `t:${record.id}:withdraw`, false],
       ['🔄 Refresh', `t:${record.id}:refresh`, false],
       ['👥 Team', `t:${record.id}:tm`, false],
+      ['🗺️ Maps', `t:${record.id}:mm`, false],
+      ['🗳️ Council', `t:${record.id}:em`, false],
     ]);
   });
 
@@ -973,6 +977,7 @@ describe('the status message', () => {
       'Format',
       'Enrolled (4 players, 2 teams)',
       'Waitlist (1)',
+      'Council election (3 seats)',
       'To run',
       'Layout',
     ]);

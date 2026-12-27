@@ -1326,7 +1326,7 @@ export class TournamentRunner {
       title: names.title,
       textChannelName: names.textChannel,
       voiceChannelNames: names.voiceChannels,
-      mapPool: mapPoolFor(this.host.gamemode, settings.teamSize),
+      mapPool: snapshot.meta.run?.mapPool ?? mapPoolFor(this.host.gamemode, settings.teamSize),
       mapSelection: { ...settings.mapSelection },
       readyTimeoutMs: readyTimeoutMsOf(settings),
       voteTimeoutMs: voteTimeoutMsOf(settings),

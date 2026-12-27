@@ -356,8 +356,15 @@ export function matchNamesOf(input: {
 
 // --- maps --------------------------------------------------------------------------------------------------------
 
+/** Every map of the gamemode, those of the queue with the same team size first. The players can propose these. */
+export function knownMapsOf(gamemode: Pick<GamemodeConfig, 'queues'>, teamSize: number): string[] {
+  const all = gamemode.queues.flatMap((queue) => queue.mapPool);
+  // A name longer than a menu can carry could not be picked.
+  return [...new Set([...mapPoolFor(gamemode, teamSize), ...all])].filter((map) => map !== '' && map.length <= 100);
+}
+
 /**
- * The maps a tournament game is played on: the pool of the gamemode's queue with the same team size; without such a
+ * The maps a tournament game is played on unless the players chose others: the pool of the gamemode's queue with the same team size; without such a
  * queue the union of all the gamemode's pools, in the order of the queues.
  */
 export function mapPoolFor(gamemode: Pick<GamemodeConfig, 'queues'>, teamSize: number): string[] {

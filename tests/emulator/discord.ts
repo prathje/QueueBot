@@ -971,6 +971,8 @@ abstract class EmulatedGuildChannel extends Emulated {
   readonly permissionOverwrites: {
     cache: djs.Collection<string, Overwrite>;
     set(overwrites: any[]): Promise<any>;
+    edit(target: string, options: Json, extra: { type: djs.OverwriteType; reason?: string }): Promise<any>;
+    delete(target: string, reason?: string): Promise<any>;
   };
 
   constructor(
@@ -1004,6 +1006,31 @@ abstract class EmulatedGuildChannel extends Emulated {
           const resolved = next.map((overwrite) => discord.resolveOverwrite(overwrite));
           cache.clear();
           for (const overwrite of resolved) cache.set(overwrite.id, overwrite);
+          return this;
+        },
+        /** By id and with the type, which is how a user who is not cached is given. */
+        edit: async (target: string, options: Json, extra: { type: djs.OverwriteType; reason?: string }) => {
+          await discord.rest('permissionOverwrites.edit', this);
+          this.assertExists('PUT');
+          if (typeof target !== 'string' || extra?.type === undefined)
+            throw new NotEmulatedError('edit without a type');
+          const before = cache.get(target);
+          const allow = new PermissionsBitField(before?.allow.bitfield ?? 0n);
+          const deny = new PermissionsBitField(before?.deny.bitfield ?? 0n);
+          for (const [name, value] of Object.entries(options)) {
+            const bit = PermissionsBitField.resolve(name as djs.PermissionsString);
+            allow.remove(bit);
+            deny.remove(bit);
+            if (value === true) allow.add(bit);
+            if (value === false) deny.add(bit);
+          }
+          cache.set(target, { id: target, type: extra.type, allow: allow.freeze(), deny: deny.freeze() } as Overwrite);
+          return this;
+        },
+        delete: async (target: string) => {
+          await discord.rest('permissionOverwrites.delete', this);
+          this.assertExists('DELETE');
+          if (!cache.delete(target)) throw apiError(10009, 'Unknown Overwrite', 404, 'DELETE', `/channels/${this.id}`);
           return this;
         },
       },

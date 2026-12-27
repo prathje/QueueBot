@@ -15,6 +15,8 @@ import { publicLines } from './council_render';
 import { CapacityRules, Enrolment, MAX_SIGN_UPS, RosterView, viewRoster } from './enrolment';
 import { BUTTON_PREFIX, buttonId } from './ids';
 import type { ServiceMeta, ServicePhase } from './meta';
+import { electionOf, standings } from './election';
+import { rankMaps } from './map_vote';
 import { teamLines } from './player_render';
 import { closeCheckIn, runSettingsOf, standbyInUse } from './running';
 import { discordTime, discordTimeWithRelative } from './time';
@@ -385,23 +387,42 @@ export function renderStatus(
 /** What the players decide themselves: the teams they made. Each list has a budget, so that the embed stays small. */
 function communityFields(record: TournamentRecord, meta: ServiceMeta): Array<{ name: string; value: string }> {
   const settings = settingsOf(record);
-  const { premadeTeams } = runSettingsOf(settings);
+  const { premadeTeams, mapVoting, mapPoolSize, councilElection, councilSeats } = runSettingsOf(settings);
   const fields: Array<{ name: string; value: string }> = [];
   const teams = premadeTeams && settings.teamSize > 1 ? teamLines(meta, settings.teamSize) : [];
   if (teams.length > 0) fields.push({ name: `Premade teams (${teams.length})`, value: clipLines(teams, 'team', 700) });
+  const maps = mapVoting ? rankMaps(meta) : [];
+  if (maps.length > 0) {
+    const lines = maps.map((map) => `\`${String(map.votes).padStart(2)}\` ${inlineName(map.map, 60)}`);
+    fields.push({ name: `Maps (the first ${mapPoolSize} are played)`, value: clipLines(lines, 'map', 400) });
+  }
+  if (councilElection) {
+    const lines = standings(meta).map(({ playerId, votes }) => `\`${String(votes).padStart(2)}\` ${mention(playerId)}`);
+    fields.push({
+      name: `Council election (${plural(councilSeats, 'seat')}${electionOf(meta).closed ? ', closed' : ''})`,
+      value:
+        lines.length > 0
+          ? clipLines(lines, 'candidate', 500)
+          : 'Nobody stands. If it stays so, the council does not change.',
+    });
+  }
   return fields;
 }
 
 function communityButtons(record: TournamentRecord, closed: boolean): ButtonBuilder[] {
   const settings = settingsOf(record);
-  const { premadeTeams } = runSettingsOf(settings);
+  const { premadeTeams, mapVoting, councilElection } = runSettingsOf(settings);
   const button = (action: string, label: string): ButtonBuilder =>
     new ButtonBuilder()
       .setCustomId(buttonId(record.id, action))
       .setLabel(label)
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(closed);
-  return [...(premadeTeams && settings.teamSize > 1 ? [button('tm', '👥 Team')] : [])];
+  return [
+    ...(premadeTeams && settings.teamSize > 1 ? [button('tm', '👥 Team')] : []),
+    ...(mapVoting ? [button('mm', '🗺️ Maps')] : []),
+    ...(councilElection ? [button('em', '🗳️ Council')] : []),
+  ];
 }
 
 /** "Checked in: 5 of 9 (2 teams if it started now)". */
@@ -608,6 +629,8 @@ export function startedAnnouncement(
   state: TournamentState,
   dropped: readonly string[],
   gone: readonly string[] = [],
+  /** What the players decided: the maps and the council. */
+  decided: readonly string[] = [],
 ): string {
   const lines = [`▶️ **${inlineName(record.name, 100)} has started** with ${plural(state.teams.length, 'team')}:`];
   for (const team of [...state.teams].sort((a, b) => a.seed - b.seed)) {
@@ -621,8 +644,25 @@ export function startedAnnouncement(
   if (gone.length > 0) lines.push(`Left the server (out): ${gone.map(mention).join(' ')}`);
   const plan = state.layout?.plan;
   if (plan) lines.push(formatLayoutPreview(plan, state.teams.length));
+  lines.push(...decided);
   const text = lines.join('\n');
   return text.length <= 1900 ? text : `${text.slice(0, 1890)}\n…`;
+}
+
+/** What came out of the votes of the players, for the announcement of the start. */
+export function decidedLines(meta: ServiceMeta): string[] {
+  const result = meta.election?.result;
+  const maps = meta.run?.mapPool;
+  return [
+    ...(maps ? [`🗺️ Maps, by vote: ${maps.map((map) => inlineName(map, 60)).join(', ')}`] : []),
+    ...(result
+      ? [
+          result.winners.length > 0
+            ? `🗳️ Elected into the council: ${result.winners.map((winner) => mention(winner.playerId)).join(' ')}`
+            : `🗳️ ${result.candidates > 0 ? 'No candidate for the council got enough votes' : 'Nobody stood for the council'}: it stays as it is.`,
+        ]
+      : []),
+  ];
 }
 
 /** The final ranking, for the weekly channel, the results channel and the LFG channel. */

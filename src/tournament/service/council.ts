@@ -134,7 +134,17 @@ interface Flow {
 const EXPIRED =
   'This menu has expired (it was left open too long, or the bot was restarted). Nothing was changed. Open it again from ' +
   'the console.';
-const CONSOLE_ROOTS = ['games', 'people', 'settings', 'pause', 'resume', 'postpone', 'cancel', 'warnings'];
+export const CONSOLE_ROOTS = [
+  'games',
+  'people',
+  'settings',
+  'pause',
+  'resume',
+  'postpone',
+  'cancel',
+  'warnings',
+  'votes',
+];
 
 /** Marks an action as undone (or as standing again); an undo that is undone brings its own target back. */
 function toggle(actions: CouncilAction[], id: string, undoneBy: string | undefined): void {
@@ -349,7 +359,7 @@ export class CouncilDesk {
   }
 
   private async show(flow: Flow, notice?: string): Promise<Panel> {
-    const ctx = await this.contextOf(flow.tournamentId, flow.path[0] === 'people');
+    const ctx = await this.contextOf(flow.tournamentId, ['people', 'votes'].includes(flow.path[0]));
     if (!ctx) return TEXT.unknownTournament;
     const screen = screenOf(ctx, flow.path);
     flow.screen = screen;

@@ -1,16 +1,21 @@
 /**
- * Decisions of the council about what the players decide themselves (premade teams). Each is an effect that is stored
+ * Decisions of the council about what the players decide themselves (premade teams, maps, the election). Each is an effect that is stored
  * with the decision, has an inverse, and can be applied to the tournament as it is at that moment. That is all Undo
  * needs, also the undo of an undo. Pure.
  */
 import { inlineName } from '../format';
+import { setBarred, setClosed } from './election';
+import { setMapRemoved } from './map_vote';
 import type { ServiceMeta } from './meta';
 import { dissolveTeam, membersOf, PremadeTeam, restoreTeam, teamById } from './teams';
 
 export type CouncilEffect =
   /** `team` and `members` as they were, for the way back. */
   | { kind: 'teamDissolved'; team: PremadeTeam; members: string[] }
-  | { kind: 'teamRestored'; team: PremadeTeam; members: string[] };
+  | { kind: 'teamRestored'; team: PremadeTeam; members: string[] }
+  | { kind: 'mapRemoved' | 'mapRestored'; map: string }
+  | { kind: 'electionClosed' | 'electionReopened' }
+  | { kind: 'candidateOut' | 'candidateBack'; playerId: string };
 
 export function describeEffect(effect: CouncilEffect): string {
   switch (effect.kind) {
@@ -18,6 +23,18 @@ export function describeEffect(effect: CouncilEffect): string {
       return `dissolved the team **${inlineName(effect.team.name, 60)}**`;
     case 'teamRestored':
       return `brought the team **${inlineName(effect.team.name, 60)}** back`;
+    case 'mapRemoved':
+      return `took the map **${inlineName(effect.map, 60)}** out of the vote`;
+    case 'mapRestored':
+      return `put the map **${inlineName(effect.map, 60)}** back into the vote`;
+    case 'electionClosed':
+      return 'closed the council election early';
+    case 'electionReopened':
+      return 'opened the council election again';
+    case 'candidateOut':
+      return `took <@${effect.playerId}> out of the council election`;
+    case 'candidateBack':
+      return `let <@${effect.playerId}> back into the council election`;
   }
 }
 
@@ -32,6 +49,18 @@ export function inverseOf(effect: CouncilEffect, meta: ServiceMeta): CouncilEffe
       const members = membersOf(meta, effect.team.id).map((member) => member.playerId);
       return { kind: 'teamDissolved', team: team ?? effect.team, members };
     }
+    case 'mapRemoved':
+      return { ...effect, kind: 'mapRestored' };
+    case 'mapRestored':
+      return { ...effect, kind: 'mapRemoved' };
+    case 'electionClosed':
+      return { kind: 'electionReopened' };
+    case 'electionReopened':
+      return { kind: 'electionClosed' };
+    case 'candidateOut':
+      return { ...effect, kind: 'candidateBack' };
+    case 'candidateBack':
+      return { ...effect, kind: 'candidateOut' };
   }
 }
 
@@ -42,8 +71,18 @@ export function applyEffect(effect: CouncilEffect, meta: ServiceMeta, rules: { t
       return dissolveTeam(meta, effect.team.id);
     case 'teamRestored':
       return restoreTeam(meta, effect.team, effect.members, rules.teamSize);
+    case 'mapRemoved':
+    case 'mapRestored':
+      return setMapRemoved(meta, effect.map, effect.kind === 'mapRemoved');
+    case 'electionClosed':
+    case 'electionReopened':
+      return setClosed(meta, effect.kind === 'electionClosed');
+    case 'candidateOut':
+    case 'candidateBack':
+      return setBarred(meta, effect.playerId, effect.kind === 'candidateOut');
   }
 }
 
-/** Whether it only makes sense before the start. */
-export const isBeforeStartOnly = (_effect: CouncilEffect): boolean => true;
+/** A seat in the council can be taken and given back until the tournament is over, everything else until it starts. */
+export const isBeforeStartOnly = (effect: CouncilEffect): boolean =>
+  effect.kind !== 'candidateOut' && effect.kind !== 'candidateBack';

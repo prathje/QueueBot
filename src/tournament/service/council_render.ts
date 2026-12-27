@@ -54,6 +54,10 @@ const SETTING_NAMES: Record<string, string> = {
   maxDurationMinutes: 'time cap',
   autoMoveVoice: 'move players in voice',
   premadeTeams: 'premade teams',
+  mapVoting: 'maps chosen by the players',
+  mapPoolSize: 'maps in the chosen pool',
+  councilElection: 'council election',
+  councilSeats: 'seats in the election',
 };
 export const settingName = (key: string): string => SETTING_NAMES[key] ?? key;
 
@@ -464,6 +468,7 @@ export function renderConsole(
         ...(started ? [button('c_games', 'Matches & results', ButtonStyle.Primary)] : []),
         button('c_people', 'Players & teams', ButtonStyle.Primary),
         button('c_settings', 'Settings', ButtonStyle.Primary),
+        ...(started && !meta.election?.result?.winners.length ? [] : [button('c_votes', 'Maps & election')]),
       ),
       row(
         ...(started ? [paused ? button('c_resume', 'Resume', ButtonStyle.Success) : button('c_pause', 'Pause')] : []),

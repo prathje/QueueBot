@@ -1,16 +1,18 @@
 /**
- * What the players decide themselves before the start, behind buttons of the status message: premade teams. Every step
+ * What the players decide themselves before the start, behind buttons of the status message: premade teams, the map vote and the council election. Every step
  * is answered with the player's own panel, which only they see.
  *
  * Nothing in a click is trusted but who clicked: whether something is allowed is decided from the stored tournament,
- * under the service's lock, by the pure rules of teams.ts. A button of an old message or a made-up one can therefore
+ * under the service's lock, by the pure rules of teams.ts, map_vote.ts and election.ts. A button of an old message or a made-up one can therefore
  * do nothing its sender could not do on the current panel.
  */
 import { Guild, GuildMember, PermissionFlagsBits } from 'discord.js';
 import type { TournamentRecord } from '../storage/types';
+import { candidatesOf, elect, stand, standDown } from './election';
 import { isActive, markNotified } from './enrolment';
+import { proposeMap, voteMaps } from './map_vote';
 import type { ServiceMeta } from './meta';
-import { PLAYER_TEXT, teamNameForm, teamPanel } from './player_render';
+import { electionPanel, mapPanel, PLAYER_TEXT, teamNameForm, teamPanel } from './player_render';
 import { capacityRulesOf, settingsOf, signUpOpen, TEXT } from './render';
 import { RunSettings, runSettingsOf } from './running';
 import type { ButtonAction, ButtonContext, ButtonReply } from './service';
@@ -29,8 +31,13 @@ import {
 
 const PLAYER_ID = /^\d{1,20}$/;
 
+/** What was picked in a menu; null for a click on anything else (a made-up request). */
+const picked = ({ interaction }: ButtonContext): string[] | null =>
+  interaction.isStringSelectMenu() ? interaction.values : null;
+
 export interface PlayerDeskHost {
   guild: Guild;
+  knownMaps(teamSize: number): string[];
   now(): number;
   /** Changes the meta under the lock and shows the result on the status message. */
   change(
@@ -43,12 +50,12 @@ export interface PlayerDeskHost {
   dmLater(playerIds: readonly string[], content: string): void;
 }
 
-type Feature = keyof Pick<RunSettings, 'premadeTeams'>;
+type Feature = keyof Pick<RunSettings, 'premadeTeams' | 'mapVoting' | 'councilElection'>;
 
 export class PlayerDesk {
   constructor(private readonly host: PlayerDeskHost) {}
 
-  /** The actions by name, for the service's table. `t…` is about teams. */
+  /** The actions by name, for the service's table: `t…` teams, `m…` maps, `e…` the election. */
   actions(): Record<string, ButtonAction> {
     const any = (run: ButtonAction['run'], form?: ButtonAction['form']): ButtonAction => ({
       anyComponent: true,
@@ -61,7 +68,46 @@ export class PlayerDesk {
         const notice = await step(context, context.interaction.user.id);
         return this.teamPanel(context, notice);
       });
+    const maps = (step: (context: ButtonContext, playerId: string) => Promise<string | null>): ButtonAction =>
+      any(async (context) => this.mapPanel(context, await step(context, context.interaction.user.id)));
+    const election = (step: (context: ButtonContext, playerId: string) => Promise<string | null>): ButtonAction =>
+      any(async (context) => this.electionPanel(context, await step(context, context.interaction.user.id)));
     return {
+      mm: maps(async () => null),
+      mp: maps(async (context, playerId) => {
+        const [map] = picked(context) ?? [];
+        if (map === undefined) return TEXT.unknownAction;
+        return this.decide(
+          context,
+          'mapVoting',
+          (meta, record) =>
+            proposeMap(meta, playerId, map, this.host.knownMaps(settingsOf(record).teamSize), this.host.now()),
+          PLAYER_TEXT.mapRefusal,
+          PLAYER_TEXT.proposed(map),
+        );
+      }),
+      mv: maps(async (context, playerId) => {
+        const wanted = picked(context);
+        if (!wanted) return TEXT.unknownAction;
+        const change = (meta: ServiceMeta) => voteMaps(meta, playerId, wanted);
+        return this.decide(context, 'mapVoting', change, PLAYER_TEXT.mapRefusal, PLAYER_TEXT.votedMaps(wanted.length));
+      }),
+      em: election(async () => null),
+      es: election((context, playerId) => {
+        const change = (meta: ServiceMeta) => stand(meta, playerId, this.host.now());
+        return this.decide(context, 'councilElection', change, PLAYER_TEXT.electionRefusal, PLAYER_TEXT.stands);
+      }),
+      ew: election((context, playerId) => {
+        const change = (meta: ServiceMeta) => standDown(meta, playerId);
+        return this.decide(context, 'councilElection', change, PLAYER_TEXT.electionRefusal, PLAYER_TEXT.standsDown);
+      }),
+      ev: election(async (context, playerId) => {
+        const wanted = picked(context);
+        if (!wanted || wanted.length > 1) return TEXT.unknownAction;
+        const change = (meta: ServiceMeta) => elect(meta, playerId, wanted[0] ?? null);
+        const done = wanted.length > 0 ? PLAYER_TEXT.voted : PLAYER_TEXT.votedNobody;
+        return this.decide(context, 'councilElection', change, PLAYER_TEXT.electionRefusal, done);
+      }),
       tm: team(async () => null),
       // Opens the form; run() is only reached when that did not work.
       tc: any(
@@ -171,6 +217,45 @@ export class PlayerDesk {
       console.error(`Could not store a change of ${context.interaction.user.id} (${context.tournamentId}):`, error);
       return { refusal: TEXT.notStored };
     }
+  }
+
+  /** One change of the maps or the election; returns what to tell the player. */
+  private async decide<R extends string>(
+    context: ButtonContext,
+    feature: Feature,
+    change: (
+      meta: ServiceMeta,
+      record: TournamentRecord,
+    ) => { ok: true; meta: ServiceMeta } | { ok: false; refusal: R },
+    refused: (refusal: R) => string,
+    done: string,
+  ): Promise<string> {
+    const stored = await this.store(context, feature, (meta, record) => {
+      const result = change(meta, record);
+      return result.ok ? result.meta : refused(result.refusal);
+    });
+    return 'refusal' in stored ? stored.refusal : done;
+  }
+
+  private async mapPanel(context: ButtonContext, notice: string | null): Promise<ButtonReply> {
+    const found = await this.host.read(context.tournamentId);
+    if (!found) return TEXT.unknownTournament;
+    const refusal = this.refusal(found.meta, found.record, 'mapVoting');
+    if (refusal) return refusal;
+    const settings = settingsOf(found.record);
+    const known = this.host.knownMaps(settings.teamSize);
+    const { mapPoolSize } = runSettingsOf(settings);
+    return mapPanel(context.tournamentId, found.meta, context.interaction.user.id, known, mapPoolSize, notice);
+  }
+
+  private async electionPanel(context: ButtonContext, notice: string | null): Promise<ButtonReply> {
+    const found = await this.host.read(context.tournamentId);
+    if (!found) return TEXT.unknownTournament;
+    const refusal = this.refusal(found.meta, found.record, 'councilElection');
+    if (refusal) return refusal;
+    const names = new Map(Object.entries(await this.host.lookUpNames(candidatesOf(found.meta))));
+    const { councilSeats } = runSettingsOf(settingsOf(found.record));
+    return electionPanel(context.tournamentId, found.meta, context.interaction.user.id, councilSeats, notice, names);
   }
 
   private async changeTeam(

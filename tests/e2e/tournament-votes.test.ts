@@ -1,0 +1,430 @@
+/** What the players vote on before the start: the map pool and the council. With the attacks on both. */
+import { PermissionFlagsBits } from 'discord.js';
+import { EmulatedMessage, InteractionResult, ScriptedPlayer, World } from '../emulator';
+import { appoint, auditPosts, decide, postWith, undo } from './council_helpers';
+import { MESSAGE_UPDATE_MS } from './helpers';
+import {
+  activeTournament,
+  checkIn,
+  councilChannel,
+  createTournament,
+  enrol,
+  HOUR,
+  lastTournament,
+  liveMatches,
+  MINUTE,
+  passStart,
+  playToEnd,
+  startNow,
+  statusFields,
+  statusMessage,
+  TICK_MS,
+  weeklyChannel,
+  withdraw,
+} from './tournament_helpers';
+
+let world: World;
+let players: ScriptedPlayer[];
+
+const NAMES = ['ann', 'bob', 'cat', 'dan', 'eve'];
+const begin = async (names = NAMES, options = {}): Promise<void> => {
+  world = await World.start();
+  players = world.players(...names);
+  await createTournament(world, { name: 'Test Cup', team_size: 1, ...options });
+  await enrol(world, players);
+};
+const start = async (present = players): Promise<void> => {
+  await startNow(world);
+  await checkIn(world, present);
+  await passStart(world);
+};
+const openMaps = async (player: ScriptedPlayer): Promise<EmulatedMessage> =>
+  (await player.click(statusMessage(world), '🗺️ Maps')).message!;
+const openElection = async (player: ScriptedPlayer): Promise<EmulatedMessage> =>
+  (await player.click(statusMessage(world), '🗳️ Council')).message!;
+const propose = async (player: ScriptedPlayer, map: string): Promise<InteractionResult> =>
+  player.select(await openMaps(player), map, { menu: /:mp/ });
+const voteMaps = async (player: ScriptedPlayer, ...maps: string[]): Promise<InteractionResult> =>
+  player.select(await openMaps(player), maps, { menu: /:mv/ });
+const stand = async (player: ScriptedPlayer): Promise<InteractionResult> =>
+  player.click(await openElection(player), 'Stand');
+const elect = async (voter: ScriptedPlayer, candidate: ScriptedPlayer): Promise<InteractionResult> =>
+  voter.select(await openElection(voter), candidate.id);
+const id = (): string => activeTournament(world).record.id;
+const pool = (): string[] | undefined => lastTournament(world).meta.run?.mapPool;
+const winners = (): string[] =>
+  (lastTournament(world).meta.election?.result?.winners ?? []).map((winner) => winner.playerId);
+const inCouncil = (player: ScriptedPlayer): boolean => player.canSee(councilChannel(world));
+const startedPost = (): string =>
+  weeklyChannel(world)
+    .history.map((message) => message.content)
+    .filter((text) => text.includes('has started'))[0];
+
+afterEach(() => world.dispose());
+
+describe('the maps', () => {
+  it('are proposed and voted by the players, and the best are played', async () => {
+    await begin(NAMES);
+    const [ann, bob, cat, dan] = players;
+    const judge = appoint(world, 'judge');
+    await decide(world, judge, 'Settings', ['whole tournament', 'maps in the chosen pool', '3']);
+    expect((await propose(ann, 'ctf_one')).content).toContain('You proposed ctf');
+    await propose(bob, 'dm_two');
+    await propose(cat, 'ctf_three');
+    await propose(dan, 'dm_one');
+    await voteMaps(ann, 'dm_one', 'dm_two');
+    await voteMaps(bob, 'dm_one', 'dm_two', 'ctf_three');
+    await world.advance(MESSAGE_UPDATE_MS);
+    expect(
+      statusFields(statusMessage(world))
+        .Maps.split('\n')
+        .map((line) => line.replace(/\\/g, '')),
+    ).toEqual(
+      ['` 3` dm_one', '` 2` dm_two', '` 2` ctf_three', '` 0` ctf_one'].sort(
+        (a, b) => Number(b.slice(1, 3)) - Number(a.slice(1, 3)),
+      ),
+    );
+    await start();
+    expect(pool()).toEqual(['dm_one', 'dm_two', 'ctf_three']);
+    expect(startedPost()).toMatch(/Maps, by vote: dm/);
+    for (const match of liveMatches(world)) expect(JSON.stringify(match.channel.history.map((message) => message.content))).not.toContain('ctf_one');
+    expect(world.logs.error).toEqual([]);
+  });
+
+  it('are those of the queue when too few were proposed', async () => {
+    await begin();
+    await propose(players[0], 'ctf_one');
+    await propose(players[1], 'ctf_two');
+    await start();
+    expect(pool()).toBeUndefined();
+    expect(startedPost()).not.toContain('Maps');
+  });
+
+  it('a map the council took out is not played, until another member undoes that', async () => {
+    await begin();
+    const [judge, deputy] = [appoint(world, 'judge'), appoint(world, 'deputy')];
+    await propose(players[0], 'ctf_one');
+    await decide(world, judge, 'Maps & election', ['Map ctf_one']);
+    expect((await players[1].sendSelect(await openMaps(players[1]), `t:${id()}:mp`, ['ctf_one'])).content).toMatch(
+      /council has taken this map out/,
+    );
+    await undo(world, deputy, postWith(world, 'out of the vote'));
+    await world.advance(MESSAGE_UPDATE_MS);
+    expect(statusFields(statusMessage(world)).Maps).toContain('` 1` ctf');
+  });
+
+  describe('attacks', () => {
+    it('one proposal each, of a map that exists, and never the same map twice', async () => {
+      await begin();
+      const [ann, bob] = players;
+      await propose(ann, 'ctf_one');
+      const panel = await openMaps(bob);
+      for (const map of ['@everyone', 'x'.repeat(100), '\u200b', '__proto__', 'CTF_ONE']) {
+        expect((await bob.sendSelect(panel, `t:${id()}:mp`, [map])).content).toContain('not a map of this gamemode');
+      }
+      expect((await bob.sendSelect(panel, `t:${id()}:mp`, ['ctf_one'])).content).toContain('proposed already');
+      expect((await ann.sendSelect(panel, `t:${id()}:mp`, ['ctf_two'])).content).toContain('You have proposed');
+      expect((await bob.sendSelect(panel, `t:${id()}:mv`, ['ctf_one', 'ctf_one', 'ctf_one'])).message).not.toBeNull();
+      expect((await bob.sendSelect(panel, `t:${id()}:mv`, ['ctf_two'])).content).toContain('not in the vote');
+      expect(activeTournament(world).meta.mapVote).toMatchObject({
+        proposals: [{ map: 'ctf_one', by: ann.id }],
+        votes: { [ann.id]: ['ctf_one'], [bob.id]: ['ctf_one'] },
+      });
+    });
+
+    it('signing up again gives no second proposal and no second vote; who withdrew keeps theirs but adds nothing', async () => {
+      await begin();
+      const [ann, bob] = players;
+      await propose(ann, 'ctf_one');
+      const panel = await openMaps(ann);
+      await withdraw(world, ann);
+      expect((await ann.sendSelect(panel, `t:${id()}:mv`, [])).content).toContain('Enrol first');
+      expect((await ann.sendSelect(panel, `t:${id()}:mp`, ['ctf_two'])).content).toContain('Enrol first');
+      await world.advance(MESSAGE_UPDATE_MS);
+      expect(statusFields(statusMessage(world)).Maps).toContain('` 1` ctf');
+      await enrol(world, [ann]);
+      expect((await ann.sendSelect(panel, `t:${id()}:mp`, ['ctf_two'])).content).toContain('You have proposed');
+      await voteMaps(ann, 'ctf_one');
+      await voteMaps(bob, 'ctf_one');
+      await world.advance(MESSAGE_UPDATE_MS);
+      expect(statusFields(statusMessage(world)).Maps).toContain('` 2` ctf');
+    });
+
+    it('sock puppets that voted, withdrew and left the server do not count, nor do those the council removed', async () => {
+      const socks = ['s1', 's2', 's3', 's4'];
+      await begin([...NAMES, ...socks]);
+      const judge = appoint(world, 'judge');
+      await decide(world, judge, 'Settings', ['whole tournament', 'maps in the chosen pool', '3']);
+      await propose(players[0], 'ctf_one');
+      await propose(players[1], 'ctf_two');
+      await propose(players[2], 'ctf_three');
+      await propose(players[5], 'dm_one');
+      const [, ...puppets] = players.slice(5);
+      for (const puppet of puppets) await voteMaps(puppet, 'dm_one');
+      for (const puppet of [players[5], ...puppets.slice(0, 2)]) {
+        await withdraw(world, puppet);
+        puppet.leaveGuild();
+      }
+      await decide(world, judge, 'Players & teams', ['s4', 'Remove: banned']);
+      await start(players.slice(0, 5));
+      expect(pool()).toEqual(['ctf_one', 'ctf_two', 'ctf_three']);
+    });
+
+    it('nothing counts after the start time, not even in the seconds before the tick closes check-in', async () => {
+      await begin();
+      await propose(players[0], 'ctf_one');
+      const panel = await openMaps(players[1]);
+      await startNow(world);
+      await checkIn(world, players);
+      await world.advance(activeTournament(world).meta.startAt - Date.now());
+      const late = await Promise.all([
+        players[1].sendSelect(panel, `t:${id()}:mv`, ['ctf_one']),
+        players[1].sendSelect(panel, `t:${id()}:mp`, ['ctf_two']),
+        players[2].sendClick(panel, `t:${id()}:es`),
+      ]);
+      for (const answer of late) expect(answer.content).toMatch(/cannot be changed any more|Enrolled|over/);
+      expect(activeTournament(world).meta.election?.candidates ?? {}).toEqual({});
+      expect(activeTournament(world).meta.mapVote?.proposals).toHaveLength(1);
+    });
+  });
+});
+
+describe('the council election', () => {
+  it('gives the winners the council channel at the start, and says who they are', async () => {
+    await begin();
+    const [ann, bob, cat, dan, eve] = players;
+    for (const candidate of [ann, bob, cat, dan]) await stand(candidate);
+    await elect(eve, dan);
+    await elect(ann, dan);
+    await elect(bob, cat);
+    await elect(cat, bob);
+    await elect(dan, ann);
+    await world.advance(MESSAGE_UPDATE_MS);
+    expect(statusFields(statusMessage(world))['Council election'].split('\n')[0]).toBe(`\` 2\` ${dan.mention}`);
+    await start();
+    // Three seats; ann, bob and cat are equal and stood in this order.
+    expect(winners()).toEqual([dan.id, ann.id, bob.id]);
+    expect(players.filter(inCouncil)).toEqual([ann, bob, dan]);
+    expect(startedPost()).toContain(`Elected into the council: ${dan.mention} ${ann.mention} ${bob.mention}`);
+    // They really are the council.
+    await decide(world, dan, 'Pause');
+    await undo(world, ann, postWith(world, /paused/i));
+    expect(world.logs.error).toEqual([]);
+  });
+
+  it('replaces the elected ones next time, but never who an administrator let in', async () => {
+    await begin();
+    const [ann, bob, cat] = players;
+    appoint(world, 'cat');
+    for (const candidate of [ann, bob, cat]) await stand(candidate);
+    await elect(ann, bob);
+    await elect(bob, ann);
+    await elect(players[3], cat);
+    await start();
+    expect(players.filter(inCouncil)).toEqual([ann, bob, cat]);
+    await playToEnd(world);
+    // The seat lasts beyond the tournament, until the next election.
+    expect(players.filter(inCouncil)).toEqual([ann, bob, cat]);
+
+    await createTournament(world, { name: 'Next Cup', team_size: 1, start: '2026-01-24 19:30' });
+    await enrol(world, players);
+    await stand(ann);
+    await elect(bob, ann);
+    expect(inCouncil(bob)).toBe(true);
+    await start();
+    expect(players.filter(inCouncil)).toEqual([ann, cat]);
+  });
+
+  it('changes nothing without candidates, and says so', async () => {
+    await begin();
+    appoint(world, 'judge');
+    expect(statusFields(statusMessage(world))['Council election']).toMatch(/the council does not change/);
+    await start();
+    expect(inCouncil(world.player('judge'))).toBe(true);
+    expect(startedPost()).toContain('Nobody stood for the council: it stays as it is.');
+  });
+
+  it('is closed by the council, and opened again by another member', async () => {
+    await begin();
+    const [judge, deputy] = [appoint(world, 'judge'), appoint(world, 'deputy')];
+    await stand(players[0]);
+    const panel = await openElection(players[1]);
+    await decide(world, judge, 'Maps & election', ['Close the election now']);
+    expect((await players[1].select(panel, players[0].id, { force: true })).content).toContain('closed the election');
+    await undo(world, deputy, postWith(world, 'closed the council election early'));
+    expect((await elect(players[1], players[0])).content).toContain('Your vote is stored');
+  });
+
+  it('a seat is taken by the council and given back by another member', async () => {
+    await begin();
+    const [ann, bob] = players;
+    const judge = appoint(world, 'judge');
+    await stand(ann);
+    await stand(bob);
+    await elect(bob, ann);
+    await elect(ann, bob);
+    await start();
+    await decide(world, bob, 'Maps & election', ['ann']);
+    await world.advance(TICK_MS);
+    expect(inCouncil(ann)).toBe(false);
+    await undo(world, judge, postWith(world, 'out of the council election'));
+    await world.advance(TICK_MS);
+    expect(inCouncil(ann)).toBe(true);
+  });
+
+  it('an administrator has the last word: access they take is not given again, access they change stays', async () => {
+    await begin();
+    const [ann, bob] = players;
+    await stand(ann);
+    await stand(bob);
+    await elect(bob, ann);
+    await elect(ann, bob);
+    await start();
+    await world.advance(2 * MINUTE);
+    world.discord.removeOverwriteManually(councilChannel(world), ann.user);
+    world.discord.setOverwriteManually(councilChannel(world), bob.user, {
+      allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
+    });
+    await world.advance(5 * MINUTE);
+    expect(inCouncil(ann)).toBe(false);
+    await playToEnd(world);
+    await createTournament(world, { name: 'Next Cup', team_size: 1, start: '2026-01-24 19:30' });
+    await enrol(world, players);
+    await stand(players[2]);
+    await elect(ann, players[2]);
+    await start();
+    expect(players.filter(inCouncil)).toEqual([bob, players[2]]);
+  });
+
+  describe('attacks', () => {
+    it('one vote each, for a candidate, whatever is sent; signing up again adds none', async () => {
+      await begin();
+      const [ann, bob, cat] = players;
+      await stand(ann);
+      await stand(bob);
+      const panel = await openElection(cat);
+      const send = async (...values: string[]): Promise<string> =>
+        (await cat.sendSelect(panel, `t:${id()}:ev`, values)).content;
+      expect(await send(ann.id, bob.id)).toMatch(/not|unknown/i);
+      expect(await send(cat.id)).toContain('does not stand');
+      expect(await send('__proto__')).toContain('does not stand');
+      await send(ann.id);
+      await withdraw(world, cat);
+      expect(await send(bob.id)).toContain('Enrol first');
+      await enrol(world, [cat]);
+      await send(bob.id);
+      expect(activeTournament(world).meta.election?.votes).toEqual({ [cat.id]: bob.id });
+    });
+
+    it('sock puppets that do not play, and a vote for oneself, win nothing', async () => {
+      await begin([...NAMES, 'mallory', 's1', 's2', 's3']);
+      const [ann, bob] = players;
+      const [mallory, ...socks] = players.slice(5);
+      await stand(mallory);
+      await elect(mallory, mallory);
+      for (const sock of socks) await elect(sock, mallory);
+      await stand(ann);
+      await elect(bob, ann);
+      await start(players.slice(0, 6));
+      expect(winners()).toEqual([ann.id]);
+      expect(inCouncil(mallory)).toBe(false);
+    });
+
+    it('standing again and again keeps no votes and gains no place', async () => {
+      await begin();
+      const [ann, bob, cat] = players;
+      await stand(ann);
+      await elect(bob, ann);
+      await ann.click(await openElection(ann), 'Do not stand any more');
+      await stand(cat);
+      await stand(ann);
+      expect(activeTournament(world).meta.election).toMatchObject({ votes: {} });
+      await elect(bob, ann);
+      await elect(ann, cat);
+      await start();
+      expect(winners()).toEqual([cat.id, ann.id]);
+    });
+
+    it('who is elected and then withdraws or leaves the server loses the seat', async () => {
+      await begin([...NAMES, 'fay', 'gus']);
+      const [ann, bob, cat] = players;
+      for (const candidate of [ann, bob, cat]) await stand(candidate);
+      await elect(ann, bob);
+      await elect(bob, ann);
+      await elect(cat, cat);
+      await elect(players[3], cat);
+      await start();
+      expect(players.filter(inCouncil)).toEqual([ann, bob, cat]);
+      const withdrawal = await ann.click(statusMessage(world), 'Withdraw');
+      await ann.click(withdrawal.message!, /withdraw/i);
+      bob.leaveGuild();
+      await world.advance(6 * MINUTE);
+      expect(councilChannel(world).permissionOverwrites.cache.has(ann.id)).toBe(false);
+      expect(councilChannel(world).permissionOverwrites.cache.has(bob.id)).toBe(false);
+      expect(inCouncil(cat)).toBe(true);
+    });
+
+    it('old buttons, of a tournament that is over, do nothing', async () => {
+      await begin();
+      const panel = await openElection(players[0]);
+      const old = id();
+      await world.admin().slash('tournament_cancel', { in: weeklyChannel(world), options: { reason: 'x' } });
+      await createTournament(world, { name: 'Next Cup', team_size: 1 });
+      await enrol(world, players);
+      for (const action of ['es', 'ew', 'em', 'mm', 'ev', 'mp', 'mv']) {
+        expect((await players[0].sendClick(panel, `t:${old}:${action}`)).content).toMatch(/cancelled|not/i);
+        expect((await players[0].sendSelect(panel, `t:${old}:${action}`, ['x'])).content).toMatch(/cancelled|not/i);
+      }
+      expect(activeTournament(world).meta.election).toBeUndefined();
+    });
+
+    it('a player cannot reach the tools of the council', async () => {
+      await begin();
+      await stand(players[0]);
+      const answer = await players[1].sendClick(statusMessage(world), `t:${id()}:c_votes`);
+      expect(answer.content).toMatch(/council/i);
+      expect(auditPosts(world)).toEqual([]);
+    });
+  });
+
+  it('a restart at any moment loses no vote and gives every seat exactly once', async () => {
+    await begin();
+    const [ann, bob] = players;
+    await stand(ann);
+    await world.restartBot({ kill: true });
+    await elect(bob, ann);
+    await startNow(world);
+    await checkIn(world, players);
+    // Discord refuses the overwrite at first; the bot dies before it works.
+    const allow = world.discord.refuse('permissionOverwrites.edit');
+    await passStart(world);
+    expect(inCouncil(ann)).toBe(false);
+    allow();
+    await world.restartBot({ kill: true });
+    await world.advance(TICK_MS + MINUTE);
+    expect(inCouncil(ann)).toBe(true);
+    expect(winners()).toEqual([ann.id]);
+  });
+});
+
+it('the status message stays within the limits of Discord with everything on it', async () => {
+  world = await World.start();
+  players = world.players(...Array.from({ length: 60 }, (_, n) => `player-with-a-long-name-${n}`));
+  await createTournament(world, { name: 'Test Cup', team_size: 2 });
+  await enrol(world, players);
+  for (let n = 0; n < 25; n++) {
+    const form = await players[n].click(
+      (await players[n].click(statusMessage(world), '👥 Team')).message!,
+      'Make a team',
+    );
+    await players[n].submit(form, { name: `**${n}**`.padEnd(32, '_') });
+    await stand(players[n]);
+  }
+  for (const [n, map] of ['dm_one', 'dm_two', 'ctf_one', 'ctf_two', 'ctf_three'].entries())
+    await propose(players[n], map);
+  // The emulator refuses what is over a limit.
+  await world.advance(HOUR);
+  expect(world.logs.error).toEqual([]);
+  expect(statusFields(statusMessage(world))['Premade teams']).toMatch(/more/);
+  expect((await stand(players[30])).content).toContain('enough candidates');
+});

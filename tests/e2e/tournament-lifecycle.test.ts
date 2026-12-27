@@ -168,6 +168,8 @@ describe('the tick', () => {
       ['Check in', false],
       ['Undo check-in', false],
       ['🔄 Refresh', false],
+      ['🗺️ Maps', false],
+      ['🗳️ Council', false],
     ]);
   });
 
