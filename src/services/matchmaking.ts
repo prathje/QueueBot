@@ -15,6 +15,15 @@ export enum MatchmakingAlgorithm {
   FAIR_TOP_4 = 'fair top 4',
 }
 
+/** What people read: in the queue message, in the choices of /queue_set_algorithm and in its answer. */
+export const ALGORITHM_NAMES: Record<MatchmakingAlgorithm, string> = {
+  [MatchmakingAlgorithm.RANDOM_TEAMS]: 'Random Teams',
+  [MatchmakingAlgorithm.FAIR_TEAMS]: 'Fairest',
+  [MatchmakingAlgorithm.FAIR_TOP_2]: 'Fair (Top 2)',
+  [MatchmakingAlgorithm.FAIR_TOP_3]: 'Fair (Top 3)',
+  [MatchmakingAlgorithm.FAIR_TOP_4]: 'Fair (Top 4)',
+};
+
 const FAIR_ALGORITHM_TOP_K: Partial<Record<MatchmakingAlgorithm, number>> = {
   [MatchmakingAlgorithm.FAIR_TEAMS]: 1,
   [MatchmakingAlgorithm.FAIR_TOP_2]: 2,

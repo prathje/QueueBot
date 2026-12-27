@@ -1,20 +1,21 @@
+/** One at a time, strictly in the order in which it was asked for. */
 export class Mutex {
-  private resolveCurrent: (() => void) | null = null;
-  private current: Promise<void> | null = null;
+  private readonly waiting: Array<() => void> = [];
+  private held = false;
 
-  public async acquire() {
-    while (this.current) {
-      await this.current;
+  public acquire(): Promise<void> {
+    if (!this.held) {
+      this.held = true;
+      return Promise.resolve();
     }
-    this.current = new Promise((resolve) => {
-      this.resolveCurrent = resolve;
-    });
+    return new Promise((resolve) => this.waiting.push(resolve));
   }
 
-  public release() {
-    this.current = null;
-    this.resolveCurrent?.();
-    this.resolveCurrent = null;
+  public release(): void {
+    const next = this.waiting.shift();
+    // Handed on directly: nobody who asks right now gets in between.
+    if (next) next();
+    else this.held = false;
   }
 
   public async runExclusive<T>(callback: () => Promise<T>): Promise<T> {

@@ -1,3 +1,4 @@
+import { inlineName } from '../utils/text';
 import { Player } from '../models/Player';
 import { IPlayer } from '../types';
 import { QUEUE_PENALTY_CONFIG, QueueBlock, activeQueueBlock, nextReadyMiss } from './queue_penalties';
@@ -33,12 +34,12 @@ export interface TournamentQueueBlock {
 export function tournamentBlockJoinRefusal(block: TournamentQueueBlock): string {
   if (block.byCouncil) {
     return (
-      `The council of the tournament **${block.tournamentName}** keeps you out of the queues until the tournament is ` +
+      `The council of the tournament **${inlineName(block.tournamentName, 100)}** keeps you out of the queues until the tournament is ` +
       'over. Talk to the council if you think this is a mistake.'
     );
   }
   return (
-    `You are playing in the tournament **${block.tournamentName}**, so you cannot join a queue until it is over ` +
+    `You are playing in the tournament **${inlineName(block.tournamentName, 100)}**, so you cannot join a queue until it is over ` +
     'for you (it ends, or you withdraw from it).'
   );
 }
@@ -55,6 +56,10 @@ export class PlayerService {
    */
   private queuePlaces: Map<string, Map<string, number>> = new Map();
   private nextQueuePlace = 1;
+  /** Players that are being loaded, see load(). */
+  private readonly loading = new Map<string, Promise<IPlayer | null>>();
+  /** See setQueueClosed. */
+  private readonly closedQueues = new Set<string>();
   /** Who is kept out of the queues by a running tournament, see setTournamentBlock. In memory only. */
   /** Per player, per tournament id: a player can take part in tournaments of several gamemodes at once. */
   private tournamentBlocks: Map<string, Map<string, TournamentQueueBlock>> = new Map();
@@ -69,40 +74,12 @@ export class PlayerService {
   }
 
   async getOrCreatePlayer(discordId: string, username: string): Promise<IPlayer> {
-    let player = this.players.get(discordId);
-
-    if (!player) {
-      try {
-        const dbPlayer = await Player.findOne({ discordId });
-        if (dbPlayer) {
-          player = {
-            discordId: dbPlayer.discordId,
-            username: dbPlayer.username,
-            currentQueues: dbPlayer.currentQueues || [],
-            currentMatch: dbPlayer.currentMatch || null,
-            ...penaltyState(dbPlayer),
-          };
-        } else {
-          const newPlayer = new Player({
-            discordId,
-            username,
-            currentQueues: [],
-            currentMatch: null,
-          });
-          await newPlayer.save();
-          player = {
-            discordId,
-            username,
-            currentQueues: [],
-            currentMatch: null,
-            ...penaltyState({}),
-          };
-        }
-        this.players.set(discordId, player);
-      } catch (error) {
-        console.error('Error getting or creating player:', error);
-        throw error;
-      }
+    let player: IPlayer;
+    try {
+      player = (await this.load(discordId, username))!;
+    } catch (error) {
+      console.error('Error getting or creating player:', error);
+      throw error;
     }
 
     await this.changePlayer(player, (cached) => {
@@ -115,23 +92,52 @@ export class PlayerService {
   }
 
   async getPlayer(discordId: string): Promise<IPlayer | null> {
-    let player = this.players.get(discordId);
-
-    if (!player) {
-      try {
-        const dbPlayer = await Player.findOne({ discordId });
-        if (dbPlayer) {
-          const stored: IPlayer = dbPlayer.toObject();
-          player = { ...stored, ...penaltyState(stored) };
-          this.players.set(discordId, player);
-        }
-      } catch (error) {
-        console.error('Error getting player:', error);
-        return null;
-      }
+    try {
+      return await this.load(discordId);
+    } catch (error) {
+      console.error('Error getting player:', error);
+      return null;
     }
+  }
 
-    return player || null;
+  /**
+   * The cached player, loaded (and, with a `username`, created) when they are not there yet. One at a time per player:
+   * two loads at once would create a new player twice, and the second would replace a cached player whose queues or
+   * match had just been changed.
+   */
+  private async load(discordId: string, username?: string): Promise<IPlayer | null> {
+    for (;;) {
+      const cached = this.players.get(discordId);
+      if (cached) return cached;
+      const running = this.loading.get(discordId);
+      if (!running) break;
+      await running.catch(() => undefined);
+    }
+    const work = this.fetchPlayer(discordId, username);
+    this.loading.set(discordId, work);
+    try {
+      const player = await work;
+      if (player) this.players.set(discordId, player);
+      return player;
+    } finally {
+      this.loading.delete(discordId);
+    }
+  }
+
+  private async fetchPlayer(discordId: string, username?: string): Promise<IPlayer | null> {
+    const dbPlayer = await Player.findOne({ discordId });
+    if (dbPlayer) {
+      return {
+        discordId: dbPlayer.discordId,
+        username: dbPlayer.username,
+        currentQueues: dbPlayer.currentQueues || [],
+        currentMatch: dbPlayer.currentMatch || null,
+        ...penaltyState(dbPlayer),
+      };
+    }
+    if (username === undefined) return null;
+    await new Player({ discordId, username, currentQueues: [], currentMatch: null }).save();
+    return { discordId, username, currentQueues: [], currentMatch: null, ...penaltyState({}) };
   }
 
   /**
@@ -220,7 +226,13 @@ export class PlayerService {
     }
 
     let blocked = false;
+    let refused: string | null = null;
     await this.changePlayer(player, (cached) => {
+      // Checked and changed in one step: whoever closes the queue, or takes the player into a match, comes either before
+      // this (then they do not get in) or after it (then they are found and taken out).
+      if (this.closedQueues.has(queueId)) refused = `queue ${queueId} is disabled`;
+      else if (cached.currentMatch) refused = `they are in match ${cached.currentMatch}`;
+      if (refused) return false;
       // Again, now that it is this change's turn: the block may have come while the join was waiting.
       if (this.tournamentBlocks.has(discordId)) {
         blocked = true;
@@ -233,6 +245,13 @@ export class PlayerService {
       return true;
     });
     if (blocked) throw new Error(`Player ${discordId} plays a tournament and cannot join a queue`);
+    if (refused) throw new Error(`Player ${discordId} cannot join queue ${queueId}: ${refused}`);
+  }
+
+  /** Nobody gets into a closed (disabled) queue, by whatever path, until it is opened again. */
+  setQueueClosed(queueId: string, closed: boolean): void {
+    if (closed) this.closedQueues.add(queueId);
+    else this.closedQueues.delete(queueId);
   }
 
   /** The place of a player who is waiting in a queue (smaller: joined earlier), null if they are not in it. */

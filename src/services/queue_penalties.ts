@@ -1,4 +1,5 @@
 import { IPlayer, QueueBlockReason } from '../types';
+import { plural } from '../utils/text';
 
 const MINUTE_MS = 60 * 1000;
 
@@ -103,8 +104,8 @@ export function formatBanDuration(ms: number): string {
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
   const parts: string[] = [];
-  if (hours > 0) parts.push(`${hours} hour${hours === 1 ? '' : 's'}`);
-  if (minutes > 0) parts.push(`${minutes} minute${minutes === 1 ? '' : 's'}`);
+  if (hours > 0) parts.push(plural(hours, 'hour'));
+  if (minutes > 0) parts.push(plural(minutes, 'minute'));
   return parts.join(' ');
 }
 

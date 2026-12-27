@@ -2,6 +2,7 @@ import { Guild, RESTJSONErrorCodes } from 'discord.js';
 import { Match } from '../models/Match';
 import { PlayerService } from './players';
 import { MatchState } from '../types';
+import { plural } from '../utils/text';
 
 const FINISHED_STATES: string[] = [MatchState.CLOSED, MatchState.CANCELLED, MatchState.COMPLETED];
 const CHANNEL_FIELDS = ['discordChannelId', 'discordVoiceChannel1Id', 'discordVoiceChannel2Id'] as const;
@@ -84,9 +85,9 @@ export class StartupResetService {
       }
 
       console.log(
-        `Cancelled ${cancelledMatches} active matches and deleted ${deletedChannels} channels` +
-          (keptChannels > 0 ? ` (${keptChannels} channels could not be removed and will be retried)` : '') +
-          (failedMatches > 0 ? ` (${failedMatches} matches failed)` : ''),
+        `Cancelled ${plural(cancelledMatches, 'active match')} and deleted ${plural(deletedChannels, 'channel')}` +
+          (keptChannels > 0 ? ` (${plural(keptChannels, 'channel')} could not be removed and will be retried)` : '') +
+          (failedMatches > 0 ? ` (${plural(failedMatches, 'match')} failed)` : ''),
       );
     } catch (error) {
       console.error('Error resetting matches on startup:', error);

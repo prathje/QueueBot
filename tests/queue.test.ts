@@ -31,6 +31,7 @@ jest.mock('../src/models/MatchResult', () => ({ MatchResult: require('./helpers/
 jest.mock('../src/services/players', () => ({ PlayerService: { getInstance: jest.fn() } }));
 jest.mock('../src/config/environment', () => ({ config: { api: { resultsWebhookUrl: '' } } }));
 jest.mock('../src/services/matchmaking', () => ({
+  ALGORITHM_NAMES: {},
   MatchmakingService: jest.fn().mockImplementation(() => ({ processQueue: mockProcessQueue })),
 }));
 

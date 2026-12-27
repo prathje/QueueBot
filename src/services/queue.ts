@@ -14,16 +14,22 @@ import {
 } from 'discord.js';
 import { IQueue, IMatch, IMatchResult } from '../types';
 import { PlayerService, tournamentBlockJoinRefusal } from './players';
-import { MatchmakingService, MatchmakingAlgorithm } from './matchmaking';
+import { ALGORITHM_NAMES, MatchmakingService, MatchmakingAlgorithm } from './matchmaking';
 import { MatchHandler, MatchEndEvent, MatchMapSelectionOptions } from './match_handler';
 import { MapSelectionConfig, MapSelectionMode, resolveMapSelectionConfig } from './map_selection';
 import { QueueBlock, queueBlockAutojoinRefusal, queueBlockJoinRefusal, readyMissBanNotice } from './queue_penalties';
 import { Mutex } from '../utils/mutex';
-import { MessageUpdater } from '../utils/message_updater';
+import { MessageUpdater, repostIn } from '../utils/message_updater';
+import { claimInteraction } from '../utils/interactions';
+import { inlineMap, listed } from '../utils/text';
+import { withTimeout } from '../utils/timeout';
 import { shuffled } from '../utils';
 import { alertAdmins } from './admin_alerts';
 
 interface QueueConfig extends Omit<IQueue, 'players' | 'discordChannelId'> {}
+
+/** A shutdown waits this long for matches that are being set up. */
+const SETUP_WAIT_MS = 20 * 1000;
 
 export class Queue {
   private client: Client;
@@ -41,6 +47,12 @@ export class Queue {
   private matchmakingMutex: Mutex;
   private interactionListener: ((interaction: any) => Promise<void>) | null = null;
   private disabled: boolean = false;
+  /** The clicks on Join and Leave, one after the other. Held while a match is picked, not while one is being set up. */
+  private readonly members = new Mutex();
+  /** disable() and enable(), one after the other. */
+  private readonly switching = new Mutex();
+  /** The matches whose players are chosen and whose channels are being created, see checkForMatch. None rejects. */
+  private readonly setups = new Set<Promise<void>>();
   /** Set first thing in shutdown(): from then on nobody joins this queue and it creates no more matches. */
   private shuttingDown: boolean = false;
   /** Per user: the LFG role updates of this queue that are running or waiting, see runRoleUpdate. */
@@ -82,6 +94,7 @@ export class Queue {
   }
 
   async initialize(): Promise<void> {
+    this.playerService.setQueueClosed(this.config.id, false);
     await this.ensureChannel();
     await this.setupQueueMessage();
     this.setupInteractionHandlers();
@@ -120,14 +133,11 @@ export class Queue {
 
     try {
       const messages = await this.channel.messages.fetch({ limit: 10 });
-      const existingMessage = messages.find(
-        (msg) =>
-          msg.author.id === this.client.user?.id && msg.embeds.length > 0 && msg.embeds[0].title?.includes('Queue'),
-      );
+      const existingMessage = messages.find((message) => this.isQueueMessage(message));
 
       if (existingMessage) {
         this.queueMessage = existingMessage;
-        this.messageUpdater = new MessageUpdater(existingMessage);
+        this.messageUpdater = this.updaterFor(existingMessage);
         await this.updateQueueMessage();
       } else {
         await this.createQueueMessage();
@@ -135,6 +145,20 @@ export class Queue {
     } catch (error) {
       console.error(`Error setting up queue message for ${this.config.id}:`, error);
     }
+  }
+
+  private isQueueMessage(message: Message): boolean {
+    return (
+      message.author.id === this.client.user?.id &&
+      message.embeds.length > 0 &&
+      (message.embeds[0].title?.includes('Queue') ?? false)
+    );
+  }
+
+  private updaterFor(message: Message): MessageUpdater {
+    return new MessageUpdater(message, undefined, (options) =>
+      repostIn(this.channel!, options, (candidate) => this.isQueueMessage(candidate)),
+    );
   }
 
   private async createQueueMessage(): Promise<void> {
@@ -148,22 +172,24 @@ export class Queue {
         embeds: [embed],
         components: [row],
       });
-      this.messageUpdater = new MessageUpdater(this.queueMessage);
+      this.messageUpdater = this.updaterFor(this.queueMessage);
     } catch (error) {
       console.error(`Error creating queue message for ${this.config.id}:`, error);
     }
   }
 
+  /** Shows the state of the queue in its message (debounced). Never throws: joins and matches do not depend on it. */
   private async updateQueueMessage(): Promise<void> {
     if (!this.messageUpdater) return;
+    try {
+      this.messageUpdater.update({ embeds: [this.createQueueEmbed()], components: [this.createQueueButtons()] });
+    } catch (error) {
+      console.error(`Error updating the message of queue ${this.config.id}:`, error);
+    }
+  }
 
-    const embed = this.createQueueEmbed();
-    const row = this.createQueueButtons();
-
-    this.messageUpdater.update({
-      embeds: [embed],
-      components: [row],
-    });
+  private mapPoolText(): string {
+    return `**Map Pool:** ${listed(this.config.mapPool.map(inlineMap), 3500)}`;
   }
 
   private createQueueEmbed(): EmbedBuilder {
@@ -171,21 +197,33 @@ export class Queue {
 
     const embed = new EmbedBuilder()
       .setTitle(`${this.config.displayName} Queue`)
-      .setDescription(`**Map Pool:** ${this.config.mapPool.join(', ')}`)
+      .setDescription(this.mapPoolText())
       .setTimestamp();
 
     if (this.disabled) {
       embed
         .addFields(
           { name: 'Status', value: '🚫 **Queue Disabled**', inline: true },
-          { name: 'Algorithm', value: this.config.matchmakingAlgorithm, inline: true },
+          {
+            name: 'Algorithm',
+            value:
+              ALGORITHM_NAMES[this.config.matchmakingAlgorithm as MatchmakingAlgorithm] ??
+              this.config.matchmakingAlgorithm,
+            inline: true,
+          },
         )
         .setColor(0xff6b6b); // Red color for disabled
     } else {
       embed
         .addFields(
           { name: 'Players in Queue', value: `${playersInQueue.length}/${this.config.playerCount}`, inline: true },
-          { name: 'Algorithm', value: this.config.matchmakingAlgorithm, inline: true },
+          {
+            name: 'Algorithm',
+            value:
+              ALGORITHM_NAMES[this.config.matchmakingAlgorithm as MatchmakingAlgorithm] ??
+              this.config.matchmakingAlgorithm,
+            inline: true,
+          },
         )
         .setColor(0x00ae86); // Green color for enabled
     }
@@ -240,8 +278,6 @@ export class Queue {
   }
 
   private setupInteractionHandlers(): void {
-    const m = new Mutex();
-
     this.interactionListener = async (interaction) => {
       if (!interaction.isButton()) return;
 
@@ -265,9 +301,9 @@ export class Queue {
         isRoleUpdate = true;
       }
       if (!handler) return;
+      claimInteraction(interaction);
 
-      // Ack within Discord's 3s window BEFORE the mutex: the mutex is held while a match is being set up for a
-      // previous click, and the handlers do database work before they answer. Handlers use editReply.
+      // Ack within Discord's 3s window BEFORE the mutex: others may be waiting for it, and the handlers do database work before they answer. Handlers use editReply.
       try {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       } catch (error) {
@@ -279,7 +315,7 @@ export class Queue {
         if (isRoleUpdate) {
           await this.runRoleUpdate(interaction.user.id, handler);
         } else {
-          await m.runExclusive(handler);
+          await this.members.runExclusive(handler);
         }
       } catch (error) {
         // The handlers catch their own errors; this only keeps a bug in one of them from becoming an unhandled
@@ -381,11 +417,24 @@ export class Queue {
         return;
       }
 
-      await this.playerService.addPlayerToQueue(user.id, this.config.id);
+      try {
+        await this.playerService.addPlayerToQueue(user.id, this.config.id);
+      } catch (error) {
+        // Loading the player takes a while: the queue may have been disabled, or another one have found them a match.
+        const why = this.disabled
+          ? 'This queue is currently disabled.'
+          : this.playerService.isPlayerInMatch(user.id)
+            ? 'You are already in a match!'
+            : null;
+        if (!why) throw error;
+        await interaction.editReply({ content: why });
+        return;
+      }
       await this.answer(interaction, `You joined the ${this.config.displayName} queue!`);
 
       await this.updateQueueMessage();
-      await this.checkForMatch();
+      // Only the picking is waited for: the next click does not wait until the channels of the match are there.
+      await this.pickMatch();
     } catch (error) {
       console.error('Error handling join queue:', error);
       await this.answer(interaction, 'An error occurred while joining the queue.');
@@ -581,7 +630,7 @@ export class Queue {
         successful.push(playerId);
         // we directly process the queue to avoid that players in the queue are not included despite them waiting.
         await this.updateQueueMessage();
-        await this.checkForMatch();
+        await this.pickMatch();
       } else {
         failed.push(playerId);
       }
@@ -684,7 +733,7 @@ export class Queue {
           await this.playerService.addPlayerToQueue(playerId, this.config.id, places.get(playerId));
           requeued.push(playerId);
           await this.updateQueueMessage();
-          await this.checkForMatch();
+          await this.pickMatch();
         } catch (error) {
           console.error(`Error putting player ${playerId} back into queue ${this.config.id}:`, error);
         }
@@ -827,109 +876,137 @@ export class Queue {
     );
   }
 
+  /** Makes a match if enough players wait, and resolves when it is set up (or there is none). Never rejects. */
   async checkForMatch(): Promise<void> {
-    // Don't process matches if the queue is disabled or shutting down
-    if (this.disabled || this.shuttingDown) {
-      return;
-    }
+    const setup = await this.pickMatch();
+    if (setup) await setup.done;
+  }
 
-    let lookAgain = false;
-    await this.matchmakingMutex
-      .runExclusive(async () => {
-        // The shutdown may have started while this call was waiting for the mutex.
-        if (this.shuttingDown) {
-          return;
-        }
-
-        const queueData: IQueue = {
-          ...this.config,
-          players: this.playerService.getPlayersInQueue(this.config.id).filter((id) => !this.isTakenElsewhere(id)),
-          discordChannelId: this.channel?.id,
-          disabled: this.disabled,
-          mapSelection: this.mapSelection,
-        };
-
-        const match = await this.matchmakingService.processQueue(queueData);
-
-        if (match) {
-          // Choosing the players took a while (ratings, recent maps). Whoever was taken by a tournament or another
-          // match in the meantime cannot play this one; nobody has been touched yet, so the others simply stay where
-          // they are in the queue.
-          if (match.players.some((id) => this.isTakenElsewhere(id))) {
-            console.log(`Match ${match.id} dropped: one of its players was taken while it was being put together`);
-            lookAgain = true;
-            return;
-          }
-          console.log(`Match created: ${match.id}`);
-
-          // Everything from marking the players up to a fully set up match is undone together: if any step fails,
-          // nobody stays marked as being in a match that has no handler.
-          let matchHandler: MatchHandler | null = null;
-          try {
-            // Remembered for the players who get their place back if the others do not ready up.
-            const places = new Map<string, number>();
-            for (const playerId of match.players) {
-              const place = this.playerService.getQueuePlace(playerId, this.config.id);
-              if (place !== null) places.set(playerId, place);
-            }
-            this.placesBeforeMatch.set(match.id, places);
-            const allPlaces = await this.queuePlacesOf(match.players);
-
-            // The players leave all their queues (which get notified) and are marked as being in this match.
-            await this.playerService.onPlayersFoundMatch(match.players, match.id);
-            // Marking takes a while too: a tournament that starts right now wins, and the others wait on.
-            if (match.players.some((id) => this.playerService.getTournamentBlock(id) !== null)) {
-              console.log(`Match ${match.id} dropped: a tournament started with one of its players`);
-              await this.putBackInQueues(match, allPlaces);
-              lookAgain = true;
-              return;
-            }
-
-            const mapSelection = await this.mapSelectionFor(match);
-
-            matchHandler = new MatchHandler({
-              client: this.client,
-              guild: this.guild,
-              category: this.category,
-              match,
-              resultsChannel: this.resultsChannel,
-              onPlayersJoinQueue: async (playerIds: string[], queueId: string) => {
-                // Callback to handle players joining queue (for autojoin)
-                if (queueId === this.config.id) {
-                  const shuffledPlayerIds = shuffled(playerIds);
-                  const result = await this.addPlayersToQueue(shuffledPlayerIds);
-                  // Return true if any succeeded
-                  return result.successful.length > 0;
-                }
-                return false;
-              },
-              onMatchClose: (matchId: string) => {
-                // Callback to handle match cleanup
-                this.removeMatch(matchId);
-                // Not awaited by the handler; the auto-join that follows waits for it (see addPlayersToQueue).
-                void this.requeueReadyPlayers(matchId);
-              },
-              onMatchResult: this.onMatchResult,
-              onMatchEnd: (event: MatchEndEvent) => this.penalizeAfterMatch(match, event),
-              options: { mapSelection },
-            });
-            // The match gets saved in the db and its channels are created in here.
-            await matchHandler.initialize();
-          } catch (error) {
-            await this.rollbackFailedMatch(matchHandler, match, error);
-            return;
-          }
-          this.activeMatches.set(match.id, matchHandler);
-
-          this.updateQueueMessage();
-        }
-      })
-      .catch((error) => {
+  /**
+   * Makes a match if enough players wait. Resolves as soon as its players are chosen; `done` when its channels are there
+   * as well (or it was rolled back).
+   *
+   * A player is never put into two matches, whatever queues they wait in: choosing the players and marking them as being
+   * in the match (which also takes them out of all their queues) happens under the one mutex that all queues share, and
+   * nobody who is marked is chosen. Setting the match up takes several requests to Discord and needs no lock: its players
+   * are taken already, and nobody else is touched by it.
+   */
+  private async pickMatch(): Promise<{ done: Promise<void> } | null> {
+    for (;;) {
+      // Don't process matches if the queue is disabled or shutting down
+      if (this.disabled || this.shuttingDown) return null;
+      try {
+        const picked = await this.matchmakingMutex.runExclusive(() => this.pickPlayers());
+        if (picked === null) return null;
+        // Without the player who was taken the rest may still be enough for a match. This ends: who was taken is not
+        // chosen again.
+        if (picked !== 'again') return { done: picked.done };
+      } catch (error) {
         console.error('Error checking for match:', error);
+        return null;
+      }
+    }
+  }
+
+  /** Under the matchmaking mutex. 'again': a match was dropped because one of its players was taken meanwhile. */
+  private async pickPlayers(): Promise<{ done: Promise<void> } | 'again' | null> {
+    // The shutdown may have started while this call was waiting for the mutex.
+    if (this.shuttingDown || this.disabled) return null;
+
+    const queueData: IQueue = {
+      ...this.config,
+      players: this.playerService.getPlayersInQueue(this.config.id).filter((id) => !this.isTakenElsewhere(id)),
+      discordChannelId: this.channel?.id,
+      disabled: this.disabled,
+      mapSelection: this.mapSelection,
+    };
+
+    const match = await this.matchmakingService.processQueue(queueData);
+    if (!match) return null;
+
+    // Choosing the players took a while (ratings, recent maps). Whoever was taken by a tournament or another
+    // match in the meantime, or has left, cannot play this one; nobody has been touched yet, so the others simply stay where
+    // they are in the queue.
+    if (
+      match.players.some((id) => this.isTakenElsewhere(id) || !this.playerService.isPlayerInQueue(id, this.config.id))
+    ) {
+      console.log(`Match ${match.id} dropped: one of its players was taken while it was being put together`);
+      return 'again';
+    }
+    console.log(`Match created: ${match.id}`);
+
+    // Everything from marking the players up to a fully set up match is undone together: if any step fails,
+    // nobody stays marked as being in a match that has no handler.
+    try {
+      // Remembered for the players who get their place back if the others do not ready up.
+      const places = new Map<string, number>();
+      for (const playerId of match.players) {
+        const place = this.playerService.getQueuePlace(playerId, this.config.id);
+        if (place !== null) places.set(playerId, place);
+      }
+      this.placesBeforeMatch.set(match.id, places);
+      const allPlaces = await this.queuePlacesOf(match.players);
+
+      // The players leave all their queues (which get notified) and are marked as being in this match.
+      await this.playerService.onPlayersFoundMatch(match.players, match.id);
+      // Marking takes a while too: a tournament that starts right now wins, and the others wait on.
+      if (match.players.some((id) => this.playerService.getTournamentBlock(id) !== null)) {
+        console.log(`Match ${match.id} dropped: a tournament started with one of its players`);
+        await this.putBackInQueues(match, allPlaces);
+        return 'again';
+      }
+    } catch (error) {
+      return { done: this.trackSetup(this.rollbackFailedMatch(null, match, error)) };
+    }
+    return { done: this.trackSetup(this.setUpMatch(match)) };
+  }
+
+  /** The shutdown waits for it. */
+  private trackSetup(work: Promise<void>): Promise<void> {
+    const done: Promise<void> = work.finally(() => this.setups.delete(done));
+    this.setups.add(done);
+    return done;
+  }
+
+  /** Creates the channels of a match whose players are chosen and marked. Never rejects: a failure is rolled back. */
+  private async setUpMatch(match: IMatch): Promise<void> {
+    let matchHandler: MatchHandler | null = null;
+    try {
+      const mapSelection = await this.mapSelectionFor(match);
+
+      matchHandler = new MatchHandler({
+        client: this.client,
+        guild: this.guild,
+        category: this.category,
+        match,
+        resultsChannel: this.resultsChannel,
+        onPlayersJoinQueue: async (playerIds: string[], queueId: string) => {
+          // Callback to handle players joining queue (for autojoin)
+          if (queueId === this.config.id) {
+            const shuffledPlayerIds = shuffled(playerIds);
+            const result = await this.addPlayersToQueue(shuffledPlayerIds);
+            // Return true if any succeeded
+            return result.successful.length > 0;
+          }
+          return false;
+        },
+        onMatchClose: (matchId: string) => {
+          // Callback to handle match cleanup
+          this.removeMatch(matchId);
+          // Not awaited by the handler; the auto-join that follows waits for it (see addPlayersToQueue).
+          void this.requeueReadyPlayers(matchId);
+        },
+        onMatchResult: this.onMatchResult,
+        onMatchEnd: (event: MatchEndEvent) => this.penalizeAfterMatch(match, event),
+        options: { mapSelection },
       });
-    // Without the player who was taken the rest may still be enough for a match. This ends: who was taken is not
-    // chosen again.
-    if (lookAgain) await this.checkForMatch();
+      // The match gets saved in the db and its channels are created in here.
+      await matchHandler.initialize();
+      this.activeMatches.set(match.id, matchHandler);
+      void this.updateQueueMessage();
+    } catch (error) {
+      await this.rollbackFailedMatch(matchHandler, match, error);
+    }
   }
 
   /** Playing a tournament or in another match: not somebody to make a match with, whatever the queue says. */
@@ -1077,9 +1154,16 @@ export class Queue {
     return this.channel;
   }
 
-  async disable(): Promise<void> {
+  disable(): Promise<void> {
+    return this.switching.runExclusive(() => this.close());
+  }
+
+  private async close(): Promise<void> {
     console.log(`Disabling queue: ${this.config.displayName}`);
     this.disabled = true;
+    // From this moment on nobody gets in, not even a join that has passed its checks and waits for the database; so
+    // whoever is in the queue now is everybody who has to be taken out.
+    this.playerService.setQueueClosed(this.config.id, true);
 
     // Remove all players from the queue
     const playersInQueue = this.playerService.getPlayersInQueue(this.config.id);
@@ -1093,12 +1177,17 @@ export class Queue {
   }
 
   async enable(): Promise<void> {
-    console.log(`Enabling queue: ${this.config.displayName}`);
-    this.disabled = false;
+    await this.switching.runExclusive(async () => {
+      console.log(`Enabling queue: ${this.config.displayName}`);
+      this.disabled = false;
+      this.playerService.setQueueClosed(this.config.id, false);
 
-    // Update the queue message to show enabled state
-    await this.updateQueueMessage();
-    console.log(`Queue ${this.config.displayName} enabled`);
+      // Update the queue message to show enabled state
+      await this.updateQueueMessage();
+      console.log(`Queue ${this.config.displayName} enabled`);
+      // Whoever could not be taken out when it was disabled may be enough for a match.
+      await this.pickMatch();
+    });
   }
 
   isDisabled(): boolean {
@@ -1195,8 +1284,12 @@ export class Queue {
 
       // Clean up message updater
       if (this.messageUpdater) {
-        this.messageUpdater.destroy();
+        const updater = this.messageUpdater;
         this.messageUpdater = null;
+        updater.destroy();
+        // An edit that is under way must not come after the last one below; the message may have been posted anew.
+        await updater.settled();
+        this.queueMessage = updater.getMessage();
       }
 
       // Cancel all active matches in this queue
@@ -1208,7 +1301,7 @@ export class Queue {
       if (this.queueMessage) {
         const shutdownEmbed = new EmbedBuilder()
           .setTitle(`${this.config.displayName} Queue`)
-          .setDescription(`**Map Pool:** ${this.config.mapPool.join(', ')}`)
+          .setDescription(this.mapPoolText())
           .addFields(
             { name: 'Status', value: '💤 Queue is currently sleeping', inline: true },
             { name: 'Info', value: 'Bot is restarting or shutting down', inline: true },
@@ -1276,13 +1369,21 @@ export class Queue {
 
   /**
    * Cancels the matches of this queue until none is left: a match that was being set up when the shutdown started
-   * only shows up in activeMatches once its setup is through, so the matchmaking is waited for before every look.
+   * only shows up in activeMatches once its setup is through, so matchmaking and setups are waited for before every look
+   * (not forever: what a setup leaves behind is cleaned up by the next start).
    */
   private async cancelActiveMatches(): Promise<void> {
     try {
       let cancelled = 0;
       for (;;) {
+        // Nobody is chosen any more once this is through; the setups that are under way are.
         await this.matchmakingMutex.runExclusive(async () => {});
+        try {
+          await withTimeout(Promise.all(this.setups), SETUP_WAIT_MS, 'setting up the last matches');
+        } catch (error) {
+          console.error(`Queue ${this.config.displayName} shuts down while a match is still being set up:`, error);
+          this.setups.clear();
+        }
 
         const matchHandlers = Array.from(this.activeMatches.values());
         if (matchHandlers.length === 0) break;

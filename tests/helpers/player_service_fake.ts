@@ -29,6 +29,7 @@ export interface FakePlayerService {
   isPlayerInMatch: jest.Mock;
   getPlayersInQueue: jest.Mock;
   getQueuePlace: jest.Mock;
+  setQueueClosed: jest.Mock;
   getQueueBlock: jest.Mock;
   getTournamentBlock: jest.Mock;
   penalizeReadyMiss: jest.Mock;
@@ -44,6 +45,7 @@ export function createFakePlayerService(): FakePlayerService {
   /** Like the real service: who joined a queue first comes first in getPlayersInQueue. */
   const places = new Map<string, number>();
   let nextPlace = 1;
+  const closedQueues = new Set<string>();
   const placeOf = (discordId: string, queueId: string) => places.get(`${queueId}/${discordId}`) ?? 0;
 
   const seed = (discordId: string, state: Partial<IPlayer> = {}): IPlayer => {
@@ -76,6 +78,8 @@ export function createFakePlayerService(): FakePlayerService {
     }),
     addPlayerToQueue: jest.fn(async (discordId: string, queueId: string, place?: number) => {
       const player = require_(discordId);
+      if (closedQueues.has(queueId)) throw new Error(`queue ${queueId} is disabled`);
+      if (player.currentMatch) throw new Error(`Player ${discordId} is in match ${player.currentMatch}`);
       if (!player.currentQueues.includes(queueId)) {
         player.currentQueues.push(queueId);
         places.set(`${queueId}/${discordId}`, place ?? nextPlace++);
@@ -122,6 +126,10 @@ export function createFakePlayerService(): FakePlayerService {
     getQueuePlace: jest.fn((discordId: string, queueId: string) =>
       players.get(discordId)?.currentQueues.includes(queueId) ? placeOf(discordId, queueId) : null,
     ),
+    setQueueClosed: jest.fn((queueId: string, closed: boolean) => {
+      if (closed) closedQueues.add(queueId);
+      else closedQueues.delete(queueId);
+    }),
     getQueueBlock: jest.fn((discordId: string, now: number = Date.now()) => {
       const player = players.get(discordId);
       return player ? activeQueueBlock(player, now) : null;
