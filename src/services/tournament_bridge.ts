@@ -1,0 +1,219 @@
+/**
+ * What a running tournament needs from the rest of the bot (the tournament layer's `TournamentPorts`), for one
+ * gamemode: matches like the queues make them (MatchHandler, with the players marked as being in the match), the
+ * block that keeps participants out of the queues, the ratings for the draft, and the stored results.
+ *
+ * The tournament layer itself (src/tournament/service) knows nothing of mongoose or of the queue services; this
+ * file is the one place where the two meet.
+ */
+import { Client, Guild, TextChannel } from 'discord.js';
+import { ordinal } from 'openskill';
+import { MatchResult } from '../models/MatchResult';
+import type { LiveMatch, StoredGameResult, TournamentMatchSpec, TournamentPorts } from '../tournament/service/ports';
+import { IMatch, IMatchResult, MatchState, tournamentQueueId } from '../types';
+import { alertAdmins } from './admin_alerts';
+import { MatchHandler, MatchMapSelectionOptions } from './match_handler';
+import { PlayerService } from './players';
+import type { RatingService } from './rating';
+
+export interface TournamentBridgeOptions {
+  client: Client;
+  guild: Guild;
+  gamemodeId: string;
+  ratingService: RatingService;
+  /** The gamemode's results channel, asked for when it is needed (it can be recreated). */
+  resultsChannel: () => TextChannel | null;
+  /** What a completed, stored result goes through: the gamemode's rating update and leaderboard. */
+  onMatchResult: (result: IMatchResult) => Promise<void>;
+}
+
+export class TournamentBridge implements TournamentPorts {
+  private readonly playerService = PlayerService.getInstance();
+  /** The tournament matches of this gamemode that are not closed yet, by match id. */
+  private readonly live = new Map<string, MatchHandler>();
+
+  constructor(private readonly options: TournamentBridgeOptions) {}
+
+  /** The live tournament matches, for /match_force_result and /match_cancel. */
+  getLiveMatches(): MatchHandler[] {
+    return [...this.live.values()];
+  }
+
+  async createMatch(spec: TournamentMatchSpec): Promise<LiveMatch> {
+    const { client, guild } = this.options;
+    const players = [...spec.teamA, ...spec.teamB];
+    const match: IMatch = {
+      id: spec.matchId,
+      // Not the id of a queue: nothing that goes by queue (recent maps, auto-join) ever sees a tournament match.
+      queueId: tournamentQueueId(spec.tournamentId),
+      gamemodeId: spec.gamemodeId,
+      players,
+      teams: { team1: [...spec.teamA], team2: [...spec.teamB] },
+      map: null,
+      mapPool: [...spec.mapPool],
+      state: MatchState.INITIAL,
+      discordChannelId: null,
+      discordVoiceChannel1Id: null,
+      discordVoiceChannel2Id: null,
+      readyPlayers: [],
+      votes: { team1: [], team2: [], cancel: [] },
+      createdAt: new Date(),
+      startedAt: null,
+      updatedAt: new Date(),
+      tournamentId: spec.tournamentId,
+      encounterId: spec.encounterId,
+      gameNumber: spec.gameNumber,
+    };
+
+    let handler: MatchHandler | null = null;
+    try {
+      // Everybody is known to the player service (a tournament player may never have joined a queue).
+      for (const playerId of players) {
+        if (await this.playerService.getPlayer(playerId)) continue;
+        const user = await client.users.fetch(playerId);
+        await this.playerService.getOrCreatePlayer(playerId, user.username);
+      }
+      // Like a queue match: out of every queue, and marked as being in this match (all the usual guards apply).
+      await this.playerService.onPlayersFoundMatch(players, match.id);
+
+      const mapSelection = { ...spec.mapSelection } as unknown as Partial<MatchMapSelectionOptions>;
+      if (mapSelection.mode === 'ban' && (mapSelection.firstBan ?? 'lowerRated') === 'lowerRated') {
+        mapSelection.lowerRatedTeam = await this.lowerRatedTeam(match.teams);
+      }
+
+      handler = new MatchHandler({
+        client,
+        guild,
+        category: spec.category,
+        match,
+        resultsChannel: this.options.resultsChannel(),
+        // No auto-join: a tournament player goes back to the tournament, not into a queue.
+        onPlayersJoinQueue: null,
+        onMatchClose: (matchId) => {
+          this.live.delete(matchId);
+          spec.onClose();
+        },
+        onMatchResult: this.options.onMatchResult,
+        // No queue penalty ever follows from a tournament match: the event only goes to the tournament.
+        onMatchEnd: (event) => spec.onEnd(event),
+        onStalled: (event) => spec.onStalled(event),
+        display: {
+          title: spec.title,
+          textChannelName: spec.textChannelName,
+          voiceChannelNames: spec.voiceChannelNames,
+          teamNames: spec.teamNames,
+        },
+        extraAccess: spec.extraAccess,
+        rated: spec.rated,
+        options: {
+          readyTimeoutMs: spec.readyTimeoutMs,
+          voteTimeoutMs: spec.voteTimeoutMs,
+          onReadyTimeout: spec.onReadyTimeout,
+          // A game without a result is never cancelled by the clock: the council decides.
+          onVoteTimeout: 'wait',
+          allowCancelVote: false,
+          postCancelledToResultsChannel: false,
+          mapSelection,
+        },
+      });
+      this.live.set(match.id, handler);
+      await handler.initialize();
+      return handler;
+    } catch (error) {
+      console.error(
+        `TOURNAMENT MATCH CREATION FAILED: match ${match.id} (${spec.title}) could not be set up, rolling it back:`,
+        error,
+      );
+      alertAdmins(`TOURNAMENT MATCH CREATION FAILED: ${spec.title} could not be set up; it is tried again`, error);
+      this.live.delete(match.id);
+      if (handler) {
+        try {
+          await handler.forceCancel('The match could not be set up');
+        } catch (cancelError) {
+          console.error(`Error cancelling tournament match ${match.id} during rollback:`, cancelError);
+        }
+      }
+      // Whatever happened above, nobody may stay locked in a match that does not exist.
+      for (const playerId of players) {
+        try {
+          await this.playerService.clearPlayerMatch(playerId, match.id);
+        } catch (clearError) {
+          console.error(`Error releasing player ${playerId} from match ${match.id}:`, clearError);
+          this.playerService.forgetPlayerMatch(playerId, match.id);
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async lowerRatedTeam(teams: { team1: string[]; team2: string[] }): Promise<1 | 2 | null> {
+    try {
+      const { ratingService } = this.options;
+      const ratings = (players: string[]) => Promise.all(players.map((id) => ratingService.getPlayerRating(id)));
+      const [team1Wins, team2Wins] = await ratingService.predictWin([
+        await ratings(teams.team1),
+        await ratings(teams.team2),
+      ]);
+      if (!Number.isFinite(team1Wins) || !Number.isFinite(team2Wins) || team1Wins === team2Wins) return null;
+      return team1Wins < team2Wins ? 1 : 2;
+    } catch (error) {
+      console.error('Error comparing the team ratings, the first map ban is drawn at random:', error);
+      return null;
+    }
+  }
+
+  /** The tournament that keeps this player out of the queues right now, if any. */
+  queueBlockOf(playerId: string): { tournamentId: string; tournamentName: string } | null {
+    return this.playerService.getTournamentBlock(playerId);
+  }
+
+  isInMatch(playerId: string): boolean {
+    return this.playerService.isPlayerInMatch(playerId);
+  }
+
+  async syncQueueBlock(tournament: { id: string; name: string }, playerIds: readonly string[]): Promise<void> {
+    const wanted = new Set(playerIds);
+    const blocked = this.playerService.getTournamentBlockedPlayers(tournament.id);
+    const released = blocked.filter((id) => !wanted.has(id));
+    const added = playerIds.filter((id) => !blocked.includes(id));
+    if (released.length > 0) this.playerService.clearTournamentBlock(released, tournament.id);
+    if (added.length > 0) {
+      await this.playerService.setTournamentBlock(added, {
+        tournamentId: tournament.id,
+        tournamentName: tournament.name,
+      });
+    }
+  }
+
+  async ratingOrdinals(playerIds: readonly string[]): Promise<Map<string, number>> {
+    const ordinals = new Map<string, number>();
+    for (const playerId of playerIds) {
+      // A player who never played has no history: they are a newcomer, not a player with the default rating.
+      const history = await this.options.ratingService.getPlayerRatingHistory(playerId, 1);
+      if (history.length === 0) continue;
+      ordinals.set(playerId, ordinal(await this.options.ratingService.getPlayerRating(playerId)));
+    }
+    return ordinals;
+  }
+
+  async storedResults(tournamentId: string): Promise<StoredGameResult[]> {
+    const results = await MatchResult.find({ tournamentId }).sort({ completedAt: 1 });
+    const stored: StoredGameResult[] = [];
+    for (const result of results) {
+      if (!result.encounterId || typeof result.gameNumber !== 'number') continue;
+      if (result.winningTeam !== 1 && result.winningTeam !== 2) continue;
+      stored.push({
+        matchId: result.matchId,
+        encounterId: result.encounterId,
+        gameNumber: result.gameNumber,
+        winningTeam: result.winningTeam,
+        resultSource: result.resultSource === 'forced' ? 'forced' : 'votes',
+      });
+    }
+    return stored;
+  }
+
+  resultsChannel(): TextChannel | null {
+    return this.options.resultsChannel();
+  }
+}

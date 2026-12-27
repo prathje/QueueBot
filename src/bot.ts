@@ -19,6 +19,7 @@ import { MatchmakingAlgorithm } from './services/matchmaking';
 import { PlayerService } from './services/players';
 import { MatchHandler } from './services/match_handler';
 import { Queue } from './services/queue';
+import { TournamentBridge } from './services/tournament_bridge';
 import { MatchState, getTeamName } from './types';
 import { normaliseMatchIdInput } from './utils';
 import { adminAlerts } from './services/admin_alerts';
@@ -211,6 +212,8 @@ export class QueueBot {
   private gamemodes: Map<string, Gamemode> = new Map();
   /** The tournament layer; null until it is up, and when it could not be brought up. */
   private tournaments: TournamentManager | null = null;
+  /** Per gamemode: what its tournaments use from the queue side, and the live tournament matches. */
+  private readonly tournamentBridges = new Map<string, TournamentBridge>();
   private tournamentStore: TournamentStore | null;
   private globalMatchmakingMutex: Mutex = new Mutex();
   private readonly gamemodeConfigs: GamemodeConfig[];
@@ -379,6 +382,7 @@ export class QueueBot {
             config: gamemode.getConfig(),
             category: gamemode.getCategory()!,
             lfgChannel: gamemode.getLfgChannel(),
+            ports: this.tournamentBridgeFor(gamemode),
           })),
       );
       this.tournaments = manager;
@@ -387,6 +391,26 @@ export class QueueBot {
       console.error('Error initializing the tournament layer, the bot runs without tournaments:', error);
       adminAlerts.alert('TOURNAMENTS UNAVAILABLE: the tournament layer could not be started', error);
     }
+  }
+
+  /** What a tournament of this gamemode uses from the queue side of the bot (matches, queue block, ratings). */
+  private tournamentBridgeFor(gamemode: Gamemode): TournamentBridge {
+    const bridge = new TournamentBridge({
+      client: this.client,
+      guild: this.guild!,
+      gamemodeId: gamemode.getConfig().id,
+      ratingService: gamemode.getRatingService(),
+      resultsChannel: () => gamemode.getResultsChannel(),
+      // Exactly what a queue match of the gamemode goes through: ratings, then the leaderboard.
+      onMatchResult: (result) => gamemode.onMatchResult(result),
+    });
+    this.tournamentBridges.set(gamemode.getConfig().id, bridge);
+    return bridge;
+  }
+
+  /** The bridge between the tournaments of a gamemode and its queues (the tests look at the queue block). */
+  getTournamentBridge(gamemodeId: string): TournamentBridge | undefined {
+    return this.tournamentBridges.get(gamemodeId);
   }
 
   /** The tournament layer; null when it is not up. */
@@ -584,16 +608,23 @@ export class QueueBot {
    * The live queue matches (not yet closed) whose id is `input` or, for an input of at least the 8 characters that
    * the channel name shows, starts with it.
    */
-  private findLiveMatches(input: string): Array<{ handler: MatchHandler; queue: Queue }> {
+  private findLiveMatches(input: string): Array<{ handler: MatchHandler; where: string }> {
     const wanted = normaliseMatchIdInput(input);
     if (wanted.length < SHORT_MATCH_ID_LENGTH) return [];
 
-    const found: Array<{ handler: MatchHandler; queue: Queue }> = [];
+    const found: Array<{ handler: MatchHandler; where: string }> = [];
     for (const gamemode of this.gamemodes.values()) {
       for (const queue of gamemode.getAllQueues()) {
         for (const handler of queue.getActiveMatches()) {
-          if (handler.getId().toLowerCase().startsWith(wanted)) found.push({ handler, queue });
+          if (handler.getId().toLowerCase().startsWith(wanted)) found.push({ handler, where: queue.getDisplayName() });
         }
+      }
+    }
+    // Tournament matches: the same commands decide them (a forced result is reported to the tournament; a cancel
+    // makes the tournament start the game again with a new match).
+    for (const bridge of this.tournamentBridges.values()) {
+      for (const handler of bridge.getLiveMatches()) {
+        if (handler.getId().toLowerCase().startsWith(wanted)) found.push({ handler, where: 'tournament' });
       }
     }
     return found;
@@ -635,9 +666,9 @@ export class QueueBot {
       return;
     }
 
-    const { handler, queue } = found[0];
+    const { handler, where } = found[0];
     const shortId = handler.getId().slice(0, SHORT_MATCH_ID_LENGTH);
-    const label = `Match \`${shortId}\` (${queue.getDisplayName()})`;
+    const label = `Match \`${shortId}\` (${where})`;
     const state = handler.getState();
     if (state !== MatchState.READY_UP && state !== MatchState.MAP_SELECTION && state !== MatchState.IN_PROGRESS) {
       const outcome = handler.getMatch().outcome;

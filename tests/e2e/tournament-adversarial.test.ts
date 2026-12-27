@@ -309,23 +309,32 @@ describe('a malicious player', () => {
       expect(activeTournament(world).meta.enrolments).toEqual({});
     });
 
-    it.each([
-      ['constructor'],
-      ['tostring'],
-      ['hasownproperty'],
-      ['start'],
-      ['cancel'],
-      ['checkin'],
-      ['remove'],
-      ['delete'],
-    ])('answers the unknown action %p and does nothing', async (action) => {
-      expect(await forged(world, mallory, message, `t:${id}:${action}`)).toBe(
-        'The bot does not know this button. It may be from an older version of this message.',
-      );
-      expect(activeTournament(world)).toMatchObject({
-        record: { status: 'active' },
-        meta: { phase: 'registration', enrolments: {} },
-      });
+    it.each([['constructor'], ['tostring'], ['hasownproperty'], ['start'], ['cancel'], ['remove'], ['delete']])(
+      'answers the unknown action %p and does nothing',
+      async (action) => {
+        expect(await forged(world, mallory, message, `t:${id}:${action}`)).toBe(
+          'The bot does not know this button. It may be from an older version of this message.',
+        );
+        expect(activeTournament(world)).toMatchObject({
+          record: { status: 'active' },
+          meta: { phase: 'registration', enrolments: {} },
+        });
+      },
+    );
+
+    it('cannot check in before check-in is open, with a forged button: it says when it opens and does nothing', async () => {
+      await enrol(world, [mallory]);
+      const before = JSON.stringify(activeTournament(world));
+      const opens = Math.floor(SOON_CHECKIN_AT / 1000);
+
+      for (const player of [mallory, world.player('stranger')]) {
+        expect(await forged(world, player, message, `t:${id}:checkin`)).toBe(
+          `Check-in for **Test Cup** opens <t:${opens}:F> (<t:${opens}:R>).`,
+        );
+      }
+
+      expect(JSON.stringify(activeTournament(world))).toBe(before);
+      expect(activeTournament(world).meta.phase).toBe('registration');
     });
 
     it('answers an id of a tournament that does not exist', async () => {
@@ -434,35 +443,67 @@ describe('a malicious player', () => {
       expect(roster(world).in).toEqual(['p1', 'p2', 'p3', 'mallory']);
     });
 
+    /** The players of the drafted teams, by name, from the tournament's log. */
+    const drafted = (): string[] =>
+      activeTournament(world)
+        .events.flatMap((event) => (event.type === 'teamsFinalised' ? event.teams.flatMap((team) => team.players) : []))
+        .map((playerId) => world.playerById(playerId).name)
+        .sort();
+
+    /** p1 to p4 sign up and check in: enough for the tournament to run. */
+    async function fourCheckedIn(): Promise<ScriptedPlayer[]> {
+      const players = world.players(...names(4));
+      await enrol(world, players);
+      await world.advance(SOON_CHECKIN_AT - Date.now() + TICK_MS + MESSAGE_UPDATE_MS);
+      for (const player of players) {
+        expect((await player.click(statusMessage(world), 'Check in')).content).toContain('You are checked in');
+      }
+      return players;
+    }
+
     it('cannot sign up or withdraw once the start time has passed, with an old button or a forged one', async () => {
-      await enrol(world, world.players(...names(4)));
+      const [p1] = await fourCheckedIn();
       const message = statusMessage(world);
       const id = activeTournament(world).record.id;
-      await world.advance(SOON_AT - Date.now());
+      const enrolId = message.button('Enrol').customId;
+      const withdrawId = message.button('Withdraw').customId;
+      expect([enrolId, withdrawId]).toEqual([`t:${id}:enrol`, `t:${id}:withdraw`]);
+      await world.advance(SOON_AT - Date.now() + TICK_MS);
+      expect(activeTournament(world).meta.phase).toBe('running');
+      const before = JSON.stringify(activeTournament(world));
 
-      const closed = '**Test Cup** is starting: the sign-up is closed. Tell the council if you have to drop out.';
-      expect(await forged(world, mallory, message, `t:${id}:enrol`)).toBe(closed);
-      // A player who is in cannot sneak out after the start either (the council handles drop-outs, stage 3).
-      expect(await forged(world, world.player('p1'), message, `t:${id}:withdraw`)).toBe(closed);
+      const closed = '**Test Cup** is running: the sign-up is closed.';
+      expect(await forged(world, mallory, message, enrolId)).toBe(closed);
+      // A player who is in does not get out through the old button either: leaving a running tournament is `drop`.
+      expect(await forged(world, p1, message, withdrawId)).toBe(closed);
+      expect(await forged(world, mallory, message, `t:${id}:checkin`)).toBe(
+        'Check-in for **Test Cup** is closed: it is starting. Tell the council if something went wrong.',
+      );
+      expect(JSON.stringify(activeTournament(world))).toBe(before);
       expect(roster(world)).toEqual({ in: names(4), waiting: [] });
+      expect(drafted()).toEqual(names(4));
     });
 
-    it('cannot enrol in the last millisecond and be promoted after the start: the list is frozen at the start', async () => {
-      await enrol(world, world.players(...names(4)));
+    it('cannot enrol in the last millisecond and be drafted without a check-in: the list is frozen at the start', async () => {
+      await fourCheckedIn();
+      const message = statusMessage(world);
+      const id = activeTournament(world).record.id;
       await world.advance(SOON_AT - Date.now() - 1);
 
-      const inTime = await mallory.click(statusMessage(world), 'Enrol');
+      const inTime = await mallory.click(message, 'Enrol');
       await world.advance(1);
-      const tooLate = await forged(
-        world,
-        world.player('late'),
-        statusMessage(world),
-        `t:${activeTournament(world).record.id}:enrol`,
-      );
+      const lateSignUp = await forged(world, world.player('late'), message, `t:${id}:enrol`);
+      const lateCheckIn = await forged(world, mallory, message, `t:${id}:checkin`);
+      await world.advance(TICK_MS);
 
       expect(inTime.content).toBe('✅ You are enrolled in **Test Cup**.');
-      expect(tooLate).toContain('the sign-up is closed');
+      expect(lateSignUp).toContain('the sign-up is closed');
+      expect(lateCheckIn).toContain('Check-in for **Test Cup** is closed');
       expect(roster(world).in).toEqual([...names(4), 'mallory']);
+      // On the list, but not in a team, and told so.
+      expect(activeTournament(world).meta.phase).toBe('running');
+      expect(drafted()).toEqual(names(4));
+      expect(dmTexts(mallory).at(-1)).toBe('**Test Cup** has started without you: you did not check in.');
     });
   });
 

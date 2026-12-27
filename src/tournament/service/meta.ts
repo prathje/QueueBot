@@ -19,7 +19,7 @@ export const META_VERSION = 1;
 
 /**
  * registration -> checkin -> running -> completed | cancelled (cancelled is reachable from every phase before
- * completed). Stage 1 moves a tournament from registration into checkin and can cancel it.
+ * completed). At the start time check-in closes: the tournament is running, or cancelled for too few teams.
  */
 export type ServicePhase = 'registration' | 'checkin' | 'running' | 'completed' | 'cancelled';
 
@@ -46,9 +46,29 @@ export interface TournamentChannelIds {
 export interface AnnouncementState {
   weeklyMessageId?: string | null;
   lfgMessageId?: string | null;
+  /** The gamemode's results channel (the final ranking goes there too). */
+  resultsMessageId?: string | null;
 }
 
-export type AnnouncementKind = 'created' | 'checkin' | 'cancelled';
+export type AnnouncementKind = 'created' | 'checkin' | 'started' | 'completed' | 'cancelled';
+
+/**
+ * What the Discord layer keeps about a tournament that is being played (stage 2). Everything about the play itself
+ * (teams, rounds, results, no-shows) is in the core's event log; this is only what Discord needs on top. Live
+ * matches are deliberately not in here: a restart ends them all, and the runner creates new ones from the log.
+ */
+export interface RunMeta {
+  startedAt: number;
+  /** Display name of each participant when the teams were made. Texts use these: a rename does not rewrite them. */
+  names: Record<string, string>;
+  /**
+   * The rounds that were announced in the weekly channel, by key (`r<round>`, or the id of the final's encounter):
+   * the id of the post, or null when it could not be posted. A round is announced once.
+   */
+  announced: Record<string, string | null>;
+  /** Set when the tournament is over: the finishing work (announcements, DMs, clean-up) is done once. */
+  completion?: { at: number; playersNotified?: boolean };
+}
 
 export interface Cancellation {
   at: number;
@@ -76,6 +96,10 @@ export interface ServiceMetaV1 extends Roster {
   statusMessageId: string | null;
   announcements: Partial<Record<AnnouncementKind, AnnouncementState>>;
   cancellation?: Cancellation;
+  /** Whether the players who are signed up were told by DM that check-in is open. */
+  checkinNotified?: boolean;
+  /** Present from the start of the play, see RunMeta. */
+  run?: RunMeta;
   // enrolments, nextSeq: see Roster.
 }
 

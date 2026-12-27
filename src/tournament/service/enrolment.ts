@@ -37,6 +37,11 @@ export interface Enrolment {
   signUps: number;
   /** The status the player was last told about (by the answer to their own click or by DM). */
   notified?: ActiveStatus;
+  /**
+   * When the player confirmed, during check-in, that they are there. Absent: not checked in. Belongs to the current
+   * sign-up: signing up again starts without it.
+   */
+  checkedInAt?: number;
   /** Stage 4: the premade team the player signed up with. Absent for a free agent. */
   teamId?: string;
 }

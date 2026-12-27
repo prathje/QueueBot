@@ -11,18 +11,31 @@
  * anything: `tick()` compares the stored deadlines with the clock and does what is due. Every step of the tick is
  * idempotent, so it is also what a restart runs, and what finishes a step that failed half-way.
  */
-import { ButtonInteraction, CategoryChannel, Client, Guild, GuildMember, Message, TextChannel } from 'discord.js';
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonInteraction,
+  CategoryChannel,
+  Client,
+  Guild,
+  GuildMember,
+  Message,
+  OverwriteType,
+  PermissionFlagsBits,
+  TextChannel,
+} from 'discord.js';
 import { v4 as uuidv4 } from 'uuid';
 import { alertAdmins } from '../../services/admin_alerts';
+import type { MatchExtraAccess } from '../../services/match_handler';
 import type { GamemodeConfig } from '../../types';
 import { MessageUpdater } from '../../utils/message_updater';
-import { Mutex } from '../../utils/mutex';
-import { cancelTournament } from '../commands';
-import { plainName } from '../format';
+import { advance, cancelTournament, finaliseTeams, freezeLayout, recordNoShow } from '../commands';
+import { inlineName, plainName } from '../format';
+import { getFinalRanking, getPhase } from '../queries';
 import { replay } from '../reducer';
 import { validateSettingsPatch } from '../settings';
 import type { TournamentKind, TournamentRecord, TournamentStore } from '../storage/types';
-import type { SettingsPatch, TournamentConfig, TournamentEvent } from '../types';
+import type { SettingsPatch, TournamentConfig, TournamentEvent, TournamentState } from '../types';
 import {
   createMatchCategory,
   ensurePermanentChannels,
@@ -32,7 +45,9 @@ import {
   removeMatchCategory,
   syncCouncilVoice,
 } from './channels';
-import { activeEnrolments, applyEnrolment, EnrolmentResult, markNotified, pendingNotices } from './enrolment';
+import { appendToLog, EventBatch, loadLog } from './core_log';
+import { activeEnrolments, applyEnrolment, EnrolmentResult, isActive, markNotified, pendingNotices } from './enrolment';
+import { ServiceLock } from './lock';
 import {
   DEFAULT_CHECKIN_MINUTES,
   MAX_CHECKIN_MINUTES,
@@ -54,14 +69,22 @@ import {
   cancelledAnnouncement,
   capacityRulesOf,
   checkinAnnouncement,
+  completedAnnouncement,
   createdAnnouncement,
+  nextActionText,
   plural,
   renderStatus,
   rosterOf,
+  RunView,
   settingsOf,
   signUpOpen,
+  startedAnnouncement,
   TEXT,
+  withdrawConfirmRow,
 } from './render';
+import type { TournamentPorts } from './ports';
+import { TournamentRunner } from './runner';
+import { buildTeams, closeCheckIn, participantsOf } from './running';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, formatLocalDateTime, isValidTimeZone } from './time';
 
 export interface Clock {
@@ -89,6 +112,8 @@ export interface TournamentServiceOptions {
   clock?: Clock;
   /** Called when the gamemode gets an active tournament (the manager then ticks at the short interval). */
   onActive?: () => void;
+  /** What running a tournament needs from the rest of the bot: matches, the queue block, ratings. */
+  ports: TournamentPorts;
 }
 
 export interface CreateTournamentInput {
@@ -113,8 +138,11 @@ export interface ButtonAction {
   /** Only the council (see isCouncil) may press it. */
   councilOnly?: boolean;
   /** Does the work and returns the answer to the (already deferred) click. */
-  run(context: ButtonContext): Promise<string>;
+  run(context: ButtonContext): Promise<ButtonReply>;
 }
+
+/** The (ephemeral) answer to a click: a text, or a text with buttons under it (a question to confirm). */
+export type ButtonReply = string | { content: string; components: ActionRowBuilder<ButtonBuilder>[] };
 
 export interface ButtonContext {
   interaction: ButtonInteraction;
@@ -182,7 +210,7 @@ export class TournamentService {
   private readonly clock: Clock;
   private readonly onActive: (() => void) | null;
   /** Everything that reads-then-writes a tournament of this gamemode runs under this lock, one after the other. */
-  private readonly lock = new Mutex();
+  private readonly lock: ServiceLock;
   private permanent: PermanentChannels | null = null;
   /** The active tournament as last read from or written to the store. A copy for rendering, never the truth. */
   private active: TournamentSnapshot | null = null;
@@ -200,6 +228,13 @@ export class TournamentService {
   private stopped = false;
   /** The last tick threw: whether there is a tournament to watch is not known, so the next tick comes soon. */
   private tickFailed = false;
+  private readonly ports: TournamentPorts;
+  /** Runs the encounters of the tournament that is being played, see runner.ts. */
+  private readonly runner: TournamentRunner;
+  /** The core's state of the running tournament as last seen, for the status message. A copy, never the truth. */
+  private runState: { tournamentId: string; state: TournamentState } | null = null;
+  /** A step was asked for (a match ended) and waits for the lock; more requests add nothing. */
+  private kickQueued = false;
 
   constructor(options: TournamentServiceOptions) {
     this.client = options.client;
@@ -210,10 +245,41 @@ export class TournamentService {
     this.store = options.store;
     this.clock = options.clock ?? systemClock;
     this.onActive = options.onActive ?? null;
+    this.lock = new ServiceLock(`tournaments of ${options.gamemode.id}`);
 
     this.actions.set('enrol', { run: (context) => this.handleSignUp(context, 'enrol') });
     this.actions.set('withdraw', { run: (context) => this.handleSignUp(context, 'withdraw') });
     this.actions.set('refresh', { run: (context) => this.handleRefresh(context) });
+    this.actions.set('checkin', { run: (context) => this.handleCheckIn(context, true) });
+    this.actions.set('uncheck', { run: (context) => this.handleCheckIn(context, false) });
+    this.actions.set('mymatch', { run: (context) => this.handleMyMatch(context) });
+    this.actions.set('drop', { run: (context) => this.handleDrop(context, false) });
+    this.actions.set('dropyes', { run: (context) => this.handleDrop(context, true) });
+
+    this.ports = options.ports;
+    this.runner = new TournamentRunner({
+      guild: this.guild,
+      gamemode: this.gamemode,
+      shortName: shortNameOf(this.gamemode),
+      store: this.store,
+      now: () => this.clock.now(),
+      // A match lives longer than the step that creates it: it must not look like "inside the lock" later.
+      ports: {
+        createMatch: (spec) => this.lock.detached(() => this.ports.createMatch(spec)),
+        isInMatch: (playerId) => this.ports.isInMatch(playerId),
+        syncQueueBlock: (tournament, playerIds) => this.ports.syncQueueBlock(tournament, playerIds),
+        ratingOrdinals: (playerIds) => this.ports.ratingOrdinals(playerIds),
+        storedResults: (tournamentId) => this.ports.storedResults(tournamentId),
+        resultsChannel: () => this.ports.resultsChannel(),
+      },
+      councilChannel: () => this.councilChannel(),
+      weeklyChannel: (meta) => this.weeklyChannel(meta),
+      councilAccess: () => this.councilAccess(),
+      ensureCategory: (snapshot) => this.ensureCategoryLocked(snapshot),
+      mutate: (tournamentId, change) => this.mutate(tournamentId, change),
+      dmLater: (playerIds, content) => this.dmLater(playerIds, content),
+      kick: () => this.lock.detached(() => this.kick()),
+    });
   }
 
   get gamemodeId(): string {
@@ -251,8 +317,24 @@ export class TournamentService {
     this.permanent = await ensurePermanentChannels(this.client, this.guild, this.category, this.gamemode.id);
   }
 
-  /** Stops rendering; the tournament itself is untouched and continues after the next start. */
+  /** The runner of this gamemode's tournament (the tests and the debug summary look at its matches). */
+  getRunner(): TournamentRunner {
+    return this.runner;
+  }
+
+  /**
+   * Stops rendering and ends the live matches (results that are waiting are stored first). The tournament itself is
+   * untouched and continues after the next start.
+   */
   async shutdown(): Promise<void> {
+    try {
+      await this.lock.runExclusive(async () => {
+        const active = this.active?.meta.phase === 'running' ? this.active : null;
+        await this.runner.shutdown(active);
+      });
+    } catch (error) {
+      console.error(`Could not stop the tournament matches of ${this.gamemode.id}:`, error);
+    }
     this.stopped = true;
     if (this.updater) {
       await this.updater.forceUpdate();
@@ -282,7 +364,7 @@ export class TournamentService {
   }
 
   /** Runs the action of a click that was already deferred and returns the answer. Never throws. */
-  async handleButton(context: ButtonContext, actionName: string): Promise<string> {
+  async handleButton(context: ButtonContext, actionName: string): Promise<ButtonReply> {
     const action = this.actions.get(actionName);
     if (!action) return TEXT.unknownAction;
     try {
@@ -374,6 +456,150 @@ export class TournamentService {
     return { result: found.result, snapshot };
   }
 
+  // --- check-in ----------------------------------------------------------------------------------------------------
+
+  /**
+   * Check in / undo: only for oneself (the id of whoever clicked), only while check-in is open and the start time
+   * has not come. Under the lock, so a click at the deadline is either before the draft (and counts) or after it.
+   */
+  private async handleCheckIn(context: ButtonContext, checkIn: boolean): Promise<string> {
+    const { interaction, tournamentId } = context;
+    const playerId = interaction.user.id;
+    let answer = TEXT.failed;
+    try {
+      await this.lock.runExclusive(async () => {
+        const now = this.clock.now();
+        await this.mutate(tournamentId, (meta, record) => {
+          if (record.status !== 'active' || meta.phase === 'cancelled' || meta.phase === 'completed') {
+            answer = TEXT.over(record.name, record.status === 'active' ? meta.phase : record.status);
+            return null;
+          }
+          if (meta.phase === 'registration') {
+            answer = TEXT.checkinNotOpen(record.name, meta.checkinOpensAt);
+            return null;
+          }
+          if (meta.phase !== 'checkin' || now >= meta.startAt) {
+            answer = TEXT.checkinClosed(record.name);
+            return null;
+          }
+          const enrolment = meta.enrolments[playerId];
+          if (!enrolment || !isActive(enrolment)) {
+            answer = checkIn ? TEXT.checkinNeedsSignUp : TEXT.notSignedUp;
+            return null;
+          }
+          if (checkIn) {
+            if (enrolment.checkedInAt != null) {
+              answer = TEXT.alreadyCheckedIn(record.name);
+              return null;
+            }
+            answer = TEXT.checkedIn(record.name);
+            return { ...meta, enrolments: { ...meta.enrolments, [playerId]: { ...enrolment, checkedInAt: now } } };
+          }
+          if (enrolment.checkedInAt == null) {
+            answer = TEXT.notCheckedIn;
+            return null;
+          }
+          const { checkedInAt: _checkedInAt, ...rest } = enrolment;
+          answer = TEXT.checkinUndone(record.name);
+          return { ...meta, enrolments: { ...meta.enrolments, [playerId]: rest } };
+        });
+      });
+    } catch (error) {
+      if (error instanceof TournamentGoneError) return TEXT.unknownTournament;
+      console.error(`Could not store the check-in of ${playerId} for tournament ${tournamentId}:`, error);
+      void this.refresh().catch(() => undefined);
+      return TEXT.notStored;
+    }
+    this.render();
+    return answer;
+  }
+
+  // --- the players' buttons while it is played ---------------------------------------------------------------------
+
+  private async handleMyMatch(context: ButtonContext): Promise<string> {
+    const loaded = await loadLog(this.store, context.tournamentId);
+    if (!loaded) return TEXT.unknownTournament;
+    const meta = parseMeta(loaded.record.meta);
+    if (loaded.record.status !== 'active' || meta.phase !== 'running') return TEXT.notRunning(loaded.record.name);
+    return nextActionText(loaded.state, context.interaction.user.id, this.clock.now(), this.runView(loaded.state));
+  }
+
+  /**
+   * Withdraw from the running tournament: the first click asks, the second (on the answer's own button) does it.
+   * Only ever for the player who clicked.
+   */
+  private async handleDrop(context: ButtonContext, confirmed: boolean): Promise<ButtonReply> {
+    const { interaction, tournamentId } = context;
+    const playerId = interaction.user.id;
+    if (!confirmed) {
+      const loaded = await loadLog(this.store, tournamentId);
+      if (!loaded) return TEXT.unknownTournament;
+      const meta = parseMeta(loaded.record.meta);
+      if (loaded.record.status !== 'active' || meta.phase !== 'running') return TEXT.notRunning(loaded.record.name);
+      if (!participantsOf(loaded.state).includes(playerId)) return TEXT.notParticipant;
+      return { content: TEXT.withdrawConfirm(loaded.record.name), components: [withdrawConfirmRow(tournamentId)] };
+    }
+    try {
+      return await this.lock.runExclusive(async () => {
+        const loaded = await this.store.load(tournamentId);
+        if (!loaded) return TEXT.unknownTournament;
+        let snapshot: TournamentSnapshot = { record: loaded.record, meta: parseMeta(loaded.record.meta) };
+        if (loaded.record.status !== 'active' || snapshot.meta.phase !== 'running') {
+          return TEXT.notRunning(loaded.record.name);
+        }
+        const result = await this.runner.withdraw(snapshot, playerId);
+        const { record } = snapshot;
+        const teamName = result.team?.name ?? '?';
+        let answer: string;
+        switch (result.kind) {
+          case 'notIn':
+            return TEXT.notParticipant;
+          case 'over':
+            return TEXT.dropOver;
+          case 'failed':
+            return TEXT.failed;
+          case 'standby':
+            answer = TEXT.droppedStandby(record.name);
+            await this.tellCouncil(`↩️ <@${playerId}> left the standby list of **${inlineName(record.name, 100)}**.`);
+            break;
+          case 'substituted':
+            answer = TEXT.droppedSubstituted(record.name);
+            await this.tellCouncil(
+              `🔁 <@${playerId}> withdrew from **${inlineName(teamName, 60)}** (${inlineName(record.name, 100)}). ` +
+                `Standby player <@${result.substitute}> takes the place automatically; a match of the team that ` +
+                'was running starts again with the new player. Recorded as a mid-event drop.',
+            );
+            if (result.substitute) this.dmLater([result.substitute], TEXT.substitutedInDm(record.name, teamName));
+            break;
+          default:
+            answer = TEXT.droppedTeamOut(record.name);
+            await this.tellCouncil(
+              `🚪 <@${playerId}> withdrew from **${inlineName(teamName, 60)}** (${inlineName(record.name, 100)}) and ` +
+                'there is no standby player: the team is out and forfeits what it was playing. Recorded as a ' +
+                'mid-event drop.',
+            );
+            this.dmLater(
+              (result.team?.players ?? []).filter((mate) => mate !== playerId),
+              TEXT.teamOutDm(record.name, teamName),
+            );
+        }
+        console.log(`Tournament ${record.id}: ${playerId} withdrew (${result.kind})`);
+        // The match of the team ends (or restarts with the substitute) right away, and the queue block follows.
+        try {
+          snapshot = await this.play(snapshot);
+          if (snapshot.meta.phase === 'completed') await this.finishCompletion(snapshot);
+          else this.render();
+        } catch (error) {
+          console.error(`Tournament ${record.id}: the step after a withdrawal failed, the tick repeats it:`, error);
+        }
+        return answer;
+      });
+    } catch (error) {
+      console.error(`Could not store the withdrawal of ${playerId} from tournament ${tournamentId}:`, error);
+      return TEXT.notStored;
+    }
+  }
+
   private async handleRefresh(context: ButtonContext): Promise<string> {
     const found = await this.refresh(context.tournamentId);
     if (!found) return TEXT.unknownTournament;
@@ -394,6 +620,7 @@ export class TournamentService {
       let snapshot: TournamentSnapshot = { record: loaded.record, meta: parseMeta(loaded.record.meta) };
       if (loaded.record.status !== 'active') return snapshot;
       this.remember(snapshot);
+      if (snapshot.meta.run) this.runState = { tournamentId: id, state: replay(loaded.record.config, loaded.events) };
       snapshot = await this.ensureStatusMessage(snapshot);
       this.render();
       return snapshot;
@@ -432,7 +659,15 @@ export class TournamentService {
       const timezone = input.timezone ?? this.gamemode.tournament?.timezone ?? DEFAULT_TIMEZONE;
       if (!isValidTimeZone(timezone)) return fail(`\`${timezone}\` is not a time zone the bot knows.`);
 
-      const base: SettingsPatch = { teamSize, rated: input.rated ?? true };
+      // The map is selected as in the gamemode's queue of the same team size (bans, if the queue bans), unless the
+      // gamemode's own tournament settings say how.
+      const queue = this.gamemode.queues.find((candidate) => candidate.playerCount === teamSize * 2);
+      const configured = this.gamemode.tournament?.settings?.base?.mapSelection;
+      const mapSelection: SettingsPatch =
+        queue?.mapSelection?.mode && configured === undefined
+          ? { mapSelection: { ...queue.mapSelection, mode: queue.mapSelection.mode } }
+          : {};
+      const base: SettingsPatch = { teamSize, rated: input.rated ?? true, ...mapSelection };
       const issues = validateSettingsPatch(base);
       if (issues.length > 0) return fail(`These settings do not work: ${issues.join('; ')}.`);
 
@@ -567,6 +802,12 @@ export class TournamentService {
    * done already, so the tick can call this as often as it takes.
    */
   private async finishCancellation(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
+    // A tournament that was being played: its matches end without a result and everybody is free again.
+    await this.runner.endAll(snapshot.record.id, 'The tournament was cancelled');
+    await this.ports.syncQueueBlock({ id: snapshot.record.id, name: snapshot.record.name }, []);
+    const played = snapshot.meta.run ? await loadLog(this.store, snapshot.record.id) : null;
+    if (played) this.runState = { tournamentId: snapshot.record.id, state: played.state };
+
     let current = await this.ensureStatusMessage(snapshot);
     await this.renderNow(current);
     current = await this.postAnnouncements(current);
@@ -579,14 +820,17 @@ export class TournamentService {
 
     if (current.meta.cancellation && !current.meta.cancellation.playersNotified) {
       // At most once: the flag is stored before the DMs go out.
-      const players = activeEnrolments(current.meta).map((enrolment) => enrolment.playerId);
+      const players = played
+        ? participantsOf(played.state)
+        : activeEnrolments(current.meta).map((enrolment) => enrolment.playerId);
       current = await this.mutate(current.record.id, (meta) =>
         meta.cancellation && !meta.cancellation.playersNotified
           ? { ...meta, cancellation: { ...meta.cancellation, playersNotified: true } }
           : null,
       );
       const text = TEXT.cancelledDm(current.record.name, current.meta.cancellation?.reason ?? '');
-      for (const playerId of players) await this.dm(playerId, text);
+      // In the background: nobody waits for the DMs while holding the lock.
+      this.dmLater(players, text);
     }
 
     if (current.meta.channels.matchCategoryId) current = await this.removeMatchCategory(current);
@@ -625,16 +869,27 @@ export class TournamentService {
     return this.lock.runExclusive(async () => {
       const loaded = await this.store.load(tournamentId);
       if (!loaded) throw new TournamentGoneError(tournamentId);
-      const stored = parseMeta(loaded.record.meta).channels.matchCategoryId;
-      const existing = stored ? this.guild.channels.cache.get(stored) : undefined;
-      if (existing) return existing as CategoryChannel;
-      const category = await createMatchCategory(this.client, this.guild, loaded.record.name);
-      await this.mutate(tournamentId, (meta) => ({
-        ...meta,
-        channels: { ...meta.channels, matchCategoryId: category.id },
-      }));
-      return category;
+      const prepared = await this.ensureCategoryLocked({ record: loaded.record, meta: parseMeta(loaded.record.meta) });
+      return prepared.category;
     });
+  }
+
+  /**
+   * ensureMatchCategory for callers that hold the lock (the runner). A category somebody deleted is created again;
+   * the matches that were in it are noticed by the runner (their channels are gone) and start again.
+   */
+  private async ensureCategoryLocked(
+    snapshot: TournamentSnapshot,
+  ): Promise<{ category: CategoryChannel; snapshot: TournamentSnapshot }> {
+    const stored = snapshot.meta.channels.matchCategoryId;
+    const existing = stored ? this.guild.channels.cache.get(stored) : undefined;
+    if (existing) return { category: existing as CategoryChannel, snapshot };
+    const category = await createMatchCategory(this.client, this.guild, snapshot.record.name);
+    const next = await this.mutate(snapshot.record.id, (meta) => ({
+      ...meta,
+      channels: { ...meta.channels, matchCategoryId: category.id },
+    }));
+    return { category, snapshot: next };
   }
 
   private async removeMatchCategory(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
@@ -704,13 +959,272 @@ export class TournamentService {
       return;
     }
 
+    // A tournament that is over but whose finishing work is not done.
+    if (current.meta.phase === 'completed') {
+      await this.finishCompletion(current);
+      return;
+    }
+
     current = await this.syncChannelIds(current);
     current = await this.advancePhase(current);
+    // Too few teams at the start.
+    if (current.meta.phase === 'cancelled') {
+      await this.finishCancellation(current);
+      return;
+    }
     current = await this.ensureStatusMessage(current);
-    current = await this.postAnnouncements(current);
-    current = await this.syncCachedPhase(current);
-    await this.sendNotices(current);
+
+    // Each of the following steps on its own: one that fails does not stop the others. The first failure is
+    // reported at the end (and the next tick tries again).
+    let failure: unknown = null;
+    const step = async (name: string, run: () => Promise<TournamentSnapshot | void>): Promise<void> => {
+      try {
+        current = (await run()) ?? current;
+      } catch (error) {
+        console.error(`Tournament tick of ${this.gamemode.id}: step '${name}' failed:`, error);
+        failure ??= error;
+      }
+    };
+    if (current.meta.phase === 'running') {
+      // The teams are announced before the first round is.
+      await step('announcements', () => this.postAnnouncements(current));
+      await step('play', () => this.play(current));
+      if ((current.meta.phase as string) === 'completed') {
+        await this.finishCompletion(current);
+        return;
+      }
+    }
+    await step('announcements', () => this.postAnnouncements(current));
+    await step('cached phase', () => this.syncCachedPhase(current));
+    await step('check-in notice', () => this.notifyCheckInOpen(current));
+    await step('notices', () => this.sendNotices(current));
     this.render();
+    if (failure !== null) throw failure;
+  }
+
+  /** DMs that are sent one after the other in the background: nobody (and no lock) waits for them. */
+  private dmLater(playerIds: readonly string[], content: string | ((playerId: string) => string)): void {
+    const ids = [...playerIds];
+    if (ids.length === 0) return;
+    this.lock.detached(() => {
+      void (async () => {
+        for (const playerId of ids) {
+          await this.dm(playerId, typeof content === 'string' ? content : content(playerId));
+        }
+      })();
+    });
+  }
+
+  // --- playing -----------------------------------------------------------------------------------------------------
+
+  /**
+   * A match ended (or closed): the next step should not wait for the timer. Runs a tick as soon as the lock is
+   * free; requests that come while one is waiting are covered by it. Always called detached from the lock.
+   */
+  private kick(): void {
+    if (this.kickQueued || this.stopped) return;
+    this.kickQueued = true;
+    void this.lock
+      .runExclusive(async () => {
+        this.kickQueued = false;
+        await this.runTick();
+      })
+      .catch((error) => {
+        this.kickQueued = false;
+        console.error(`Tournament step failed for gamemode ${this.gamemode.id}:`, error);
+      });
+  }
+
+  /**
+   * One step of a running tournament (under the lock): the runner brings the matches in line with the log; when
+   * the log says the tournament is over, that is stored as the phase `completed` (the finishing work follows).
+   */
+  private async play(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
+    const result = await this.runner.step(snapshot);
+    this.runState = { tournamentId: snapshot.record.id, state: result.state };
+    let current = this.remember(result.snapshot);
+    if (getPhase(result.state) === 'completed') {
+      const now = this.clock.now();
+      current = await this.mutate(current.record.id, (meta) =>
+        meta.phase === 'running' && meta.run
+          ? { ...meta, phase: 'completed', run: { ...meta.run, completion: { at: now } } }
+          : null,
+      );
+      console.log(`Tournament ${current.record.name} (${current.record.id}): completed`);
+    }
+    return current;
+  }
+
+  /**
+   * The rest of a tournament that is over (`meta.phase === 'completed'`): the final status message, the ranking in
+   * the weekly channel, the results channel and the LFG channel, a DM to everybody who played, the players free
+   * again, the match category gone, and at last the status in the store. Every step is skipped when it is done, so
+   * the tick calls this until it is through. The category is only removed once the last match has closed (the
+   * players read the result of the final in its channel for a moment).
+   */
+  private async finishCompletion(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
+    const loaded = await loadLog(this.store, snapshot.record.id);
+    if (!loaded) throw new TournamentGoneError(snapshot.record.id);
+    const { state } = loaded;
+    this.runState = { tournamentId: snapshot.record.id, state };
+    await this.ports.syncQueueBlock({ id: snapshot.record.id, name: snapshot.record.name }, []);
+
+    let current = await this.ensureStatusMessage(snapshot);
+    await this.renderNow(current);
+    current = await this.postAnnouncements(current);
+    const announced = current.meta.announcements.completed;
+    if (
+      announced?.weeklyMessageId === undefined ||
+      announced?.lfgMessageId === undefined ||
+      announced?.resultsMessageId === undefined
+    ) {
+      throw new Error('the final ranking is not announced yet');
+    }
+
+    if (current.meta.run?.completion && !current.meta.run.completion.playersNotified) {
+      // At most once: the flag is stored before the DMs go out.
+      current = await this.mutate(current.record.id, (meta) =>
+        meta.run?.completion && !meta.run.completion.playersNotified
+          ? { ...meta, run: { ...meta.run, completion: { ...meta.run.completion, playersNotified: true } } }
+          : null,
+      );
+      const ranking = getFinalRanking(state) ?? [];
+      const weeklyChannelId = current.meta.channels.weeklyChannelId;
+      const name = current.record.name;
+      this.dmLater(participantsOf(state), (playerId) => {
+        const team = state.teams.find((candidate) => candidate.players.includes(playerId));
+        const rank = team ? (ranking.find((entry) => entry.teamId === team.id)?.rank ?? null) : null;
+        return TEXT.completedDm(name, rank, weeklyChannelId);
+      });
+    }
+
+    // Matches that still show their result close by themselves in a moment; their close asks for the next step.
+    if (this.runner.liveMatches().length > 0) return current;
+    await this.runner.endAll(current.record.id, 'The tournament is over');
+    if (current.meta.channels.matchCategoryId) current = await this.removeMatchCategory(current);
+    if (current.meta.channels.matchCategoryId) throw new Error('the match category is not removed yet');
+
+    const fresh = await this.store.load(current.record.id);
+    if (!fresh) throw new TournamentGoneError(current.record.id);
+    if (fresh.record.status === 'active') {
+      const closed = await this.store.appendEvents(current.record.id, fresh.events.length, [], {
+        status: 'completed',
+        phase: 'completed',
+        updatedAt: this.clock.now(),
+      });
+      if (!closed.ok) throw new Error(`could not close tournament ${current.record.id}: ${closed.error.code}`);
+    }
+    this.detach();
+    return { record: { ...current.record, status: 'completed', phase: 'completed' }, meta: current.meta };
+  }
+
+  private councilChannel(): TextChannel | null {
+    if (!this.permanent) return null;
+    return (this.guild.channels.cache.get(this.permanent.council.id) as TextChannel | undefined) ?? null;
+  }
+
+  /**
+   * Who is in the council as far as channel permissions say: every member and role that the council text channel
+   * lets in by an overwrite (everyone and the bot aside). They get the same access to the match channels.
+   */
+  private councilAccess(): MatchExtraAccess[] {
+    const channel = this.councilChannel();
+    if (!channel) return [];
+    const access: MatchExtraAccess[] = [];
+    for (const overwrite of channel.permissionOverwrites.cache.values()) {
+      if (overwrite.id === this.guild.roles.everyone.id || overwrite.id === this.client.user?.id) continue;
+      if (!overwrite.allow.has(PermissionFlagsBits.ViewChannel)) continue;
+      access.push({ id: overwrite.id, type: overwrite.type === OverwriteType.Role ? 'role' : 'member' });
+    }
+    return access.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  private async tellCouncil(content: string): Promise<void> {
+    const channel = this.councilChannel();
+    if (!channel) return;
+    try {
+      await channel.send({ content: content.slice(0, 1990), allowedMentions: { parse: [] } });
+    } catch (error) {
+      console.error('Could not post to the tournament council channel:', error);
+    }
+  }
+
+  private runView(state: TournamentState): RunView {
+    return { state, channelOf: (encounterId) => this.runner.channelOf(encounterId) };
+  }
+
+  private runViewFor(snapshot: TournamentSnapshot): RunView | undefined {
+    return this.runState?.tournamentId === snapshot.record.id ? this.runView(this.runState.state) : undefined;
+  }
+
+  /** Tells everybody who is signed up, once and by DM, that check-in is open. */
+  private async notifyCheckInOpen(snapshot: TournamentSnapshot): Promise<void> {
+    const { record, meta } = snapshot;
+    if (meta.phase !== 'checkin' || meta.checkinNotified || this.clock.now() >= meta.startAt) return;
+    const marked = await this.mutate(record.id, (current) =>
+      current.phase === 'checkin' && !current.checkinNotified ? { ...current, checkinNotified: true } : null,
+    );
+    this.dmLater(
+      activeEnrolments(marked.meta).map((enrolment) => enrolment.playerId),
+      TEXT.checkinOpenDm(record.name, meta.startAt, meta.channels.weeklyChannelId),
+    );
+  }
+
+  /**
+   * Moves the start of the tournament to `minutes` from now and opens check-in at once (for trial runs). Only
+   * before the start. Returns the tournament, or why not.
+   */
+  async startNow(input: { by: string; minutes: number }): Promise<ServiceResult<TournamentSnapshot>> {
+    return this.lock.runExclusive(async () => {
+      const minutes = Math.floor(input.minutes);
+      if (!Number.isFinite(minutes) || minutes < 1 || minutes > 24 * 60) {
+        return { ok: false, error: 'The start must be between 1 minute and 24 hours from now.' };
+      }
+      const found: { refusal: string | null } = { refusal: null };
+      let snapshot: TournamentSnapshot;
+      try {
+        const record = await this.store.findActiveByGamemode(this.gamemode.id);
+        if (!record) return { ok: false, error: 'This gamemode has no active tournament.' };
+        const now = this.clock.now();
+        snapshot = await this.mutate(record.id, (meta) => {
+          found.refusal = null;
+          if (meta.phase !== 'registration' && meta.phase !== 'checkin') {
+            found.refusal = `**${inlineName(record.name, 100)}** has started already (phase: ${meta.phase}).`;
+            return null;
+          }
+          if (meta.phase === 'checkin' && now >= meta.startAt) {
+            found.refusal = `**${inlineName(record.name, 100)}** is starting right now.`;
+            return null;
+          }
+          const startAt = now + minutes * 60 * 1000;
+          const checkinOpensAt = Math.min(now, meta.checkinOpensAt);
+          return {
+            ...meta,
+            startAt,
+            checkinOpensAt,
+            checkinMinutes: Math.max(1, Math.round((startAt - checkinOpensAt) / 60000)),
+          };
+        });
+      } catch (error) {
+        console.error(`Could not move the start of the tournament of ${this.gamemode.id}:`, error);
+        return { ok: false, error: '⚠️ The start could not be moved (the storage failed). Please try again.' };
+      }
+      if (found.refusal !== null) return { ok: false, error: found.refusal };
+      console.log(`Tournament ${snapshot.record.id}: start moved to ${snapshot.meta.startAt} by ${input.by}`);
+      const channel = this.weeklyChannel(snapshot.meta);
+      try {
+        await channel?.send({
+          content:
+            `⏩ **${inlineName(snapshot.record.name, 100)}** now starts ${discordTimeWithRelative(snapshot.meta.startAt)}. ` +
+            'Check-in is open: press **Check in** on the tournament message.',
+          allowedMentions: { parse: [] },
+        });
+      } catch (error) {
+        console.error('Could not announce the new start time:', error);
+      }
+      await this.runTick();
+      return { ok: true, value: this.active ?? snapshot };
+    });
   }
 
   /** Recreates a permanent channel somebody deleted and keeps the council voice channel in step with the text one. */
@@ -782,25 +1296,116 @@ export class TournamentService {
   }
 
   /**
-   * STAGE 2 PLUGS IN HERE. Called by every tick while the tournament is in `checkin` and its start time has
-   * passed: check-in closes now. Stage 2 has to (in one `mutate`, so that it happens once): drop who did not check
-   * in, decide between running and cancelling (fewer than `minTeams` teams: cancel through the same path as
-   * `cancel()`), draft the teams, append the core's `teamsFinalised` / `layoutFrozen` events, set
-   * `meta.phase = 'running'` and hand over to the encounter runner.
+   * The start time has come: check-in closes. Who did not check in is dropped (a recorded no-show), the checked-in
+   * players are admitted in list order as far as they fill complete teams, the rest is on standby. With fewer than
+   * `minTeams` teams the tournament is cancelled (the same path as `cancel()`); otherwise the teams are drafted,
+   * the layout is frozen and the first round is paired, all in ONE append to the core's log, and then the phase
+   * becomes `running`.
    *
-   * Stage 1 only closes the sign-up (signUpOpen() is false from the start time on, the buttons are disabled) and
-   * leaves the tournament in `checkin` until an administrator cancels it.
+   * Happens once: the log is the witness. If the bot dies between the append and the phase change, the next tick
+   * finds the layout in the log and only changes the phase. Runs under the lock, so a check-in or withdrawal that
+   * races the deadline is either before it (and counts) or after it (and is refused).
    */
   private async onStartDue(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
-    const key = `start:${snapshot.record.id}`;
-    if (!this.reported.has(key)) {
-      this.reported.add(key);
-      console.log(
-        `Tournament ${snapshot.record.name} (${snapshot.record.id}): the start time has passed; ` +
-          'the sign-up is closed, running it is not built yet',
+    const { record, meta } = snapshot;
+    const now = this.clock.now();
+    const settings = settingsOf(record);
+    const loaded = await loadLog(this.store, record.id);
+    if (!loaded) throw new TournamentGoneError(record.id);
+
+    const outcome = closeCheckIn(meta, capacityRulesOf(record));
+    const names: Record<string, string> = {};
+    let state = loaded.state;
+    if (!state.layout) {
+      if (!outcome.canStart) {
+        const reason = TEXT.tooFewTeams(outcome.teamCount, settings.minTeams, settings.teamSize);
+        console.log(`Tournament ${record.name} (${record.id}): cancelled at the start, ${reason}`);
+        return this.mutate(record.id, (current) =>
+          current.phase === 'checkin'
+            ? { ...current, phase: 'cancelled', cancellation: { at: now, by: 'system', reason } }
+            : null,
+        );
+      }
+
+      for (const playerId of [...outcome.admitted, ...outcome.standby]) {
+        const member = await fetchMember(this.guild, playerId);
+        names[playerId] = member?.displayName ?? member?.user.username ?? '';
+      }
+      let ordinals = new Map<string, number>();
+      if (settings.draftMethod === 'fair') {
+        try {
+          ordinals = await this.ports.ratingOrdinals(outcome.admitted);
+        } catch (error) {
+          // Better a draft without ratings than no tournament.
+          console.error(`Tournament ${record.id}: could not read the ratings for the draft:`, error);
+          alertAdmins(`TOURNAMENT DRAFT WITHOUT RATINGS: ${record.name}, the ratings could not be read`, error);
+        }
+      }
+      // Stage 4: premade teams go into buildTeams here.
+      const teams = buildTeams({
+        seed: record.config.seed,
+        settings,
+        players: outcome.admitted,
+        ordinals,
+        names: new Map(Object.entries(names)),
+      });
+      const appended = await appendToLog(
+        this.store,
+        record.id,
+        (current) => {
+          if (current.layout) return [];
+          const system = { now, actor: 'system', role: 'system' as const };
+          const batch = new EventBatch(current);
+          for (const playerId of outcome.dropped) {
+            batch.run((before) => recordNoShow(before, { kind: 'missedCheckIn', playerId }, system));
+          }
+          const steps = [
+            batch.run((before) => finaliseTeams(before, { teams, standby: outcome.standby }, system)),
+            batch.run((before) => freezeLayout(before, system)),
+            batch.run((before) => advance(before, system)),
+          ];
+          const failed = steps.find((result) => !result.ok);
+          if (failed && !failed.ok) {
+            throw new Error(`the tournament cannot start: ${failed.error.code}: ${failed.error.message}`);
+          }
+          return batch.events;
+        },
+        (current) => ({ status: current.status, phase: 'running', updatedAt: now }),
       );
+      state = appended.state;
+    } else {
+      for (const playerId of participantsOf(state)) {
+        const member = await fetchMember(this.guild, playerId);
+        names[playerId] = member?.displayName ?? member?.user.username ?? '';
+      }
     }
-    return snapshot;
+    this.runState = { tournamentId: record.id, state };
+
+    const started = await this.mutate(record.id, (current) =>
+      current.phase === 'checkin'
+        ? { ...current, phase: 'running', run: { startedAt: now, names, announced: {} } }
+        : null,
+    );
+    if (started.meta.phase !== 'running') return started;
+    console.log(
+      `Tournament ${record.name} (${record.id}): started with ${state.teams.length} teams, ` +
+        `${state.standby.length} standby, ${outcome.dropped.length} dropped`,
+    );
+
+    // Out of the queues before anything else; the DMs go out in the background.
+    await this.ports.syncQueueBlock({ id: record.id, name: record.name }, participantsOf(state));
+    const started_state = state;
+    this.dmLater(participantsOf(state), (playerId) => {
+      const team = started_state.teams.find((candidate) => candidate.players.includes(playerId));
+      if (!team) return TEXT.standbyDm(record.name, started_state.standby.indexOf(playerId) + 1);
+      return TEXT.startedDm(
+        record.name,
+        team.name,
+        team.players.filter((id) => id !== playerId),
+      );
+    });
+    this.dmLater(outcome.dropped, TEXT.droppedNoCheckinDm(record.name));
+    return started;
   }
 
   /** Keeps `record.phase` (the store's cache, which lists read) equal to the phase in the meta. */
@@ -849,7 +1454,7 @@ export class TournamentService {
     // A message that was posted but whose id could not be stored is not posted a second time.
     let message = this.unsavedStatusMessage?.tournamentId === record.id ? this.unsavedStatusMessage.message : null;
     if (!message) {
-      const payload = renderStatus(record, meta, this.clock.now());
+      const payload = renderStatus(record, meta, this.clock.now(), this.runViewFor(snapshot));
       message = await channel.send(payload);
       this.unsavedStatusMessage = { tournamentId: record.id, message };
       this.attach(message);
@@ -875,13 +1480,14 @@ export class TournamentService {
     this.statusMessage = null;
     this.lastRendered = null;
     this.active = null;
+    this.runState = null;
   }
 
   /** Shows the tournament as last seen in its status message (debounced; nothing happens when nothing changed). */
   private render(): void {
     if (!this.active || !this.updater || this.stopped) return;
     if (this.statusMessage?.id !== this.active.meta.statusMessageId) return;
-    const payload = renderStatus(this.active.record, this.active.meta, this.clock.now());
+    const payload = renderStatus(this.active.record, this.active.meta, this.clock.now(), this.runViewFor(this.active));
     const signature = JSON.stringify(payload);
     if (signature === this.lastRendered) return;
     this.lastRendered = signature;
@@ -892,7 +1498,7 @@ export class TournamentService {
   private async renderNow(snapshot: TournamentSnapshot): Promise<void> {
     if (!this.statusMessage || this.statusMessage.id !== snapshot.meta.statusMessageId) return;
     this.updater?.destroy();
-    const payload = renderStatus(snapshot.record, snapshot.meta, this.clock.now());
+    const payload = renderStatus(snapshot.record, snapshot.meta, this.clock.now(), this.runViewFor(snapshot));
     try {
       await this.statusMessage.edit(payload);
       this.lastRendered = JSON.stringify(payload);
@@ -913,6 +1519,9 @@ export class TournamentService {
     if (meta.phase === 'registration' || meta.phase === 'checkin') due.push('created');
     if (meta.phase === 'checkin') due.push('checkin');
     if (meta.phase === 'cancelled') due.push('cancelled');
+    const state = this.runState?.tournamentId === record.id ? this.runState.state : null;
+    if (meta.phase === 'running' && state) due.push('started');
+    if (meta.phase === 'completed' && state) due.push('completed');
 
     const posted: Partial<Record<AnnouncementKind, AnnouncementState>> = {};
     const post = async (
@@ -963,6 +1572,20 @@ export class TournamentService {
       } else if (kind === 'checkin') {
         await post(kind, 'weeklyMessageId', weeklyChannelId, () => checkinAnnouncement(record, meta, 'weekly'));
         await post(kind, 'lfgMessageId', lfgChannelId, () => checkinAnnouncement(record, meta, 'lfg'));
+      } else if (kind === 'started') {
+        if (!state) continue;
+        const dropped = state.noShows
+          .filter((noShow) => noShow.kind === 'missedCheckIn' && noShow.playerId !== undefined)
+          .map((noShow) => noShow.playerId as string);
+        await post(kind, 'weeklyMessageId', weeklyChannelId, () => startedAnnouncement(record, state, dropped));
+      } else if (kind === 'completed') {
+        if (!state) continue;
+        // No pings anywhere: the players get a DM.
+        await post(kind, 'weeklyMessageId', weeklyChannelId, () => completedAnnouncement(record, state));
+        await post(kind, 'resultsMessageId', this.ports.resultsChannel()?.id ?? null, () =>
+          completedAnnouncement(record, state),
+        );
+        await post(kind, 'lfgMessageId', lfgChannelId, () => completedAnnouncement(record, state));
       } else {
         await post(kind, 'weeklyMessageId', weeklyChannelId, () => cancelledAnnouncement(record, meta));
         await post(kind, 'lfgMessageId', lfgChannelId, () => cancelledAnnouncement(record, meta));

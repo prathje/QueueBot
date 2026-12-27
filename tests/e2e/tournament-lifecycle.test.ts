@@ -1,5 +1,5 @@
 /**
- * Tournaments, stage 1, over time: the tick that opens check-in, restarts of the bot in every phase, and
+ * Tournaments over time: the tick that opens check-in and closes it at the start, restarts of the bot in every phase, and
  * cancelling. Nothing here depends on a timer having survived: the deadlines are stored, the tick compares them
  * with the clock.
  */
@@ -65,6 +65,20 @@ async function advanceTo(world: World, at: number): Promise<void> {
   await world.advance(at - Date.now());
 }
 
+/** Everyone clicks Check in on the status message (check-in has to be open). */
+async function checkIn(world: World, players: ScriptedPlayer[]): Promise<void> {
+  for (const player of players) {
+    expect((await player.click(statusMessage(world), 'Check in')).content).toContain('You are checked in');
+  }
+}
+
+/** What the system says when it cancels Test Cup at the start (teams of one). */
+const tooFew = (teams: string): string => `Only ${teams} checked in; at least 4 teams of 1 are needed.`;
+/** The same as it is posted: names and reasons get a zero-width space after every dot, so nothing becomes a link. */
+const tooFewPosted = (teams: string): string => `${tooFew(teams)}\u200b`;
+
+const OVER = '**Test Cup** is over (cancelled); this button no longer does anything.';
+
 describe('the tick', () => {
   let world: World;
   let players: ScriptedPlayer[];
@@ -110,12 +124,14 @@ describe('the tick', () => {
     expect(weekly[0]).toBe(statusMessage(world));
     expect(weekly[1].content).toBe(
       `🟡 **Check-in is open for Test Cup.** It starts <t:${seconds(SOON_AT)}:R> (<t:${seconds(SOON_AT)}:t>).\n` +
-        'You can still sign up above; late sign-ups go to the end of the list.',
+        '**Press Check in on the message above to play**: who has not checked in at the start is out. ' +
+        'You can still sign up; late sign-ups go to the end of the list.',
     );
     expect(lfg).toHaveLength(2);
     expect(lfg[1].content).toBe(
       `🟡 **Check-in is open for Test Cup.** It starts <t:${seconds(SOON_AT)}:R> (<t:${seconds(SOON_AT)}:t>).\n` +
-        `You can still sign up in <#${weeklyChannel(world).id}>; late sign-ups go to the end of the list.`,
+        `**Check in** in <#${weeklyChannel(world).id}> to play: who has not checked in at the start is out. ` +
+        'You can still sign up there; late sign-ups go to the end of the list.',
     );
     expect(lfg[1].content).not.toContain('<@&');
     expect(activeTournament(world).meta.announcements).toEqual({
@@ -140,16 +156,52 @@ describe('the tick', () => {
         '**Rated**',
         `**Start:** <t:${seconds(SOON_AT)}:F> (<t:${seconds(SOON_AT)}:R>)`,
         '**Phase:** 🟡 Check-in is open',
+        '**Checked in:** 0 of 0 — 0 teams if it started now (**at least 4 are needed**)',
       ].join('\n'),
     );
     expect(message.embed?.footer?.text).toBe(
-      'Late sign-ups go to the end of the list. You can withdraw until the start.',
+      'Check in to play: who has not checked in at the start is out. Late sign-ups go to the end of the list.',
     );
     expect(message.buttons.map((button) => [button.label, button.disabled])).toEqual([
       ['Enrol', false],
       ['Withdraw', false],
+      ['Check in', false],
+      ['Undo check-in', false],
       ['🔄 Refresh', false],
     ]);
+  });
+
+  it('counts on the status message who has checked in, and says when that is enough', async () => {
+    const line = (): string | undefined => statusMessage(world).embed?.description?.split('\n').at(-1);
+    await enrol(world, players);
+    await advanceTo(world, SOON_CHECKIN_AT + TICK_MS);
+
+    await checkIn(world, players.slice(0, 1));
+    await world.advance(MESSAGE_UPDATE_MS);
+    expect(line()).toBe('**Checked in:** 1 of 5 — 1 team if it started now (**at least 4 are needed**)');
+
+    await checkIn(world, players.slice(1, 4));
+    await world.advance(MESSAGE_UPDATE_MS);
+    expect(line()).toBe('**Checked in:** 4 of 5 — 4 teams if it started now');
+  });
+
+  it('tells everybody who is signed up by DM that check-in is open, once, also across a restart', async () => {
+    const [alice, bob, carol, dave] = players;
+    await enrol(world, [alice, bob, carol]);
+    await withdraw(world, carol);
+    await advanceTo(world, SOON_CHECKIN_AT + TICK_MS);
+    await world.restartBot({ kill: true });
+    await world.advance(5 * TICK_MS);
+
+    const at = seconds(SOON_AT);
+    for (const player of [alice, bob]) {
+      expect(dmTexts(player).filter((text) => text.includes('Check-in is open'))).toEqual([
+        `🟡 Check-in is open for **Test Cup** (start <t:${at}:F> (<t:${at}:R>)). Press **Check in** in ` +
+          `<#${weeklyChannel(world).id}> to confirm that you are there: who has not checked in at the start is out.`,
+      ]);
+    }
+    expect(dmTexts(carol).join('\n')).not.toContain('Check-in is open');
+    expect(dmTexts(dave)).toEqual([]);
   });
 
   it('does not cancel when there are too few players at check-in, but says it clearly', async () => {
@@ -178,44 +230,91 @@ describe('the tick', () => {
     expect(activeTournament(world).meta.enrolments[players[3].id]).toMatchObject({ seq: 3, signedUpAt: Date.now() });
   });
 
-  it('closes the sign-up at the start time: the buttons are disabled and a click is refused', async () => {
+  it('closes the sign-up at the start time: the tournament runs with other buttons and an old click is refused', async () => {
     await enrol(world, players.slice(0, 3));
     const message = statusMessage(world);
     const enrolId = message.button('Enrol').customId;
+    const withdrawId = message.button('Withdraw').customId;
     await advanceTo(world, SOON_AT - 1000);
     expect((await players[3].click(message, 'Enrol')).content).toBe('✅ You are enrolled in **Test Cup**.');
+    await checkIn(world, players.slice(0, 4));
 
     await world.advance(1000 + TICK_MS + MESSAGE_UPDATE_MS);
 
+    expect(activeTournament(world)).toMatchObject({ record: { phase: 'running' }, meta: { phase: 'running' } });
+    expect(statusMessage(world)).toBe(message);
     expect(message.buttons.map((button) => [button.label, button.disabled])).toEqual([
-      ['Enrol', true],
-      ['Withdraw', true],
+      ['My match', false],
+      ['Withdraw', false],
       ['🔄 Refresh', false],
     ]);
-    // A click that was on its way, or a crafted one:
-    const tooLate = await players[4].click(message, enrolId, { force: true });
-    const leaving = await players[0].click(message, 'Withdraw', { force: true });
-    expect(tooLate.content).toBe(
-      '**Test Cup** is starting: the sign-up is closed. Tell the council if you have to drop out.',
-    );
+    // Clicks that were on their way, or crafted ones:
+    const before = JSON.stringify(activeTournament(world));
+    const tooLate = await staleClick(world, players[4], message, enrolId);
+    const leaving = await staleClick(world, players[0], message, withdrawId);
+    expect(tooLate.content).toBe('**Test Cup** is running: the sign-up is closed.');
     expect(leaving.content).toBe(tooLate.content);
+    expect(JSON.stringify(activeTournament(world))).toBe(before);
     expect(roster(world).in).toEqual(['alice', 'bob', 'carol', 'dave']);
-    // Running the tournament is the next stage: until then it stays in check-in.
-    expect(activeTournament(world).meta.phase).toBe('checkin');
+    expect(world.logs.error).toEqual([]);
+  });
+
+  it('cancels at the start time when too few have checked in, and tells the channels and the players, once', async () => {
+    const [alice, , , dave, erin] = players;
+    await enrol(world, players.slice(0, 4));
+    const message = statusMessage(world);
+    const enrolId = message.button('Enrol').customId;
+    await advanceTo(world, SOON_CHECKIN_AT + TICK_MS + MESSAGE_UPDATE_MS);
+    // Four are signed up, which would do; three of them are there.
+    await checkIn(world, players.slice(0, 3));
+
+    await advanceTo(world, SOON_AT + 5 * TICK_MS);
+
+    const [{ record, meta }] = storedTournaments(world);
+    expect(record).toMatchObject({ status: 'cancelled', phase: 'cancelled' });
+    expect(meta.cancellation).toMatchObject({ by: 'system', reason: tooFew('3 teams') });
+    const post = `🚫 **Test Cup has been cancelled.** Reason: ${tooFewPosted('3 teams')}`;
+    expect(cancelPosts(weeklyChannel(world))).toEqual([post]);
+    expect(cancelPosts(world.channel('duel-lfg'))).toEqual([post]);
+    // Also the player who had not checked in.
+    for (const player of [alice, dave]) {
+      expect(dmTexts(player).filter((text) => text.includes('cancelled'))).toEqual([
+        `🚫 **Test Cup**, which you signed up for, has been cancelled. Reason: ${tooFewPosted('3 teams')}`,
+      ]);
+    }
+    expect(message.buttons).toEqual([]);
+    expect((await staleClick(world, erin, message, enrolId)).content).toBe(OVER);
     expect(world.logs.error).toEqual([]);
   });
 
   it('closes the sign-up by the stored start time, not by the tick: a click in the very second is refused', async () => {
+    // The ticks count from the start of the bot: ten seconds later than the full half minute, so that the first
+    // tick after the start time comes ten seconds after it.
+    await world.advance(10_000);
+    await world.restartBot({ kill: true });
     const message = statusMessage(world);
+    await enrol(world, [players[1]]);
     await advanceTo(world, SOON_AT - 1);
-    await world.killBot();
     await world.advance(1);
-    await world.boot();
+    expect(Date.now()).toBe(SOON_AT);
 
-    const reply = await players[0].click(message, 'Enrol', { force: true });
+    const joining = await players[0].click(message, 'Enrol');
+    const leaving = await players[1].click(message, 'Withdraw');
 
-    expect(reply.content).toContain('is starting: the sign-up is closed');
-    expect(roster(world)).toEqual({ in: [], waiting: [] });
+    // No tick yet: only the clock says that it is over.
+    expect(activeTournament(world).meta.phase).toBe('checkin');
+    expect(joining.content).toBe(
+      '**Test Cup** is starting: the sign-up is closed. Tell the council if you have to drop out.',
+    );
+    expect(leaving.content).toBe(joining.content);
+    expect(roster(world)).toEqual({ in: ['bob'], waiting: [] });
+
+    // The tick then finds that nobody has checked in.
+    await world.advance(TICK_MS);
+    expect(storedTournaments(world)[0]).toMatchObject({
+      record: { status: 'cancelled' },
+      meta: { cancellation: { by: 'system', reason: tooFew('0 teams') } },
+    });
   });
 
   it('handles each gamemode on its own', async () => {
@@ -400,20 +499,52 @@ describe('restart', () => {
       expect(world.logs.error).toEqual([]);
     });
 
-    it('after the start time: the sign-up stays closed', async () => {
-      await createTournament(world, { name: 'Test Cup', start: SOON_TEXT });
-      const [alice] = world.players('alice');
+    it('after the start time, too few checked in: it stays cancelled, the sign-up stays closed', async () => {
+      await createTournament(world, { name: 'Test Cup', team_size: 1, start: SOON_TEXT });
+      const [alice, bob] = world.players('alice', 'bob');
+      await enrol(world, [bob]);
+      const message = statusMessage(world);
+      const enrolId = message.button('Enrol').customId;
+      const withdrawId = message.button('Withdraw').customId;
       await advanceTo(world, SOON_AT + TICK_MS + MESSAGE_UPDATE_MS);
       const before = snapshot(world);
+      expect(before.tournaments).toEqual([expect.objectContaining({ status: 'cancelled', phase: 'cancelled' })]);
+      const dms = dmTexts(bob);
+
+      await world.restartBot({ kill });
+      await world.advance(5 * TICK_MS);
+
+      expect((await staleClick(world, alice, message, enrolId)).content).toBe(OVER);
+      expect((await staleClick(world, bob, message, withdrawId)).content).toBe(OVER);
+      expect(snapshot(world)).toEqual(before);
+      expect(dmTexts(bob)).toEqual(dms);
+      expect(message.buttons).toEqual([]);
+    });
+
+    it('after the start time, enough checked in: it goes on with the same teams, the sign-up stays closed', async () => {
+      await createTournament(world, { name: 'Test Cup', team_size: 1, start: SOON_TEXT });
+      const players = world.players('alice', 'bob', 'carol', 'dave');
+      await enrol(world, players);
+      const message = statusMessage(world);
+      const enrolId = message.button('Enrol').customId;
+      await advanceTo(world, SOON_CHECKIN_AT + TICK_MS + MESSAGE_UPDATE_MS);
+      await checkIn(world, players);
+      await advanceTo(world, SOON_AT + TICK_MS + MESSAGE_UPDATE_MS);
+      const before = activeTournament(world);
+      expect(before.meta.phase).toBe('running');
 
       await world.restartBot({ kill });
       await world.advance(MESSAGE_UPDATE_MS);
 
-      expect(snapshot(world)).toEqual(before);
-      expect(statusMessage(world).button('Enrol').disabled).toBe(true);
-      expect((await alice.click(statusMessage(world), 'Enrol', { force: true })).content).toContain(
-        'the sign-up is closed',
+      expect((await staleClick(world, world.player('erin'), message, enrolId)).content).toBe(
+        '**Test Cup** is running: the sign-up is closed.',
       );
+      const after = activeTournament(world);
+      expect(after.meta).toMatchObject({ phase: 'running', enrolments: before.meta.enrolments });
+      // Drafted and paired once.
+      expect(after.events).toEqual(before.events);
+      expect(after.events.filter((event) => event.type === 'teamsFinalised')).toHaveLength(1);
+      expect(statusMessage(world)).toBe(message);
     });
 
     it('after a cancellation: it stays cancelled, nothing is posted again, a new one can be created', async () => {
@@ -481,16 +612,24 @@ describe('restart', () => {
       expect(world.logs.error).toEqual([]);
     });
 
-    it('also when the bot was down from before check-in until after the start', async () => {
+    it('also when the bot was down from before check-in until after the start: nobody could check in, it is cancelled', async () => {
+      const message = statusMessage(world);
       await world.killBot();
       await advanceTo(world, SOON_AT + HOUR);
 
       await world.boot();
       await world.advance(MESSAGE_UPDATE_MS);
 
-      expect(activeTournament(world).meta.phase).toBe('checkin');
-      expect(weeklyChannel(world).history).toHaveLength(2);
-      expect(statusMessage(world).button('Enrol').disabled).toBe(true);
+      expect(storedTournaments(world)[0]).toMatchObject({
+        record: { status: 'cancelled', phase: 'cancelled' },
+        meta: { phase: 'cancelled', cancellation: { by: 'system', reason: tooFew('0 teams') } },
+      });
+      // Only the cancellation is posted: no call to check in for a tournament that is over.
+      const post = `🚫 **Test Cup has been cancelled.** Reason: ${tooFewPosted('0 teams')}`;
+      expect(weeklyChannel(world).history.map((entry) => entry.content)).toEqual(['', post]);
+      expect(dmTexts(world.player('alice')).join('\n')).not.toContain('Check-in is open');
+      expect(dmTexts(world.player('alice')).at(-1)).toContain('has been cancelled');
+      expect(message.buttons).toEqual([]);
     });
 
     it('finishes an announcement that was half done: the missing post is made, the other is not repeated', async () => {

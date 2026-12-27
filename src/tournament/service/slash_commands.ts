@@ -64,6 +64,20 @@ export const tournamentCommands = [
     .addStringOption(gamemodeOption)
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
+  new SlashCommandBuilder()
+    .setName('tournament_start_now')
+    .setDescription('Trial runs: open check-in now and start the active tournament in a few minutes (Admin only)')
+    .addIntegerOption((option) =>
+      option
+        .setName('minutes')
+        .setDescription('Minutes from now until the start (default: 5)')
+        .setMinValue(1)
+        .setMaxValue(24 * 60)
+        .setRequired(false),
+    )
+    .addStringOption(gamemodeOption)
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
   // Not restricted in Discord: the council (whoever sees the council channel) may use it too. The bot checks.
   new SlashCommandBuilder()
     .setName('tournament_info')

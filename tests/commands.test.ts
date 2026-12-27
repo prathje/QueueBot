@@ -32,6 +32,7 @@ describe('slash command definitions', () => {
       'export_players',
       'tournament_create',
       'tournament_cancel',
+      'tournament_start_now',
       'tournament_info',
     ]);
   });
@@ -63,6 +64,16 @@ describe('slash command definitions', () => {
 
   test.each(['queue_disable', 'queue_enable', 'export_matches', 'export_players'])('%s takes no options', (name) => {
     expect(definition(name).options ?? []).toEqual([]);
+  });
+
+  test('tournament_start_now takes an optional number of minutes (1 to a day) and an optional gamemode', () => {
+    const options = definition('tournament_start_now').options as any[];
+
+    expect(options.map((option) => [option.name, option.type, option.required ?? false])).toEqual([
+      ['minutes', ApplicationCommandOptionType.Integer, false],
+      ['gamemode', ApplicationCommandOptionType.String, false],
+    ]);
+    expect(options[0]).toMatchObject({ min_value: 1, max_value: 24 * 60 });
   });
 
   test('queue_unban takes one required user option "user"', () => {

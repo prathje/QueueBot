@@ -23,7 +23,7 @@ export const DEFAULT_SETTINGS: TournamentSettings = {
   autoMoveVoice: true,
   autoEnrollVoters: false,
   rated: true,
-  readyTimeoutSeconds: 180,
+  readyTimeoutSeconds: 300,
   drawRule: 'overtime',
   allowDraws: false,
   extra: {},

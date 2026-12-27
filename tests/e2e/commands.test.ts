@@ -46,6 +46,7 @@ describe('slash commands', () => {
       'export_players',
       'tournament_create',
       'tournament_cancel',
+      'tournament_start_now',
       'tournament_info',
     ]);
     // All but /tournament_info, which the tournament council may use (the bot checks who that is).

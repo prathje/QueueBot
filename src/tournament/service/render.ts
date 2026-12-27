@@ -3,13 +3,17 @@
  * to clicks and the DMs. Pure: everything is a function of the stored tournament and a time.
  */
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from 'discord.js';
-import { formatDuration, formatLayoutPreview, inlineName } from '../format';
+import { encounterOutcome } from '../encounter';
+import { formatDuration, formatFinal, formatLayoutPreview, formatRounds, formatStandings, inlineName } from '../format';
 import { planLayout } from '../planning';
+import { getFinalRanking, getPhase, nextActionFor, PlayerAction, totalRounds } from '../queries';
+import { getSchedule } from '../schedule';
 import { resolveSettings } from '../settings';
 import type { TournamentRecord } from '../storage/types';
-import type { SettingsLevels, TournamentSettings } from '../types';
+import type { SettingsLevels, TournamentSettings, TournamentState } from '../types';
 import { CapacityRules, Enrolment, MAX_SIGN_UPS, RosterView, viewRoster } from './enrolment';
 import type { ServiceMeta, ServicePhase } from './meta';
+import { closeCheckIn } from './running';
 import { discordTime, discordTimeWithRelative } from './time';
 
 /** `t:<tournamentId>:<action>[:<arg>]`, the custom id of every tournament button. */
@@ -74,12 +78,16 @@ function clipLines(lines: string[], unit: string, budget: number = LIST_BUDGET):
   return kept.join('\n');
 }
 
+/** During check-in a player who has confirmed is marked. */
+const playerText = (enrolment: Enrolment, checkin: boolean): string =>
+  `${mention(enrolment.playerId)}${checkin && enrolment.checkedInAt != null ? ' ✅' : ''}`;
+
 /** The enrolled players in groups of one team's worth, in sign-up order (the teams are drafted at the start). */
-function enrolledLines(enrolled: Enrolment[], teamSize: number): string[] {
+function enrolledLines(enrolled: Enrolment[], teamSize: number, checkin: boolean): string[] {
   const lines: string[] = [];
   for (let index = 0; index < enrolled.length; index += teamSize) {
     const group = enrolled.slice(index, index + teamSize);
-    lines.push(`\`${String(lines.length + 1).padStart(2)}\` ${group.map((e) => mention(e.playerId)).join(' ')}`);
+    lines.push(`\`${String(lines.length + 1).padStart(2)}\` ${group.map((e) => playerText(e, checkin)).join(' ')}`);
   }
   return lines;
 }
@@ -143,8 +151,83 @@ export function signUpOpen(meta: ServiceMeta, now: number): boolean {
   return (meta.phase === 'registration' || meta.phase === 'checkin') && now < meta.startAt;
 }
 
+/** What the status message shows of a tournament that is being played (or was): the core's state, and where to go. */
+export interface RunView {
+  state: TournamentState;
+  /** The channel of the live match of an encounter, null when it has none. */
+  channelOf(encounterId: string): string | null;
+}
+
+/** Discord: at most 4096 characters in an embed description. */
+const DESCRIPTION_BUDGET = 3900;
+
+const codeBlock = (lines: string): string => lines;
+
+/**
+ * THE overview of a tournament that is being played: where it is, the standings, the rounds and the final, and the
+ * schedule. Text for now (the formatter's tables, in code blocks). This is the one place to change when the
+ * overview becomes an image (src/tournament/image): return the picture as `files` next to a shorter text.
+ */
+export function renderOverview(state: TournamentState, now: number): { text: string } {
+  const phase = getPhase(state);
+  const lines: string[] = [];
+  const schedule = phase === 'cancelled' ? null : getSchedule(state, now);
+
+  if (phase === 'rounds' || phase === 'final') {
+    const running = schedule?.entries.find((entry) => entry.status === 'running');
+    const upcoming = schedule?.entries.find((entry) => entry.status === 'upcoming');
+    const label = (entry: { kind: 'round' | 'final'; round: number | null }): string =>
+      entry.kind === 'final' ? 'the final' : `round ${entry.round} of ${totalRounds(state)}`;
+    const paired =
+      phase === 'final' ? state.final?.scheduledStart : state.rounds[state.rounds.length - 1]?.scheduledStart;
+    if (paired !== undefined && paired > now) {
+      const what = phase === 'final' ? 'The final' : `Round ${state.rounds.length} of ${totalRounds(state)}`;
+      lines.push(`**Now:** break. **${what}** starts ${discordTimeWithRelative(paired)}.`);
+    } else if (running) {
+      lines.push(`**Now:** ${label(running)}.`);
+      if (upcoming) lines.push(`**Next:** ${label(upcoming)}, about ${discordTime(upcoming.start, 't')}.`);
+    }
+    if (schedule) {
+      lines.push(
+        `**Expected end:** about ${discordTime(schedule.estimatedEnd, 't')} (${discordTime(schedule.estimatedEnd, 'R')}).`,
+      );
+    }
+    if (state.paused) lines.push('⏸️ **Paused by the council.**');
+  }
+
+  const blocks: string[] = [];
+  const standings = formatStandings(state, { maxLength: 1500 });
+  blocks.push(codeBlock(standings[0]));
+  if (state.final) blocks.push(codeBlock(formatFinal(state, { maxLength: 700 })[0]));
+  const rounds = formatRounds(state, { maxLength: 1200 });
+  // The newest rounds matter most: when they do not all fit, the last chunk is shown.
+  if (state.rounds.length > 0) blocks.push(codeBlock(rounds[rounds.length - 1]));
+
+  let text = [...lines, ...blocks].join('\n');
+  if (text.length > DESCRIPTION_BUDGET) text = [...lines, blocks[0], blocks[blocks.length - 1]].join('\n');
+  if (text.length > DESCRIPTION_BUDGET) text = [...lines, blocks[0]].join('\n').slice(0, DESCRIPTION_BUDGET);
+  return { text };
+}
+
+/** "1. Vex & Lune (@a @b)" for every team, best first: the final ranking, or the standings while it is not final. */
+export function rankingLines(state: TournamentState): string[] {
+  const players = (teamId: string): string => {
+    const team = state.teams.find((candidate) => candidate.id === teamId);
+    return team
+      ? `**${inlineName(team.name, 60)}** (${team.players.map(mention).join(' ') || 'no players left'})`
+      : '?';
+  };
+  const medals = ['🥇', '🥈', '🥉'];
+  const ranking = getFinalRanking(state);
+  if (!ranking) return [];
+  return ranking.map((entry) => `${medals[entry.rank - 1] ?? `${entry.rank}.`} ${players(entry.teamId)}`);
+}
+
 /** The status message of a tournament: one embed and, while players can act, one row of buttons. */
-export function renderStatus(record: TournamentRecord, meta: ServiceMeta, now: number): StatusPayload {
+export function renderStatus(record: TournamentRecord, meta: ServiceMeta, now: number, run?: RunView): StatusPayload {
+  if (run && (meta.phase === 'running' || meta.phase === 'completed' || (meta.phase === 'cancelled' && meta.run))) {
+    return renderRunStatus(record, meta, now, run);
+  }
   const settings = settingsOf(record);
   const finalSettings = resolveSettings(settingsLevelsOf(record), { stage: 'final' });
   const view = rosterOf(record, meta);
@@ -155,6 +238,7 @@ export function renderStatus(record: TournamentRecord, meta: ServiceMeta, now: n
     `**Start:** ${discordTimeWithRelative(meta.startAt)}`,
     meta.phase === 'registration' ? `**Check-in opens:** ${discordTimeWithRelative(meta.checkinOpensAt)}` : null,
     `**Phase:** ${PHASE_TEXT[meta.phase]}`,
+    meta.phase === 'checkin' ? checkinLine(record, meta) : null,
     meta.phase === 'cancelled' && meta.cancellation ? `**Reason:** ${inlineName(meta.cancellation.reason, 300)}` : null,
   ].filter((line): line is string => line !== null);
 
@@ -169,14 +253,17 @@ export function renderStatus(record: TournamentRecord, meta: ServiceMeta, now: n
     embed.addFields(
       {
         name: `Enrolled (${plural(capacity.playerCount, 'player')}, ${plural(capacity.teamCount, 'team')})`,
-        value: clipLines(enrolledLines(view.enrolled, settings.teamSize), 'team') || '*Nobody yet.*',
+        value:
+          clipLines(enrolledLines(view.enrolled, settings.teamSize, meta.phase === 'checkin'), 'team') ||
+          '*Nobody yet.*',
       },
       {
         name: `Waitlist (${view.waitlist.length})`,
         value:
           clipLines(
             view.waitlist.map(
-              (enrolment, index) => `\`${String(index + 1).padStart(2)}\` ${mention(enrolment.playerId)}`,
+              (enrolment, index) =>
+                `\`${String(index + 1).padStart(2)}\` ${playerText(enrolment, meta.phase === 'checkin')}`,
             ),
             'player',
           ) || '*Empty.*',
@@ -191,7 +278,7 @@ export function renderStatus(record: TournamentRecord, meta: ServiceMeta, now: n
     embed.setFooter({
       text:
         meta.phase === 'checkin'
-          ? 'Late sign-ups go to the end of the list. You can withdraw until the start.'
+          ? 'Check in to play: who has not checked in at the start is out. Late sign-ups go to the end of the list.'
           : 'Sign up alone; the teams are drafted at the start. You can withdraw until the start.',
     });
   }
@@ -209,12 +296,155 @@ export function renderStatus(record: TournamentRecord, meta: ServiceMeta, now: n
       .setLabel('Withdraw')
       .setStyle(ButtonStyle.Danger)
       .setDisabled(closed),
+    ...(meta.phase === 'checkin'
+      ? [
+          new ButtonBuilder()
+            .setCustomId(buttonId(record.id, 'checkin'))
+            .setLabel('Check in')
+            .setStyle(ButtonStyle.Primary)
+            .setDisabled(closed),
+          new ButtonBuilder()
+            .setCustomId(buttonId(record.id, 'uncheck'))
+            .setLabel('Undo check-in')
+            .setStyle(ButtonStyle.Secondary)
+            .setDisabled(closed),
+        ]
+      : []),
     new ButtonBuilder()
       .setCustomId(buttonId(record.id, 'refresh'))
       .setLabel('🔄 Refresh')
       .setStyle(ButtonStyle.Secondary),
   );
   return { embeds: [embed], components: [row] };
+}
+
+/** "Checked in: 5 of 9 (2 teams if it started now)". */
+function checkinLine(record: TournamentRecord, meta: ServiceMeta): string {
+  const rules = capacityRulesOf(record);
+  const outcome = closeCheckIn(meta, rules);
+  const checkedIn = outcome.admitted.length + outcome.standby.length;
+  const total = checkedIn + outcome.dropped.length;
+  return (
+    `**Checked in:** ${checkedIn} of ${total} — ${plural(outcome.teamCount, 'team')} if it started now` +
+    (outcome.canStart ? '' : ` (**at least ${rules.minTeams} are needed**)`)
+  );
+}
+
+/** The status message from the start of the play on: the overview and, while it runs, the players' buttons. */
+function renderRunStatus(record: TournamentRecord, meta: ServiceMeta, now: number, run: RunView): StatusPayload {
+  const settings = settingsOf(record);
+  const finalSettings = resolveSettings(settingsLevelsOf(record), { stage: 'final' });
+  const { state } = run;
+  const head = [
+    settings.rated ? '**Rated**' : '**Unrated** (a test: results do not count for the ratings)',
+    `**Phase:** ${PHASE_TEXT[meta.phase]}`,
+    meta.phase === 'cancelled' && meta.cancellation ? `**Reason:** ${inlineName(meta.cancellation.reason, 300)}` : null,
+  ].filter((line): line is string => line !== null);
+
+  const embed = new EmbedBuilder()
+    .setTitle(`🏆 ${record.name}`.slice(0, 256))
+    .setDescription([...head, renderOverview(state, now).text].join('\n').slice(0, 4096))
+    .setColor(COLORS[meta.phase])
+    .addFields({ name: 'Format', value: formatText(settings, finalSettings) });
+
+  if (meta.phase === 'completed') {
+    const ranking = rankingLines(state);
+    if (ranking.length > 0) embed.addFields({ name: 'Final ranking', value: clipLines(ranking, 'team') });
+  }
+  if (meta.phase === 'running') {
+    const live: string[] = [];
+    for (const encounter of Object.values(state.encounters)) {
+      const channelId = run.channelOf(encounter.id);
+      if (!channelId || encounterOutcome(encounter).decided) continue;
+      const name = (teamId: string | null): string =>
+        inlineName(state.teams.find((team) => team.id === teamId)?.name ?? '?', 40);
+      live.push(`${name(encounter.teamA)} v ${name(encounter.teamB)}: <#${channelId}>`);
+    }
+    if (live.length > 0) embed.addFields({ name: 'Matches', value: clipLines(live, 'match') });
+    if (state.standby.length > 0) {
+      embed.addFields({
+        name: `Standby (${state.standby.length})`,
+        value: clipLines(state.standby.map(mention), 'player'),
+      });
+    }
+    embed.setFooter({ text: 'My match: what you have to do now. Withdraw: leave the tournament for good.' });
+  }
+
+  if (meta.phase !== 'running') return { embeds: [embed], components: [] };
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(buttonId(record.id, 'mymatch')).setLabel('My match').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(buttonId(record.id, 'drop')).setLabel('Withdraw').setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId(buttonId(record.id, 'refresh'))
+      .setLabel('🔄 Refresh')
+      .setStyle(ButtonStyle.Secondary),
+  );
+  return { embeds: [embed], components: [row] };
+}
+
+/** The row under the question "do you really want to withdraw?". */
+export function withdrawConfirmRow(tournamentId: string): ActionRowBuilder<ButtonBuilder> {
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(buttonId(tournamentId, 'dropyes'))
+      .setLabel('Yes, withdraw me')
+      .setStyle(ButtonStyle.Danger),
+  );
+}
+
+/** What a player has to do now, in words, for the "My match" button. */
+export function nextActionText(state: TournamentState, playerId: string, now: number, run: RunView): string {
+  const action: PlayerAction = nextActionFor(state, playerId, now);
+  const teamName = (teamId: string): string =>
+    `**${inlineName(state.teams.find((team) => team.id === teamId)?.name ?? '?', 60)}**`;
+  const mates = (teamId: string): string => {
+    const others = (state.teams.find((team) => team.id === teamId)?.players ?? []).filter((id) => id !== playerId);
+    return others.length > 0 ? ` with ${others.map(mention).join(' ')}` : '';
+  };
+  switch (action.kind) {
+    case 'notEnrolled':
+      return 'You are not playing in this tournament.';
+    case 'standby':
+      return (
+        `You are on standby (place ${state.standby.indexOf(playerId) + 1}): if a player drops out, you take the ` +
+        'place and get a DM. Stay around!'
+      );
+    case 'waitForStart':
+      return `You play in ${teamName(action.teamId)}${mates(action.teamId)}. The first round is about to be paired.`;
+    case 'withdrawn':
+      return `Your team ${teamName(action.teamId)} is out of the tournament.`;
+    case 'cancelled':
+      return 'The tournament was cancelled.';
+    case 'paused':
+      return 'The tournament is paused by the council. Wait for it to go on.';
+    case 'play': {
+      const channelId = run.channelOf(action.encounterId);
+      const bestOf = state.encounters[action.encounterId]?.settings.bestOf ?? 1;
+      const game = bestOf > 1 ? ` (game ${action.gameNumber} of ${bestOf})` : '';
+      return (
+        `You play in ${teamName(action.teamId)}${mates(action.teamId)} against ${teamName(action.opponentId)}${game}, ` +
+        `as ${action.side === 'A' ? 'Red' : 'Blue'}. ` +
+        (channelId
+          ? `Your match: <#${channelId}> — ready up there, play, then vote for the winner.`
+          : 'Your match channel is being set up; you get the link by DM in a moment.')
+      );
+    }
+    case 'waitForRoundStart':
+      return (
+        `Break. Your next match, ${teamName(action.teamId)} against ${teamName(action.opponentId)}, starts ` +
+        `${discordTimeWithRelative(action.startsAt)}.`
+      );
+    case 'waitForServer':
+      return `Your match against ${teamName(action.opponentId)} starts as soon as everybody is free.`;
+    case 'bye':
+      return `Your team ${teamName(action.teamId)} has a bye in round ${action.round}: nothing to play, it counts as a win.`;
+    case 'waitForNextRound':
+      return `Your team ${teamName(action.teamId)} is done for this round. Wait for the next pairing.`;
+    case 'finished':
+      return action.rank > 0
+        ? `Your team ${teamName(action.teamId)} has nothing left to play: place ${action.rank}. Thanks for playing!`
+        : `Your team ${teamName(action.teamId)} has nothing left to play. Thanks for playing!`;
+  }
 }
 
 // --- announcements -----------------------------------------------------------------------------------------------
@@ -247,10 +477,43 @@ export function checkinAnnouncement(record: TournamentRecord, meta: ServiceMeta,
   }
   lines.push(
     where === 'lfg'
-      ? `You can still sign up in ${channelLink(meta.channels.weeklyChannelId)}; late sign-ups go to the end of the list.`
-      : 'You can still sign up above; late sign-ups go to the end of the list.',
+      ? `**Check in** in ${channelLink(meta.channels.weeklyChannelId)} to play: who has not checked in at the ` +
+          'start is out. You can still sign up there; late sign-ups go to the end of the list.'
+      : '**Press Check in on the message above to play**: who has not checked in at the start is out. ' +
+          'You can still sign up; late sign-ups go to the end of the list.',
   );
   return lines.join('\n');
+}
+
+/** The post at the start of the play: the teams as they were drafted, the standby players and who was dropped. */
+export function startedAnnouncement(
+  record: TournamentRecord,
+  state: TournamentState,
+  dropped: readonly string[],
+): string {
+  const lines = [`▶️ **${inlineName(record.name, 100)} has started** with ${plural(state.teams.length, 'team')}:`];
+  for (const team of [...state.teams].sort((a, b) => a.seed - b.seed)) {
+    lines.push(
+      `\`${String(team.seed).padStart(2)}\` **${inlineName(team.name, 60)}** — ` +
+        [...team.players, ...team.formerPlayers].map(mention).join(' '),
+    );
+  }
+  if (state.standby.length > 0) lines.push(`Standby: ${state.standby.map(mention).join(' ')}`);
+  if (dropped.length > 0) lines.push(`Not checked in (out): ${dropped.map(mention).join(' ')}`);
+  const plan = state.layout?.plan;
+  if (plan) lines.push(formatLayoutPreview(plan, state.teams.length));
+  const text = lines.join('\n');
+  return text.length <= 1900 ? text : `${text.slice(0, 1890)}\n…`;
+}
+
+/** The final ranking, for the weekly channel, the results channel and the LFG channel. */
+export function completedAnnouncement(record: TournamentRecord, state: TournamentState): string {
+  const ranking = rankingLines(state);
+  const lines = [`🏁 **${inlineName(record.name, 100)} is over.**`, ...ranking.slice(0, 16)];
+  if (ranking.length > 16) lines.push(`… +${ranking.length - 16} more teams`);
+  if (ranking.length === 0) lines.push('There is no ranking.');
+  const text = lines.join('\n');
+  return text.length <= 1900 ? text : `${text.slice(0, 1890)}\n…`;
 }
 
 export function cancelledAnnouncement(record: TournamentRecord, meta: ServiceMeta): string {
@@ -300,6 +563,55 @@ export const TEXT = {
   demotedDm: (name: string, position: number | null, view: RosterView): string =>
     `🕐 A player withdrew from **${inlineName(name, 100)}**, so your team is no longer complete: you are back ` +
     `${waitlistText(position, view)}.`,
+  checkinOpenDm: (name: string, start: number, weeklyChannelId: string): string =>
+    `🟡 Check-in is open for **${inlineName(name, 100)}** (start ${discordTimeWithRelative(start)}). ` +
+    `Press **Check in** in <#${weeklyChannelId}> to confirm that you are there: who has not checked in at the ` +
+    'start is out.',
+  checkedIn: (name: string): string =>
+    `✅ You are checked in for **${inlineName(name, 100)}**. Be there at the start; the teams are drafted then.`,
+  alreadyCheckedIn: (name: string): string => `You are already checked in for **${inlineName(name, 100)}**.`,
+  checkinUndone: (name: string): string =>
+    `Your check-in for **${inlineName(name, 100)}** is undone. Without a check-in you are out at the start.`,
+  notCheckedIn: 'You are not checked in.',
+  checkinNotOpen: (name: string, opensAt: number): string =>
+    `Check-in for **${inlineName(name, 100)}** opens ${discordTimeWithRelative(opensAt)}.`,
+  checkinClosed: (name: string): string =>
+    `Check-in for **${inlineName(name, 100)}** is closed: it is starting. Tell the council if something went wrong.`,
+  checkinNeedsSignUp: 'You are not signed up for this tournament. Press Enrol first, then Check in.',
+  notRunning: (name: string): string => `**${inlineName(name, 100)}** is not being played right now.`,
+  notParticipant: 'You are not playing in this tournament.',
+  withdrawConfirm: (name: string): string =>
+    `Do you really want to **withdraw from ${inlineName(name, 100)}**? You cannot come back. If no standby ` +
+    'player can take your place, **your team is out** and forfeits its match.',
+  droppedStandby: (name: string): string => `You are off the standby list of **${inlineName(name, 100)}**.`,
+  droppedSubstituted: (name: string): string =>
+    `You have withdrawn from **${inlineName(name, 100)}**. A standby player takes your place. You can join queues again.`,
+  droppedTeamOut: (name: string): string =>
+    `You have withdrawn from **${inlineName(name, 100)}**. There was no standby player, so your team is out. ` +
+    'You can join queues again.',
+  dropOver: 'There is nothing to withdraw from: the tournament is over for you already.',
+  startedDm: (name: string, teamName: string, mates: string[]): string =>
+    `▶️ **${inlineName(name, 100)}** has started. You play in **${inlineName(teamName, 60)}**` +
+    (mates.length > 0 ? ` with ${mates.map(mention).join(' ')}` : '') +
+    '. You get the link to each of your matches by DM; until the tournament is over for you, you cannot join queues.',
+  standbyDm: (name: string, place: number): string =>
+    `▶️ **${inlineName(name, 100)}** has started. You are on **standby** (place ${place}): the checked-in players ` +
+    'did not fill another team. If somebody drops out you take the place and get a DM. Until then you cannot join queues; ' +
+    'press Withdraw on the tournament message if you do not want to wait.',
+  droppedNoCheckinDm: (name: string): string =>
+    `**${inlineName(name, 100)}** has started without you: you did not check in.`,
+  substitutedInDm: (name: string, teamName: string): string =>
+    `🔁 A player of **${inlineName(teamName, 60)}** dropped out of **${inlineName(name, 100)}**: you take the ` +
+    'place. You get the link to your match by DM.',
+  teamOutDm: (name: string, teamName: string): string =>
+    `Your team **${inlineName(teamName, 60)}** is out of **${inlineName(name, 100)}**: a player withdrew and there ` +
+    'was no standby player. You can join queues again.',
+  completedDm: (name: string, place: number | null, weeklyChannelId: string): string =>
+    `🏁 **${inlineName(name, 100)}** is over` +
+    (place !== null ? `: your team finished in place **${place}**` : '') +
+    `. The ranking is in <#${weeklyChannelId}>. Thanks for playing! You can join queues again.`,
+  tooFewTeams: (teams: number, minTeams: number, teamSize: number): string =>
+    `Only ${plural(teams, 'team')} checked in; at least ${minTeams} teams of ${teamSize} are needed.`,
   cancelledDm: (name: string, reason: string): string =>
     `🚫 **${inlineName(name, 100)}**, which you signed up for, has been cancelled.` +
     (reason ? ` Reason: ${inlineName(reason, 300)}` : ''),

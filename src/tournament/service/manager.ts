@@ -22,8 +22,9 @@ import { alertAdmins } from '../../services/admin_alerts';
 import type { GamemodeConfig } from '../../types';
 import { inlineName } from '../format';
 import type { TournamentStore } from '../storage/types';
+import type { TournamentPorts } from './ports';
 import { BUTTON_PREFIX, settingsOf, TEXT } from './render';
-import { Clock, systemClock, TournamentService } from './service';
+import { ButtonReply, Clock, systemClock, TournamentService } from './service';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, parseLocalDateTime } from './time';
 
 /** How often the due transitions are looked for. Deadlines are stored; the timer only decides how late they fire. */
@@ -49,6 +50,8 @@ export interface TournamentGamemode {
   config: GamemodeConfig;
   category: CategoryChannel;
   lfgChannel: TextChannel | null;
+  /** What running a tournament of this gamemode needs from the rest of the bot, see ports.ts. */
+  ports: TournamentPorts;
 }
 
 export interface ParsedButtonId {
@@ -113,6 +116,7 @@ export class TournamentManager {
         lfgChannel: gamemode.lfgChannel,
         store: this.store,
         clock: this.clock,
+        ports: gamemode.ports,
         // A tournament appeared (created, or found in the store): back to the short interval.
         onActive: () => this.schedule(),
       });
@@ -186,17 +190,22 @@ export class TournamentManager {
     return [...this.services.values()];
   }
 
-  /** One tick of every gamemode, one after the other. Never throws. A tick that is still running is not doubled. */
+  /**
+   * One tick of every gamemode. Each gamemode ticks on its own (a slow one does not hold up the others). Never
+   * throws. A tick that is still running is not doubled.
+   */
   async tick(): Promise<void> {
     if (this.ticking) return this.ticking;
     this.ticking = (async () => {
-      for (const service of this.services.values()) {
-        try {
-          await service.tick();
-        } catch (error) {
-          console.error(`Tournament tick failed for gamemode ${service.gamemodeId}:`, error);
-        }
-      }
+      await Promise.all(
+        [...this.services.values()].map(async (service) => {
+          try {
+            await service.tick();
+          } catch (error) {
+            console.error(`Tournament tick failed for gamemode ${service.gamemodeId}:`, error);
+          }
+        }),
+      );
     })();
     try {
       await this.ticking;
@@ -227,21 +236,25 @@ export class TournamentManager {
       return;
     }
 
-    let content: string;
+    let reply: ButtonReply;
     try {
-      content = await this.handleButton(interaction);
+      reply = await this.handleButton(interaction);
     } catch (error) {
       console.error(`Error handling tournament button ${String(interaction.customId).slice(0, 100)}:`, error);
-      content = TEXT.failed;
+      reply = TEXT.failed;
     }
     try {
-      await interaction.editReply({ content, allowedMentions: { parse: [] } });
+      await interaction.editReply(
+        typeof reply === 'string'
+          ? { content: reply, allowedMentions: { parse: [] } }
+          : { content: reply.content, components: reply.components, allowedMentions: { parse: [] } },
+      );
     } catch (error) {
       console.error('Could not answer a tournament interaction:', error);
     }
   }
 
-  private async handleButton(interaction: ButtonInteraction): Promise<string> {
+  private async handleButton(interaction: ButtonInteraction): Promise<ButtonReply> {
     const parsed = parseButtonId(interaction.customId);
     if (!parsed) return TEXT.malformed;
     const { tournamentId, action, arg } = parsed;
@@ -363,6 +376,24 @@ export class TournamentManager {
         await answer(
           `**${inlineName(cancelled.value.record.name, 100)}** has been cancelled. It is announced in ` +
             `<#${cancelled.value.meta.channels.weeklyChannelId}> and the players who signed up are told by DM.`,
+        );
+        return;
+      }
+      case 'tournament_start_now': {
+        if (!isAdmin) {
+          await answer('You need to be an administrator to use this command.');
+          return;
+        }
+        const minutes = interaction.options.getInteger('minutes') ?? 5;
+        const moved = await service.startNow({ by: interaction.user.id, minutes });
+        if (!moved.ok) {
+          await answer(moved.error);
+          return;
+        }
+        await answer(
+          `**${inlineName(moved.value.record.name, 100)}** now starts ${discordTimeWithRelative(moved.value.meta.startAt)}. ` +
+            `Check-in is open in <#${moved.value.meta.channels.weeklyChannelId}>: everybody who wants to play has to ` +
+            'press **Check in** before the start.',
         );
         return;
       }

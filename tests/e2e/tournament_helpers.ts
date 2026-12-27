@@ -161,3 +161,171 @@ export function mentioned(world: World, text: string): string[] {
 }
 
 export const dmTexts = (player: ScriptedPlayer): string[] => player.dms().map((dm) => dm.content);
+
+// --- running a tournament (stage 2) ------------------------------------------------------------------------------
+
+import { replay } from '../../src/tournament/reducer';
+import type { TournamentState } from '../../src/tournament/types';
+import { banUntilDecided, MESSAGE_UPDATE_MS, RunningMatch } from './helpers';
+
+/** `/tournament_start_now` moves the start to this many minutes from now by default. */
+export const START_NOW_MINUTES = 5;
+/** The ready-up of a tournament game: five minutes. */
+export const TOURNAMENT_READY_MS = 5 * MINUTE;
+/** A match is closed (channels deleted, players free) this long after its result. */
+export const CLOSE_MS = 10 * 1000;
+
+/** The core's state of a stored tournament, replayed from its event log. */
+export function coreState(stored: StoredTournament): TournamentState {
+  return replay(stored.record.config, stored.events);
+}
+
+/** The newest stored tournament of a gamemode, whatever its status. */
+export function lastTournament(world: World, gamemodeId = 'duel'): StoredTournament {
+  const all = storedTournaments(world).filter((stored) => stored.record.gamemodeId === gamemodeId);
+  if (all.length === 0) throw new Error(`No tournament of ${gamemodeId} is stored`);
+  return all[all.length - 1];
+}
+
+export async function checkIn(world: World, players: ScriptedPlayer[], gamemodeId = 'duel'): Promise<void> {
+  for (const player of players) await player.click(statusMessage(world, gamemodeId), 'Check in');
+}
+
+/** `/tournament_start_now` by the administrator: check-in opens at once, the start is in `minutes`. */
+export async function startNow(world: World, minutes?: number, gamemodeId = 'duel'): Promise<InteractionResult> {
+  const reply = await world.admin().slash('tournament_start_now', {
+    in: weeklyChannel(world, gamemodeId),
+    options: minutes === undefined ? {} : { minutes },
+  });
+  // The status message gets its check-in buttons with the next (debounced) edit.
+  await world.advance(MESSAGE_UPDATE_MS);
+  return reply;
+}
+
+/** Moves the clock over the start time and one tick: check-in closes, the tournament runs (or is cancelled). */
+export async function passStart(world: World, minutes = START_NOW_MINUTES): Promise<void> {
+  await world.advance(minutes * MINUTE + TICK_MS + MESSAGE_UPDATE_MS);
+}
+
+export interface StartOptions {
+  options?: CommandOptions;
+  /** Who presses Check in; default: everybody who enrolled. */
+  checkedIn?: ScriptedPlayer[];
+  gamemodeId?: string;
+}
+
+/**
+ * A tournament from nothing to its first matches: created, the players enrol in the given order, the start is
+ * moved to five minutes from now, they check in, and the clock passes the start.
+ */
+export async function runTournament(world: World, players: ScriptedPlayer[], start: StartOptions = {}): Promise<void> {
+  const gamemodeId = start.gamemodeId ?? 'duel';
+  await createTournament(world, { name: 'Test Cup', ...start.options }, gamemodeId);
+  await enrol(world, players, gamemodeId);
+  await startNow(world, undefined, gamemodeId);
+  await checkIn(world, start.checkedIn ?? players, gamemodeId);
+  await passStart(world);
+}
+
+/** The tournament that keeps this player out of the queues right now, null when none does. */
+export function queueBlockOf(world: World, player: ScriptedPlayer, gamemodeId = 'duel') {
+  return world.bot?.getTournamentBridge(gamemodeId)?.queueBlockOf(player.id) ?? null;
+}
+
+export interface TournamentMatch extends RunningMatch {
+  encounterId: string;
+  gameNumber: number;
+}
+
+/** The live matches of the tournament of a gamemode that are still undecided, in the order of their encounters. */
+export function liveMatches(world: World, gamemodeId = 'duel'): TournamentMatch[] {
+  const live = service(world, gamemodeId)
+    .getRunner()
+    .liveMatches()
+    .filter((entry) => !entry.ended);
+  return live
+    .map((entry) => {
+      const doc = () => world.matches({ matchId: entry.matchId })[0];
+      const stored = doc();
+      if (!stored) throw new Error(`The live match ${entry.matchId} is not stored`);
+      const channel = world.channels().find((candidate) => candidate.id === stored.discordChannelId) as
+        | EmulatedTextChannel
+        | undefined;
+      if (!channel) throw new Error(`The channel of the live match ${entry.matchId} does not exist`);
+      return {
+        id: entry.matchId,
+        encounterId: entry.encounterId,
+        gameNumber: entry.gameNumber,
+        channel,
+        players: stored.players.map((id: string) => world.playerById(id)),
+        red: stored.teams.team1.map((id: string) => world.playerById(id)),
+        blue: stored.teams.team2.map((id: string) => world.playerById(id)),
+        doc,
+      };
+    })
+    .sort((a, b) => a.encounterId.localeCompare(b.encounterId, 'en', { numeric: true }));
+}
+
+/** The live match this player is in. */
+export function liveMatchOf(world: World, player: ScriptedPlayer, gamemodeId = 'duel'): TournamentMatch {
+  const found = liveMatches(world, gamemodeId).filter((match) => match.players.includes(player));
+  if (found.length !== 1) throw new Error(`Expected one live match of ${player.name}, found ${found.length}`);
+  return found[0];
+}
+
+/** Everybody (who has not yet) readies up; a map that is banned is banned in turn until it is decided. */
+export async function readyMatch(world: World, match: RunningMatch): Promise<void> {
+  if (match.doc().state === 'ready_up') {
+    const ready: string[] = match.doc().readyPlayers ?? [];
+    for (const player of match.players) {
+      if (!ready.includes(player.id)) await player.clickIn(match.channel, 'Ready Up!');
+    }
+    await world.advance(MESSAGE_UPDATE_MS);
+  }
+  if (match.doc().state === 'map_selection') await banUntilDecided(world, match);
+}
+
+/** The whole match votes for the winner (everybody: the result is certain whatever the majority rule). */
+export async function voteWinner(world: World, match: RunningMatch, winner: 'red' | 'blue'): Promise<void> {
+  const label = winner === 'red' ? 'Red Wins' : 'Blue Wins';
+  for (const player of match.players) {
+    if (match.doc().state !== 'in_progress') break;
+    await player.clickIn(match.channel, label);
+  }
+  await world.settle();
+}
+
+/** One game from ready-up to result. */
+export async function playMatch(world: World, match: RunningMatch, winner: 'red' | 'blue'): Promise<void> {
+  await readyMatch(world, match);
+  await voteWinner(world, match, winner);
+}
+
+/**
+ * Plays the tournament to its end: every live match is played (the winner is chosen by `pick`, default Red), then
+ * the clock moves on (matches close, breaks pass) until matches appear again or the tournament is over.
+ */
+export async function playToEnd(
+  world: World,
+  pick: (match: TournamentMatch) => 'red' | 'blue' = () => 'red',
+  gamemodeId = 'duel',
+): Promise<number> {
+  let played = 0;
+  for (let idle = 0; idle < 40; ) {
+    const stored = lastTournament(world, gamemodeId);
+    if (stored.record.status !== 'active') return played;
+    const matches = liveMatches(world, gamemodeId);
+    if (matches.length === 0) {
+      idle++;
+      await world.advance(TICK_MS);
+      continue;
+    }
+    idle = 0;
+    for (const match of matches) {
+      await playMatch(world, match, pick(match));
+      played++;
+    }
+    await world.advance(CLOSE_MS + MESSAGE_UPDATE_MS);
+  }
+  throw new Error('The tournament does not end');
+}
