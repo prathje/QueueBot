@@ -632,21 +632,55 @@ export function startedAnnouncement(
   /** What the players decided: the maps and the council. */
   decided: readonly string[] = [],
 ): string {
-  const lines = [`▶️ **${inlineName(record.name, 100)} has started** with ${plural(state.teams.length, 'team')}:`];
-  for (const team of [...state.teams].sort((a, b) => a.seed - b.seed)) {
-    lines.push(
-      `\`${String(team.seed).padStart(2)}\` **${inlineName(team.name, 60)}** — ` +
+  const teams = [...state.teams]
+    .sort((a, b) => a.seed - b.seed)
+    .map(
+      (team) =>
+        `\`${String(team.seed).padStart(2)}\` **${inlineName(team.name, 60)}** — ` +
         [...team.players, ...team.formerPlayers].map(mention).join(' '),
     );
-  }
-  if (state.standby.length > 0) lines.push(`Standby: ${state.standby.map(mention).join(' ')}`);
-  if (dropped.length > 0) lines.push(`Not checked in (out): ${dropped.map(mention).join(' ')}`);
-  if (gone.length > 0) lines.push(`Left the server (out): ${gone.map(mention).join(' ')}`);
   const plan = state.layout?.plan;
-  if (plan) lines.push(formatLayoutPreview(plan, state.teams.length));
-  lines.push(...decided);
-  const text = lines.join('\n');
-  return text.length <= 1900 ? text : `${text.slice(0, 1890)}\n…`;
+  // What everybody has to read comes first and is never cut; of the lists there is as much as fits, in whole lines.
+  const head = `▶️ **${inlineName(record.name, 100)} has started** with ${plural(state.teams.length, 'team')}:`;
+  const last = [...(plan ? [formatLayoutPreview(plan, state.teams.length)] : []), ...decided];
+  let room = MAX_POST - [head, ...last].join('\n').length - 1;
+  const others = [
+    ['Standby', state.standby],
+    ['Not checked in (out)', dropped],
+    ['Left the server (out)', gone],
+  ] as const;
+  const people = others.flatMap(([what, playerIds]) => {
+    if (playerIds.length === 0) return [];
+    // A list takes a third of the room at most, so that none of them pushes the teams out.
+    const line = mentionLine(what, playerIds, Math.floor(room / 3));
+    room -= line.length + 1;
+    return [line];
+  });
+  return [head, ...fitLines(teams, room, 'team'), ...people, ...last].join('\n');
+}
+
+/** Longest post of the bot; Discord takes 2000 characters. */
+const MAX_POST = 1900;
+
+/** "Standby: @a @b +3 more", in at most `max` characters and never with half a mention. */
+function mentionLine(what: string, playerIds: readonly string[], max: number): string {
+  let shown = playerIds.length;
+  const line = (): string =>
+    `${what}: ${playerIds.slice(0, shown).map(mention).join(' ')}` +
+    `${shown < playerIds.length ? ` +${playerIds.length - shown} more` : ''}`;
+  while (shown > 0 && line().length > max) shown--;
+  return line();
+}
+
+/** As many whole lines as fit into `max` characters, and how many are left out. */
+function fitLines(lines: readonly string[], max: number, what: string): string[] {
+  let shown = lines.length;
+  const all = (): string[] => [
+    ...lines.slice(0, shown),
+    ...(shown < lines.length ? [`… and ${plural(lines.length - shown, what)} more, see the tournament message.`] : []),
+  ];
+  while (shown > 0 && all().join('\n').length > max) shown--;
+  return all();
 }
 
 /** What came out of the votes of the players, for the announcement of the start. */
@@ -668,16 +702,16 @@ export function decidedLines(meta: ServiceMeta): string[] {
 /** The final ranking, for the weekly channel, the results channel and the LFG channel. */
 export function completedAnnouncement(record: TournamentRecord, state: TournamentState, corrected = false): string {
   const ranking = rankingLines(state);
-  const lines = [
+  const head = [
     corrected
       ? `🏁 **Corrected ranking of ${inlineName(record.name, 100)}** (changed by the council):`
       : `🏁 **${inlineName(record.name, 100)} is over.**`,
-    ...ranking.slice(0, 16),
-  ];
-  if (ranking.length > 16) lines.push(`… +${ranking.length - 16} more teams`);
-  if (ranking.length === 0) lines.push('There is no ranking.');
-  const text = lines.join('\n');
-  return text.length <= 1900 ? text : `${text.slice(0, 1890)}\n…`;
+  ].join('\n');
+  if (ranking.length === 0) return `${head}\nThere is no ranking.`;
+  const shown = ranking.slice(0, 16);
+  while (shown.length > 1 && [head, ...shown].join('\n').length > MAX_POST - 30) shown.pop();
+  const left = ranking.length - shown.length;
+  return [head, ...shown, ...(left > 0 ? [`… +${left} more teams`] : [])].join('\n');
 }
 
 export function cancelledAnnouncement(record: TournamentRecord, meta: ServiceMeta): string {
