@@ -42,6 +42,8 @@ export interface Enrolment {
    * sign-up: signing up again starts without it.
    */
   checkedInAt?: number;
+  /** Since when a check-in is taken back, by the player or by the council, see check_ins.ts. Absent: there was none. */
+  uncheckedAt?: number;
   /** The premade team the player is in, see teams.ts. Absent for a free agent. */
   teamId?: string;
 }

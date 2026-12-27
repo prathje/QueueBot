@@ -69,11 +69,12 @@ import {
   teamLines,
   warningLines,
 } from './council_render';
+import { checkinEffect, checkinState, setCheckin } from './check_ins';
 import { applyEffect, CouncilEffect, isBeforeStartOnly } from './effects';
 import { electionOf, standings } from './election';
 import type { CycleData } from './cycle_data';
 import { cycleDecisions } from './cycle_decisions';
-import { activeEnrolments, applyEnrolment, CapacityRules } from './enrolment';
+import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment } from './enrolment';
 import { openProposals, rankMaps } from './map_vote';
 import { MAX_START_AHEAD_MS, MAX_START_GRACE_MINUTES } from './limits';
 import { holdOf, keptOutOf } from './queue_hold';
@@ -673,6 +674,37 @@ function effectProposal(
 const REASONS: Record<string, string> = { noshow: 'no-show', banned: 'banned' };
 
 /** Before the start: the sign-up list. */
+/** The council presses Check in (or takes it back) for a player. */
+function checkinScreen(ctx: FlowContext, enrolment: Enrolment, checkIn: boolean): Screen {
+  const { meta, now } = ctx;
+  const { playerId } = enrolment;
+  if (meta.phase !== 'checkin' || !beforeStart(meta, now)) return text('Check-in is not open.');
+  const state = checkinState(enrolment);
+  if (state > 0 === checkIn)
+    return text(`${mention(playerId)} is ${checkIn ? 'checked in already' : 'not checked in'}.`);
+  const effect = checkinEffect(playerId, state, checkIn ? now : -now);
+  return confirm({
+    title: checkIn ? `Check ${mention(playerId)} in` : `Take the check-in of ${mention(playerId)} back`,
+    lines: [
+      ...(checkIn
+        ? [
+            enrolment.status === 'waitlisted'
+              ? 'They stay on the waitlist: they play if somebody before them is not there, else they are on standby.'
+              : 'They have a place, by their sign-up. If they are not there, the match shows it.',
+          ]
+        : ['They stay signed up in their place, and can check in again themselves.']),
+      'They get a DM, and can change it themselves.',
+    ],
+    undo: `Undo ${checkIn ? 'takes the check-in back' : 'checks them in again'}, unless the player changed it since.`,
+    fingerprint: `checkin:${playerId}:${state}`,
+    execute: {
+      kind: 'meta',
+      action: { type: 'effect', effect },
+      change: (current, at) => (beforeStart(current, at) ? setCheckin(current, playerId, effect.now) : null),
+    },
+  });
+}
+
 function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const { meta, rules } = ctx;
   const [key, why] = path;
@@ -680,7 +712,8 @@ function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const removed = Object.values(meta.enrolments).filter((enrolment) => enrolment.status === 'removed');
   if (key === undefined) {
     return menu(
-      '**Players** — pick somebody to take off the sign-up list, or somebody who was removed to let them sign up again.',
+      '**Players** — pick somebody to check in or to take off the sign-up list, or somebody who was removed to let them ' +
+        'sign up again.',
       [
         ...allTeams(meta).map((team) => ({
           value: `team:${team.id}`,
@@ -744,16 +777,26 @@ function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
       ...proposal('reinstate'),
     });
   }
+  const open = meta.phase === 'checkin' && beforeStart(meta, ctx.now);
+  const present = enrolment.checkedInAt != null;
   if (why === undefined) {
     return menu(
-      `${mention(key)} is ${enrolment.status}.`,
+      `${mention(key)} is ${enrolment.status}${open ? `, ${present ? 'checked in' : 'not checked in'}` : ''}.`,
       [
+        ...(open
+          ? [
+              present
+                ? { value: 'out', label: 'Take the check-in back' }
+                : { value: 'in', label: 'Check in', description: 'As if they had pressed the button themselves' },
+            ]
+          : []),
         { value: 'banned', label: 'Remove: banned' },
         { value: 'other', label: 'Remove: another reason…' },
       ],
       'What should happen?',
     );
   }
+  if (why === 'in' || why === 'out') return checkinScreen(ctx, enrolment, why === 'in');
   if (why !== 'banned' && why !== 'other') return text(STALE);
   return confirm({
     title: `Remove ${mention(key)} from the sign-up list`,

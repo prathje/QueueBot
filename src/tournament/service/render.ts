@@ -963,6 +963,12 @@ export const TEXT = {
       ? 'Be there at the start; the teams are drafted then.'
       : `Stay around: the teams are drawn at ${discordTime(closesAt(times), 't')}, and the first matches start.`),
   alreadyCheckedIn: (name: string): string => `You are already checked in for **${inlineName(name, 100)}**.`,
+  checkedInByCouncilDm: (name: string, times: Times): string =>
+    `✅ The council has checked you in for **${inlineName(name, 100)}** ` +
+    `(start ${discordTimeWithRelative(times.startAt)}). If you cannot play after all, undo the check-in or withdraw.`,
+  checkedOutByCouncilDm: (name: string, times: Times, weeklyChannelId: string): string =>
+    `The council has taken back your check-in for **${inlineName(name, 100)}**. You are still signed up: if you are ` +
+    `there, press **Check in** in <#${weeklyChannelId}> again, without it you are out ${whenOut(times)}.`,
   checkinUndone: (name: string, times: Times): string =>
     `Your check-in for **${inlineName(name, 100)}** is undone. Without a check-in you are out ${whenOut(times)}.`,
   notCheckedIn: 'You are not checked in.',

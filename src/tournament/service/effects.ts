@@ -4,6 +4,7 @@
  * needs, also the undo of an undo. Pure.
  */
 import { inlineName } from '../format';
+import { CheckinEffect, checkinEffect, setCheckin } from './check_ins';
 import { setBarred, setClosed } from './election';
 import { setMapRemoved } from './map_vote';
 import { graceMinutesOf, ServiceMeta } from './meta';
@@ -22,7 +23,9 @@ export type CouncilEffect =
   /** Out of the queues, or free to join them, whatever the tournament would say. Works by standing, see queue_hold.ts. */
   | { kind: 'queueLocked' | 'queueReleased'; playerId: string }
   /** How long after the start check-in closes. */
-  | { kind: 'graceSet'; from: number; to: number };
+  | { kind: 'graceSet'; from: number; to: number }
+  /** See check_ins.ts. */
+  | CheckinEffect;
 
 export function describeEffect(effect: CouncilEffect): string {
   switch (effect.kind) {
@@ -48,6 +51,10 @@ export function describeEffect(effect: CouncilEffect): string {
       return `released ${mention(effect.playerId)} for the queues`;
     case 'graceSet':
       return `set the time to check in after the start to **${plural(effect.to, 'minute')}** (it was ${effect.from})`;
+    case 'checkedIn':
+      return `checked ${mention(effect.playerId)} in`;
+    case 'checkedOut':
+      return `took the check-in of ${mention(effect.playerId)} back`;
   }
 }
 
@@ -80,6 +87,9 @@ export function inverseOf(effect: CouncilEffect, meta: ServiceMeta): CouncilEffe
       return { ...effect, kind: 'queueLocked' };
     case 'graceSet':
       return { kind: 'graceSet', from: graceMinutesOf(meta), to: effect.from };
+    case 'checkedIn':
+    case 'checkedOut':
+      return checkinEffect(effect.playerId, effect.now, effect.was);
   }
 }
 
@@ -110,6 +120,9 @@ export function applyEffect(
       return meta.phase === 'running' ? meta : null;
     case 'graceSet':
       return effect.to === graceMinutesOf(meta) ? null : withGrace(meta, effect.to, now);
+    case 'checkedIn':
+    case 'checkedOut':
+      return setCheckin(meta, effect.playerId, effect.now);
   }
 }
 

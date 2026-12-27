@@ -75,6 +75,7 @@ import {
   PLACE_ACTION,
   RefusedError,
 } from './council';
+import { setCheckin } from './check_ins';
 import { dueReminder, nextReminderAt, reminderDm } from './reminders';
 import { beforeStart, MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './start_times';
 import { withAction } from './undo';
@@ -1188,15 +1189,14 @@ export class TournamentService {
               return null;
             }
             answer = TEXT.checkedIn(record.name, meta);
-            return { ...meta, enrolments: { ...meta.enrolments, [playerId]: { ...enrolment, checkedInAt: now } } };
+            return setCheckin(meta, playerId, now);
           }
           if (enrolment.checkedInAt == null) {
             answer = TEXT.notCheckedIn;
             return null;
           }
-          const { checkedInAt: _checkedInAt, ...rest } = enrolment;
           answer = TEXT.checkinUndone(record.name, meta);
-          return { ...meta, enrolments: { ...meta.enrolments, [playerId]: rest } };
+          return setCheckin(meta, playerId, -now);
         });
       });
     } catch (error) {
@@ -3800,6 +3800,14 @@ export class TournamentService {
         );
       } else if (action?.effect?.kind === 'teamDissolved') {
         this.dmLater(action.effect.members, PLAYER_TEXT.takenOutDm(action.effect.team, record.name));
+      } else if (action?.effect?.kind === 'checkedIn' || action?.effect?.kind === 'checkedOut') {
+        const { kind, playerId } = action.effect;
+        this.dmLater(
+          [playerId],
+          kind === 'checkedIn'
+            ? TEXT.checkedInByCouncilDm(record.name, meta)
+            : TEXT.checkedOutByCouncilDm(record.name, meta, meta.channels.weeklyChannelId),
+        );
       } else if (action?.effect?.kind === 'queueLocked') {
         this.dmLater([action.effect.playerId], TEXT.queueLockedDm(record.name));
       } else if (action?.effect?.kind === 'queueReleased') {

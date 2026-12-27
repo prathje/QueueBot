@@ -19,6 +19,7 @@ import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment, markNotifie
 import { mapVoteOf, mapVotesOf, openProposals, proposalsOpen, proposeMap, voteMaps, votingOpen } from './map_vote';
 import type { ServiceMeta } from './meta';
 import type { SimPlan } from './ports';
+import { checkinState } from './check_ins';
 import { settingsLevelsOf } from './render';
 import type { RunSettings } from './running';
 import { acceptInvite, createTeam, invite, settleTeams } from './teams';
@@ -179,7 +180,8 @@ export function playAlong(meta: ServiceMeta, { seed, settings, knownMaps, rules,
 
   let next = meta;
   const { enrolments } = meta;
-  const absent = (playerId: string): boolean => enrolments[playerId].checkedInAt == null;
+  // Not those whose check-in the council took back.
+  const absent = (playerId: string): boolean => checkinState(enrolments[playerId]) === 0;
   if (meta.phase === 'checkin' && sims.some(absent)) {
     const checkedIn = sims
       .filter(absent)

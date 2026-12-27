@@ -1,4 +1,5 @@
 /** Moving the start of a tournament, as the council can. Pure. */
+import { checkinState, withCheckinState } from './check_ins';
 import { activeEnrolments } from './enrolment';
 import { closesAt, graceMinutesOf, ServiceMeta, StartTimes } from './meta';
 
@@ -16,20 +17,22 @@ export const startTimesOf = (meta: ServiceMeta): StartTimes => ({
 export const beforeStart = (meta: ServiceMeta, now: number): boolean =>
   (meta.phase === 'registration' || meta.phase === 'checkin') && now < closesAt(meta);
 
-/** When each signed-up player checked in. */
+/** The state of the check-in (check_ins.ts) of each signed-up player who has one. */
 export const checkinsOf = (meta: ServiceMeta): Record<string, number> =>
   Object.fromEntries(
-    activeEnrolments(meta).flatMap(({ playerId, checkedInAt }) =>
-      checkedInAt != null ? [[playerId, checkedInAt]] : [],
-    ),
+    activeEnrolments(meta).flatMap((enrolment) => {
+      const state = checkinState(enrolment);
+      return state !== 0 ? [[enrolment.playerId, state]] : [];
+    }),
   );
 
 /** The check-ins of those who are signed up and have none. */
 export function withCheckins(meta: ServiceMeta, checkins: Record<string, number>): ServiceMeta {
   const enrolments = { ...meta.enrolments };
-  for (const { playerId, checkedInAt } of activeEnrolments(meta)) {
-    if (checkedInAt != null || !Object.prototype.hasOwnProperty.call(checkins, playerId)) continue;
-    enrolments[playerId] = { ...enrolments[playerId], checkedInAt: checkins[playerId] };
+  for (const enrolment of activeEnrolments(meta)) {
+    const { playerId } = enrolment;
+    if (checkinState(enrolment) !== 0 || !Object.prototype.hasOwnProperty.call(checkins, playerId)) continue;
+    enrolments[playerId] = withCheckinState(enrolment, checkins[playerId]);
   }
   return { ...meta, enrolments };
 }
@@ -37,7 +40,7 @@ export function withCheckins(meta: ServiceMeta, checkins: Record<string, number>
 function withoutCheckins(meta: ServiceMeta): ServiceMeta {
   const { checkin: _checkin, ...rest } = meta;
   const enrolments = Object.fromEntries(
-    Object.entries(meta.enrolments).map(([playerId, { checkedInAt: _at, ...enrolment }]) => [playerId, enrolment]),
+    Object.entries(meta.enrolments).map(([playerId, enrolment]) => [playerId, withCheckinState(enrolment, 0)]),
   );
   const { mapVote } = meta;
   const reopened = meta.phase === 'checkin' && mapVote ? { mapVote: { ...mapVote, votes: {} } } : {};
@@ -46,7 +49,8 @@ function withoutCheckins(meta: ServiceMeta): ServiceMeta {
 
 /**
  * The meta with another start. Check-in that is open stays open unless it would open later than now again: then nobody
- * is checked in any more, maps can be proposed again, and the votes for them are gone (voting is part of check-in). A time that has passed becomes one with a last chance to check in.
+ * is checked in any more, maps can be proposed again, and the votes for them are gone (voting is part of
+ * check-in). A time that has passed becomes one with a last chance to check in.
  */
 export function moveStart(meta: ServiceMeta, to: StartTimes, now: number): ServiceMeta {
   const late = to.startAt <= now;

@@ -2,6 +2,7 @@
  * Taking back the council's decisions from before the start, in any order: whatever was decided about sign-ups, premade
  * teams, the maps, the election and the start, once all of it is undone everything is as it was.
  */
+import { checkinEffect, checkinState, setCheckin } from '../../src/tournament/service/check_ins';
 import { applyEffect, CouncilEffect } from '../../src/tournament/service/effects';
 import { stand } from '../../src/tournament/service/election';
 import { applyEnrolment, CapacityRules } from '../../src/tournament/service/enrolment';
@@ -58,12 +59,12 @@ function signedUp(): ServiceMeta {
 const essence = (meta: ServiceMeta): unknown => ({
   start: startTimesOf(meta),
   phase: meta.phase,
-  sign: Object.values(meta.enrolments).map(({ playerId, status, seq, checkedInAt, teamId }) => [
-    playerId,
-    status,
-    seq,
-    checkedInAt ?? null,
-    teamId ?? null,
+  sign: Object.values(meta.enrolments).map((enrolment) => [
+    enrolment.playerId,
+    enrolment.status,
+    enrolment.seq,
+    checkinState(enrolment),
+    enrolment.teamId ?? null,
   ]),
   teams: Object.values(teamsOf(meta).teams)
     .map((team) => [team.id, team.name, team.captain, membersOf(meta, team.id).map((member) => member.playerId)])
@@ -90,9 +91,9 @@ const dissolve = (meta: ServiceMeta, at: number): ServiceMeta | null => {
   const members = membersOf(meta, 'p1').map((member) => member.playerId);
   return team && effect(meta, { kind: 'teamDissolved', team, members }, at);
 };
-const move = (meta: ServiceMeta, startAt: number, at: number): ServiceMeta => {
+const move = (meta: ServiceMeta, startAt: number, at: number, opensAt = startAt - 30 * MINUTE): ServiceMeta => {
   const before = startTimesOf(meta);
-  const moved = moveStart(meta, { ...before, startAt, checkinOpensAt: startAt - 30 * MINUTE }, at);
+  const moved = moveStart(meta, { ...before, startAt, checkinOpensAt: opensAt }, at);
   return withAction(moved, { ...by, at, type: 'startMoved', before, after: startTimesOf(moved) });
 };
 function undo(meta: ServiceMeta, id: string, at: number): ServiceMeta | string {
@@ -100,23 +101,43 @@ function undo(meta: ServiceMeta, id: string, at: number): ServiceMeta | string {
   if ('refusal' in taken) return taken.refusal;
   return withAction(settleTeams(taken.meta), { ...taken.action, ...by, at, type: 'undo', target: id });
 }
+const must = (meta: ServiceMeta | null): ServiceMeta => {
+  if (!meta) throw new Error('not possible');
+  return meta;
+};
+/** The council checks a player in, or takes the check-in back. */
+const council = (meta: ServiceMeta, playerId: string, checkIn: boolean, at: number): ServiceMeta | null => {
+  const was = checkinState(meta.enrolments[playerId]);
+  return was > 0 === checkIn ? null : effect(meta, checkinEffect(playerId, was, checkIn ? at : -at), at);
+};
+/** Check-in is open, and some have pressed the button. */
+function checkingIn(): ServiceMeta {
+  let meta = signedUp();
+  const at = T0 + MINUTE / 2;
+  meta = {
+    ...meta,
+    phase: 'checkin',
+    checkinOpensAt: at,
+    checkinMinutes: 10080,
+    checkin: { openedAt: at, seenAt: at, downMs: 0 },
+  };
+  for (const playerId of ['1', '2', '5']) meta = must(setCheckin(meta, playerId, at));
+  return must(setCheckin(must(setCheckin(meta, '6', at)), '6', -at - 1));
+}
 const undone = (meta: ServiceMeta, ids: string[], at: number): ServiceMeta =>
   ids.reduce((current, id, index) => {
     const next = undo(current, id, at + index);
     if (typeof next === 'string') throw new Error(`${id}: ${next}`);
     return next;
   }, meta);
-const must = (meta: ServiceMeta | null): ServiceMeta => {
-  if (!meta) throw new Error('not possible');
-  return meta;
-};
 
 it.each(Array.from({ length: Number(process.env.EVENINGS ?? 300) }, (_, index) => index + 1))(
   'any decisions, undone in any order (%i)',
   (seed) => {
     const rng = createRng(seed);
     const pick = <T>(items: readonly T[]): T => items[Math.floor(rng() * items.length)];
-    const before = signedUp();
+    const open = seed % 2 === 0;
+    const before = open ? checkingIn() : signedUp();
     let meta = before;
     let now = T0 + MINUTE;
     const story: string[] = [];
@@ -128,8 +149,18 @@ it.each(Array.from({ length: Number(process.env.EVENINGS ?? 300) }, (_, index) =
       () => effect(meta, { kind: 'mapRemoved', map: 'ctf_a' }, now),
       () => effect(meta, { kind: 'electionClosed' }, now),
       () => effect(meta, { kind: 'candidateOut', playerId: '3' }, now),
-      () => move(meta, meta.startAt + 30 * MINUTE, now),
-      () => move(meta, now + 60 * MINUTE, now),
+      ...(open
+        ? [
+            () => move(meta, meta.startAt + 30 * MINUTE, now, meta.checkinOpensAt),
+            () => council(meta, pick(PLAYERS), true, now),
+            () => council(meta, pick(PLAYERS), false, now),
+            () => council(meta, pick(['1', '6']), rng() < 0.5, now),
+          ]
+        : [
+            () => move(meta, meta.startAt + 30 * MINUTE, now),
+            () => move(meta, now + 60 * MINUTE, now),
+            () => council(meta, pick(PLAYERS), true, now),
+          ]),
       () => undo(meta, pick((meta.council?.actions ?? []).map(({ id }) => id).concat('m1')), now),
       () => undo(meta, pick((meta.council?.actions ?? []).map(({ id }) => id).concat('m1')), now),
     ];
@@ -207,6 +238,48 @@ describe('what the players did in the meantime stays', () => {
     meta = undone(meta, ['m1', 'm2'], now + 2);
     expect(meta).toMatchObject({ phase: 'checkin', startAt: now + 10 * MINUTE });
     expect(meta.enrolments['5'].checkedInAt).toBe(now);
+  });
+
+  describe('check-ins by the council', () => {
+    const at = T0 + 10 * MINUTE;
+    it('a player who was checked out and checks in again stays checked in, whatever is undone', () => {
+      let meta = must(council(checkingIn(), '1', false, at));
+      meta = must(setCheckin(meta, '1', at + 1));
+      meta = undone(meta, ['m1', 'm2'], at + 2);
+      expect(checkinState(meta.enrolments['1'])).toBe(at + 1);
+    });
+    it('a player who was checked in and takes it back stays out, whatever is undone', () => {
+      let meta = must(council(checkingIn(), '3', true, at));
+      meta = must(setCheckin(meta, '3', -(at + 1)));
+      meta = undone(meta, ['m1', 'm2'], at + 2);
+      expect(checkinState(meta.enrolments['3'])).toBe(-(at + 1));
+    });
+    it('two decisions about one player, the earlier one undone first', () => {
+      let meta = must(council(checkingIn(), '3', true, at));
+      meta = must(council(meta, '3', false, at + 1));
+      meta = undone(meta, ['m1'], at + 2);
+      expect(checkinState(meta.enrolments['3'])).toBe(-(at + 1));
+      meta = undone(meta, ['m2'], at + 3);
+      expect(checkinState(meta.enrolments['3'])).toBe(0);
+      // And back again: the undo of an undo.
+      meta = undone(meta, ['m4'], at + 4);
+      expect(checkinState(meta.enrolments['3'])).toBe(-(at + 1));
+    });
+    it('an undo does not bring back who withdrew, nor who was removed', () => {
+      let meta = must(council(checkingIn(), '1', false, at));
+      meta = must(council(meta, '2', false, at + 1));
+      meta = must(act(meta, 'withdraw', '1', at + 2));
+      meta = must(remove(meta, 'removed', '2', at + 3));
+      meta = undone(meta, ['m1', 'm2'], at + 4);
+      expect([meta.enrolments['1'].status, meta.enrolments['2'].status]).toEqual(['withdrawn', 'removed']);
+      // Undoing the removal, too: checked in as before both.
+      meta = undone(meta, ['m3'], at + 6);
+      expect(meta.enrolments['2']).toMatchObject({ status: 'enrolled', checkedInAt: T0 + MINUTE / 2 });
+    });
+    it('is refused once check-in is over', () => {
+      const meta = { ...must(council(checkingIn(), '1', false, at)), phase: 'running' } as ServiceMeta;
+      expect(undo(meta, 'm1', at + 1)).toMatch(/Standby players/);
+    });
   });
 
   it('after the start it is refused, and says what to do instead', () => {

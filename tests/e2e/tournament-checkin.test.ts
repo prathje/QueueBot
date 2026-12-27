@@ -402,3 +402,72 @@ describe('the maps', () => {
     expect(meta.mapVote?.proposals).toHaveLength(2);
   });
 });
+
+describe('the council checks players in and out', () => {
+  const status = (player: ScriptedPlayer) => activeTournament(world).meta.enrolments[player.id];
+
+  it('like the button of the player: with a post and an undo, and the player is told', async () => {
+    await begin([...NAMES, 'fay']);
+    const [judge, deputy] = [appoint(world, 'judge'), appoint(world, 'deputy')];
+    // Before check-in is open there is nothing to check in.
+    expect((await openMenu(world, judge, 'Players & teams', 'ann')).message!.selects[0].options).toHaveLength(2);
+    await advanceTo(world, CHECKIN_AT + TICK_MS);
+    await checkIn(world, players.slice(0, 4));
+
+    await decide(world, judge, 'Players & teams', ['eve', 'Check in']);
+    expect(status(players[4]).checkedInAt).toEqual(expect.any(Number));
+    expect(dmTexts(players[4]).at(-1)).toContain('The council has checked you in');
+    await decide(world, judge, 'Players & teams', ['ann', 'Take the check-in back']);
+    expect(status(players[0]).checkedInAt).toBeUndefined();
+    expect(dmTexts(players[0]).at(-1)).toContain('taken back your check-in');
+
+    await undo(world, deputy, postWith(world, 'took the check-in of'));
+    expect(status(players[0]).checkedInAt).toEqual(expect.any(Number));
+    await undo(world, deputy, postWith(world, `checked ${players[4].mention} in`));
+    expect(status(players[4]).checkedInAt).toBeUndefined();
+    // They can do it themselves all the same.
+    await checkIn(world, [players[4]]);
+    await decide(world, judge, 'Players & teams', ['dan', 'Take the check-in back']);
+    await checkIn(world, [players[3]]);
+    await advanceTo(world, FIRST_MATCHES_AT + TICK_MS);
+    expect(playing()).toEqual([...NAMES].sort());
+  });
+
+  it('keeps the order of the sign-ups: who waits is checked in and still waits, unless somebody is missing', async () => {
+    const names = Array.from({ length: 10 }, (_, n) => `p${n + 1}`);
+    await begin(names, { team_size: 2 }, { settings: { base: { maxTeams: 4 } } });
+    const judge = appoint(world, 'judge');
+    await advanceTo(world, CHECKIN_AT + TICK_MS);
+    await checkIn(world, players.slice(0, 7));
+    await decide(world, judge, 'Players & teams', ['p10', 'Check in']);
+    await checkIn(world, [players[8]]);
+    expect(status(players[9]).status).toBe('waitlisted');
+    await advanceTo(world, FIRST_MATCHES_AT + TICK_MS);
+    // p8 is missing: p9 signed up before p10.
+    expect(playing()).toEqual([...names.slice(0, 7), 'p9'].sort());
+    expect(coreState(lastTournament(world)).standby).toEqual([players[9].id]);
+  });
+
+  it('attack: a player presses the buttons of the council, and a decision that is confirmed too late does nothing', async () => {
+    await begin();
+    const judge = appoint(world, 'judge');
+    await advanceTo(world, CHECKIN_AT + TICK_MS);
+    await checkIn(world, players.slice(1));
+    const mallory = players[0];
+    const panel = await openMenu(world, judge, 'Players & teams', 'ann', 'Check in');
+    const before = JSON.stringify(activeTournament(world).meta);
+    for (const { customId } of panel.message!.buttons) {
+      await mallory.sendClick(statusMessage(world), customId!);
+    }
+    expect((await press(mallory, 'c_people')).content).toMatch(/council/i);
+    expect(JSON.stringify(activeTournament(world).meta)).toBe(before);
+    // The player was faster; then the menu says so instead of doing it again.
+    await checkIn(world, [mallory]);
+    expect((await judge.click(panel.message!, 'Confirm')).content).toContain('Nothing was changed');
+    const late = await openMenu(world, judge, 'Players & teams', 'bob', 'Take the check-in back');
+    await advanceTo(world, FIRST_MATCHES_AT);
+    expect((await judge.click(late.message!, 'Confirm')).content).toContain('Nothing was changed');
+    await world.advance(TICK_MS);
+    expect(playing()).toEqual([...NAMES].sort());
+  });
+});

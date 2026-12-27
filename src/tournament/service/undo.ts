@@ -5,6 +5,7 @@
  * back what its decision replaced (that may hold what another decision did): what applies follows from the decisions
  * that still stand after it, and what the players did themselves in the meantime stays.
  */
+import { checkinState, decidedState, setCheckin, settleCheckins, checkinEffect } from './check_ins';
 import { applyEffect, CouncilEffect, describeEffect, inverseOf, isBeforeStartOnly } from './effects';
 import { electionOf } from './election';
 import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment, isActive } from './enrolment';
@@ -125,6 +126,9 @@ const keyOf = (effect: CouncilEffect): string => {
       return `queue:${effect.playerId}`;
     case 'graceSet':
       return 'grace';
+    case 'checkedIn':
+    case 'checkedOut':
+      return `checkin:${effect.playerId}`;
   }
 };
 
@@ -148,6 +152,9 @@ function applies(meta: ServiceMeta, effect: CouncilEffect): boolean {
       return holdOf(meta.council?.actions ?? [], effect.playerId) !== null;
     case 'graceSet':
       return graceMinutesOf(meta) === effect.to;
+    case 'checkedIn':
+    case 'checkedOut':
+      return checkinState(meta.enrolments[effect.playerId]) === effect.now;
   }
 }
 
@@ -178,6 +185,12 @@ function settled(meta: ServiceMeta, effect: CouncilEffect): TakenBack {
       return tooLate(meta, null, 'It keeps nobody out of the queues any more.');
     case 'graceSet':
       return tooLate(meta, null, 'Check-in is closed.');
+    case 'checkedIn':
+    case 'checkedOut':
+      return tooLate(
+        meta,
+        'Check-in is closed: who plays is changed with **Players & teams** → **Standby players** on the console.',
+      );
   }
 }
 
@@ -199,6 +212,9 @@ function takeBackEffect(
     (action) => action.type === 'effect' && !action.undoneBy && action.effect && keyOf(action.effect) === key,
   );
   if (decided.kind === 'graceSet') return takeBackGrace(meta, standing, after, now);
+  if (decided.kind === 'checkedIn' || decided.kind === 'checkedOut') {
+    return takeBackCheckin(meta, decided.playerId, standing, after);
+  }
   const wanted = standing.length > 0;
   if (applies(meta, decided) === wanted) {
     return { meta, action: {}, lines: [stillStands(standing[standing.length - 1])] };
@@ -266,6 +282,33 @@ function takeBackGrace(
     ],
     // The old end may pass while somebody reads this: that is no other decision.
     print: `grace:${wanted}`,
+  };
+}
+
+/** The check-in as the decisions that stand leave it; what the player did themselves since then stays. */
+function takeBackCheckin(
+  meta: ServiceMeta,
+  playerId: string,
+  standing: readonly CouncilAction[],
+  after: readonly CouncilAction[],
+): TakenBack {
+  const enrolment = Object.prototype.hasOwnProperty.call(meta.enrolments, playerId) ? meta.enrolments[playerId] : null;
+  const nothing = (line: string): TakenBack => ({ meta, action: {}, lines: [line], print: 'nothing' });
+  if (meta.phase !== 'checkin') return nothing('Nothing changes: check-in is not open, everybody checks in again.');
+  if (!enrolment || !isActive(enrolment)) {
+    return nothing(`Nothing changes for now: ${mention(playerId)} is not signed up.`);
+  }
+  const from = checkinState(enrolment);
+  const to = decidedState(from, playerId, after);
+  const changed = to === from ? null : setCheckin(meta, playerId, to);
+  if (!changed) {
+    const last = standing[standing.length - 1];
+    return nothing(last ? stillStands(last) : 'Nothing changes: what the player did themselves in the meantime stays.');
+  }
+  return {
+    meta: changed,
+    action: { effect: checkinEffect(playerId, from, to) },
+    lines: [`${mention(playerId)} is ${to > 0 ? 'checked in' : 'not checked in'} then, and gets a DM.`],
   };
 }
 
@@ -417,13 +460,13 @@ function takeBackRemoval(
   }
   // Checked in for a start that was moved away.
   if (meta.phase === 'registration') {
-    const { checkedInAt: _checkedInAt, ...rest } = restored;
+    const { checkedInAt: _checkedInAt, uncheckedAt: _uncheckedAt, ...rest } = restored;
     restored = rest;
   }
   const team = teamToRejoin(meta, playerId, own, after);
   const back = restoreWithTeam(meta, playerId, restored, team, rules, now);
   return {
-    meta: team ? withFirstCaptain(back, team.id, after) : back,
+    meta: settleCheckins(team ? withFirstCaptain(back, team.id, after) : back, after),
     action,
     lines: [isActive(restored) ? 'They get back the place in the list that they had.' : 'They can sign up again.'],
   };
@@ -482,8 +525,11 @@ function takeBackMove(
   }
   let moved = moveStart(meta, is, now);
   const checkins = checkinsOf(meta);
-  const cleared = moved.phase === 'registration' && Object.keys(checkins).length > 0;
-  if (moved.phase === 'checkin' && target.checkins) moved = withCheckins(moved, target.checkins);
+  const lost = moved.phase === 'registration' && Object.keys(checkins).length > 0;
+  const cleared = lost && Object.values(checkins).some((state) => state > 0);
+  if (moved.phase === 'checkin' && target.checkins) {
+    moved = settleCheckins(withCheckins(moved, target.checkins), after);
+  }
   if (moved.phase === 'checkin' && target.mapVotes) {
     const vote = mapVoteOf(moved);
     moved = { ...moved, mapVote: { ...vote, votes: { ...target.mapVotes, ...vote.votes } } };
@@ -494,7 +540,7 @@ function takeBackMove(
     action: {
       before: startTimesOf(meta),
       after: startTimesOf(moved),
-      ...(cleared ? { checkins } : {}),
+      ...(lost ? { checkins } : {}),
       ...(Object.keys(mapVotes).length > 0 ? { mapVotes } : {}),
     },
     lines: [
