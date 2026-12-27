@@ -59,12 +59,25 @@ npm run dev
 - **players.ts**: Player state management service
 - **matchmaking.ts**: Match creation algorithms
 
-## Weekly Tournaments
+## Tournaments
 
-A gamemode runs a tournament every week when its config (`src/bot.ts`) has a `weekly` block. Everything but `enabled` is optional; these are the defaults:
+Tournaments are switched on per gamemode, in its config in `src/bot.ts`, and are **off by default**; at the moment only gCTF has them:
+
+```ts
+tournament: { enabled: true },
+```
+
+With that, the next start of the bot creates `<gamemode>-weekly`, `<gamemode>-weekly-council` and the voice channels Weekly Lounge and Weekly Council in the category of the gamemode, and the `/tournament_...` commands work there. To try it out on a trial server, switch it on for the `test` gamemode (there is a comment at its place).
+
+Without it the bot does nothing about tournaments in that gamemode; commands say that they are not enabled. Switching a gamemode off again deletes nothing: channels and stored tournaments stay as they are, and buttons on old messages say that tournaments are not enabled. Remove the channels by hand if you do not want them any more. Switched on again, the bot goes on with what is stored, as after a restart.
+
+### Weekly
+
+A gamemode with tournaments runs one every week when its config also has a `weekly` block (without `tournament.enabled` that block does nothing, and the bot alerts the administrators). Everything but the two `enabled` is optional; these are the defaults:
 
 ```ts
 tournament: {
+  enabled: true, // off without this
   // Rated queue matches in this gamemode a player needs for every vote and contribution: time poll, map proposals and
   // votes, council candidacy and votes. 0: off. (weekly.minRatedMatchesToVote, its old name, is still read.)
   minRatedMatches: 0,

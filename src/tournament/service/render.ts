@@ -850,6 +850,8 @@ export function waitlistText(position: number | null, view: RosterView): string 
 
 export const TEXT = {
   notMember: 'You have to be a member of this server to take part in a tournament.',
+  /** The gamemode has `tournament.enabled` off. */
+  notEnabled: (gamemode: string): string => `Tournaments are not enabled for ${gamemode}.`,
   /** During the first moments after a restart of the bot. */
   startingUp: '⏳ The bot is starting up, try again in a moment.',
   malformed: 'This button does not belong to a tournament the bot knows.',

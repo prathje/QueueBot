@@ -30,7 +30,12 @@ import { inlineMap, MAX_MAP_NAME, MAX_REASON, plainName, plural } from './utils/
 import { adminAlerts } from './services/admin_alerts';
 import { MAP_SELECTION_MODES, MapSelectionMode } from './services/map_selection';
 import { InMemoryTournamentStore, TournamentStore } from './tournament/storage';
-import { isTournamentButton, isTournamentComponent, TournamentManager } from './tournament/service/manager';
+import {
+  hasTournaments,
+  isTournamentButton,
+  isTournamentComponent,
+  TournamentManager,
+} from './tournament/service/manager';
 import { TEXT } from './tournament/service/render';
 import { RestoredBlock, restoreQueueBlocks } from './tournament/service/restore_block';
 import type { TournamentImageRenderer } from './tournament/service/images';
@@ -58,6 +63,7 @@ export const DEFAULT_GAMEMODE_CONFIGS: GamemodeConfig[] = [
     id: 'gctf',
     pingRole: 'gctf-lfg',
     displayName: 'gCTF - Grenade Capture the Flag',
+    tournament: { enabled: true },
     queues: [
       {
         id: 'gctf_1v1',
@@ -169,6 +175,7 @@ export const DEFAULT_GAMEMODE_CONFIGS: GamemodeConfig[] = [
     id: 'test',
     pingRole: 'test-lfg',
     displayName: 'Test',
+    // To try tournaments out on a trial server, add here: tournament: { enabled: true },
     queues: [
       {
         id: 'test-1',
@@ -399,15 +406,18 @@ export class QueueBot {
         store,
         images: this.tournamentImages,
       });
+      const gamemodes = this.getGamemodes().filter((gamemode) => gamemode.getCategory() !== null);
+      const enabled = (gamemode: Gamemode): boolean => hasTournaments(gamemode.getConfig());
       await manager.initialize(
-        this.getGamemodes()
-          .filter((gamemode) => gamemode.getCategory() !== null)
-          .map((gamemode) => ({
-            config: gamemode.getConfig(),
-            category: gamemode.getCategory()!,
-            lfgChannel: gamemode.getLfgChannel(),
-            ports: this.tournamentBridgeFor(gamemode),
-          })),
+        gamemodes.filter(enabled).map((gamemode) => ({
+          config: gamemode.getConfig(),
+          category: gamemode.getCategory()!,
+          lfgChannel: gamemode.getLfgChannel(),
+          ports: this.tournamentBridgeFor(gamemode),
+        })),
+        gamemodes
+          .filter((gamemode) => !enabled(gamemode))
+          .map((gamemode) => ({ config: gamemode.getConfig(), categoryId: gamemode.getCategory()!.id })),
       );
       this.tournaments = manager;
       this.tournamentLayer = 'up';
@@ -453,7 +463,7 @@ export class QueueBot {
     try {
       this.restoredBlocks = await restoreQueueBlocks(
         await this.openTournamentStore(),
-        this.gamemodeConfigs.map((gamemode) => gamemode.id),
+        this.gamemodeConfigs.filter(hasTournaments).map((gamemode) => gamemode.id),
         (playerIds, block) => PlayerService.getInstance().setTournamentBlock(playerIds, block),
         (gamemodeId, error) => failed(`gamemode ${gamemodeId}`, error),
       );

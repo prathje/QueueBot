@@ -303,6 +303,11 @@ export interface WeeklyConfig {
 
 /** What the tournaments of a gamemode start from. Everything is optional. */
 export interface GamemodeTournamentConfig {
+  /**
+   * Whether this gamemode has tournaments at all. Off by default: no channels, no weekly poll, no commands. Switching it
+   * off later deletes nothing; switching it on again goes on with what is stored.
+   */
+  enabled?: boolean;
   /** The gamemode in tournament names ("<short name> Weekly #3"). Defaults to the display name up to " - ". */
   shortName?: string;
   /** IANA time zone the start an administrator types is read in. Defaults to Europe/Berlin. */
@@ -319,7 +324,7 @@ export interface GamemodeTournamentConfig {
   minRatedMatches?: number;
   /** The gamemode level of the tournament settings (src/tournament/settings.ts). */
   settings?: SettingsOverrides;
-  /** The weekly tournament. Off by default. */
+  /** The weekly tournament. Off by default; needs `enabled` above as well. */
   weekly?: WeeklyConfig;
 }
 

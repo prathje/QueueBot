@@ -71,6 +71,15 @@ export interface TournamentGamemode {
   ports: TournamentPorts;
 }
 
+/** A gamemode with `tournament.enabled` off: nothing is done for it, but who asks is told so. */
+export interface GamemodeWithoutTournaments {
+  config: GamemodeConfig;
+  categoryId: string;
+}
+
+/** Whether a gamemode has tournaments: only when its config says so. */
+export const hasTournaments = ({ tournament }: GamemodeConfig): boolean => tournament?.enabled === true;
+
 export interface ParsedButtonId {
   tournamentId: string;
   action: string;
@@ -117,6 +126,7 @@ export class TournamentManager {
   /** Whether the armed timer is the short one (a tournament is active). */
   private timerIsFast = false;
   private readonly services = new Map<string, TournamentService>();
+  private off: readonly GamemodeWithoutTournaments[] = [];
   private listener: ((interaction: Interaction) => Promise<void>) | null = null;
   private voiceListener: ((before: VoiceState, after: VoiceState) => void) | null = null;
   private timer: NodeJS.Timeout | null = null;
@@ -137,11 +147,20 @@ export class TournamentManager {
   }
 
   /**
-   * Brings the tournament layer up: the permanent channels of every gamemode, then one tick right away (which
+   * Brings the tournament layer up: the permanent channels of every gamemode that has tournaments, then one tick right away (which
    * loads the stored tournaments, re-attaches to their status messages and does what became due while the bot was
    * down), then the listener and the timer. A gamemode whose channels cannot be set up is left out and reported.
+   * `off`: the gamemodes without tournaments. Whatever is left of earlier ones (channels, stored tournaments) is not
+   * touched.
    */
-  async initialize(gamemodes: TournamentGamemode[]): Promise<void> {
+  async initialize(gamemodes: TournamentGamemode[], off: GamemodeWithoutTournaments[] = []): Promise<void> {
+    this.off = off;
+    for (const { config } of off) {
+      if (!config.tournament?.weekly?.enabled) continue;
+      const problem = `WEEKLY TOURNAMENT OFF for gamemode ${config.id}: weekly.enabled needs tournament.enabled as well`;
+      console.warn(problem);
+      alertAdmins(problem);
+    }
     for (const gamemode of gamemodes) {
       const service = new TournamentService({
         client: this.client,
@@ -381,6 +400,9 @@ export class TournamentManager {
     known: TournamentService | undefined,
     clickedAt: number,
   ): Promise<ButtonReply> {
+    // The channel says it without the database; a message elsewhere is looked up below.
+    const here = known ? undefined : this.offIn(interaction.channelId);
+    if (here) return TEXT.notEnabled(here.config.displayName);
     if (!parsed) return TEXT.malformed;
     const { tournamentId, action, arg } = parsed;
 
@@ -389,6 +411,8 @@ export class TournamentManager {
       // Not a tournament a service is working on: finished, cancelled, of a gamemode that is gone, or made up.
       const loaded = await this.store.load(tournamentId);
       if (!loaded) return TEXT.unknownTournament;
+      const off = this.off.find(({ config }) => config.id === loaded.record.gamemodeId);
+      if (off) return TEXT.notEnabled(off.config.displayName);
       service = this.services.get(loaded.record.gamemodeId);
       if (loaded.record.status !== 'active' && !service?.worksWhenOver(action)) {
         return TEXT.over(loaded.record.name, loaded.record.status);
@@ -396,6 +420,12 @@ export class TournamentManager {
       if (!service) return TEXT.unknownTournament;
     }
     return service.handleButton({ interaction, tournamentId, arg, clickedAt }, action);
+  }
+
+  /** The gamemode without tournaments that a channel belongs to. */
+  private offIn(channelId: string | null): GamemodeWithoutTournaments | undefined {
+    const parentId = channelId ? this.guild.channels.cache.get(channelId)?.parentId : null;
+    return parentId ? this.off.find(({ categoryId }) => categoryId === parentId) : undefined;
   }
 
   // --- slash commands ----------------------------------------------------------------------------------------------
@@ -406,8 +436,12 @@ export class TournamentManager {
     const wanted = interaction.options.getString('gamemode')?.trim().toLowerCase();
     if (wanted) {
       const service = [...this.services.values()].find((candidate) => candidate.gamemodeId.toLowerCase() === wanted);
+      const off = this.off.find(({ config }) => config.id.toLowerCase() === wanted);
+      if (off) return TEXT.notEnabled(off.config.displayName);
       return service ?? `There is no gamemode \`${inlineName(wanted, 40)}\`. Gamemodes: ${known}.`;
     }
+    const here = this.offIn(interaction.channelId);
+    if (here) return TEXT.notEnabled(here.config.displayName);
     const channel = interaction.channelId ? this.guild.channels.cache.get(interaction.channelId) : undefined;
     const service = channel?.parentId
       ? this.getServices().find((candidate) => candidate.categoryId === channel.parentId)

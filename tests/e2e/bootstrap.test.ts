@@ -362,10 +362,6 @@ describe('bootstrap', () => {
         'solo-lfg',
         'solo-leaderboard',
         'solo-1v1',
-        'solo-weekly',
-        'solo-weekly-council',
-        'Weekly Lounge',
-        'Weekly Council',
       ]);
     });
 

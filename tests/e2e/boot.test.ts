@@ -199,10 +199,8 @@ describe('boot', () => {
           `${prefix}-lfg`,
           `${prefix}-leaderboard`,
           ...queues,
-          `${prefix}-weekly`,
-          `${prefix}-weekly-council`,
-          'Weekly Lounge',
-          'Weekly Council',
+          // Only gCTF has tournaments for now.
+          ...(prefix === 'gctf' ? ['gctf-weekly', 'gctf-weekly-council', 'Weekly Lounge', 'Weekly Council'] : []),
         ]);
         expect(world.discord.guild.roles.cache.some((role) => role.name === `${prefix}-lfg`)).toBe(true);
 

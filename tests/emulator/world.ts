@@ -89,7 +89,10 @@ export const TEST_GAMEMODES: GamemodeConfig[] = [
 ];
 
 export interface WorldOptions {
-  /** The gamemodes to run. 'default' runs the bot's own production list. Defaults to TEST_GAMEMODES. */
+  /**
+   * The gamemodes to run. 'default' runs the bot's own production list. Defaults to TEST_GAMEMODES. Tournaments are
+   * switched on in all but the production list, unless `tournament.enabled` is false.
+   */
   gamemodes?: GamemodeConfig[] | 'default';
   /** False: do not boot the bot in World.start(); call world.boot() yourself. */
   boot?: boolean;
@@ -464,7 +467,14 @@ export class World {
       });
     }
 
-    this.gamemodes = options.gamemodes === 'default' ? null : (options.gamemodes ?? TEST_GAMEMODES);
+    // Tournaments are off unless a gamemode says so (in production); a test world has them unless its config says no.
+    this.gamemodes =
+      options.gamemodes === 'default'
+        ? null
+        : (options.gamemodes ?? TEST_GAMEMODES).map((mode) => ({
+            ...mode,
+            tournament: { enabled: true, ...mode.tournament },
+          }));
     this.tournamentImages = options.tournamentImages ?? 'fake';
     this.images.enabled = this.tournamentImages !== 'none';
     this.discord = new EmulatedDiscord();
