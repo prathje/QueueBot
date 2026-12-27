@@ -14,6 +14,7 @@ import {
   storedTournaments,
   TICK_MS,
   weeklyChannel,
+  councilChannel,
 } from './tournament_helpers';
 import { appoint } from './council_helpers';
 import {
@@ -30,6 +31,7 @@ import {
   WEEK,
   weeklyGamemodes,
   weeklyTexts,
+  closePoll,
 } from './weekly_helpers';
 
 let world: World;
@@ -103,7 +105,7 @@ describe('the poll under attack', () => {
     await begin();
     const judge = appoint(world, 'judge');
     const [mallory] = world.players('mallory');
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     const answer = await mallory.sendClick(pollMessage(world), `t:${pollOf(world).id}:pu:p1`);
     expect(answer.content).toMatch(/council/i);
     expect(pollOf(world).actions).toMatchObject([{ id: 'p1' }]);
@@ -202,14 +204,10 @@ describe('the number and the one tournament at a time', () => {
     await createTournament(world, { name: 'Test Cup', team_size: 1, start: '2026-01-14 19:30' });
     await pickAll(world, players, 0);
     await world.admin().slash('tournament_cancel', { in: weeklyChannel(world), options: { reason: 'x' } });
-    const [judge, deputy] = [appoint(world, 'judge'), appoint(world, 'deputy')];
-    const console = pollConsole(world);
-    const { id } = pollOf(world);
-    await Promise.all([
-      judge.sendClick(console, `t:${id}:pc`),
-      deputy.sendClick(console, `t:${id}:pc`),
-      judge.sendClick(console, `t:${id}:pc`),
-    ]);
+    const panel = await world.admin().slash('tournament_close_poll', { in: councilChannel(world) });
+    const { customId } = panel.message!.button('Close the poll now');
+    await Promise.all([1, 2, 3].map(() => world.admin().sendClick(panel.message!, customId)));
+    expect(pollOf(world).actions).toHaveLength(1);
     await world.advance(HOUR);
     expect(names()).toEqual(['Test Cup', 'Duel Weekly #1']);
   });

@@ -38,7 +38,16 @@ import {
   weeklyChannel,
   withdraw,
 } from './tournament_helpers';
-import { pick, pickAll, POLL_CLOSE, advanceTo, pollConsole, pollOf, weeklyGamemodes } from './weekly_helpers';
+import {
+  pick,
+  pickAll,
+  POLL_CLOSE,
+  advanceTo,
+  pollConsole,
+  pollOf,
+  weeklyGamemodes,
+  closePoll,
+} from './weekly_helpers';
 
 let world: World;
 let players: ScriptedPlayer[];
@@ -69,7 +78,7 @@ describe('closing the poll early', () => {
 
   it('can be undone on the message of the poll when Discord refused the post, also after a crash', async () => {
     const stop = world.discord.refuse('channel.send');
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     stop();
     expect(auditPosts(world).filter((post) => post.content.includes(CLOSED))).toEqual([]);
     await world.restartBot({ kill: true });
@@ -77,34 +86,36 @@ describe('closing the poll early', () => {
     expect((await deputy.click(pollConsole(world), 'Undo')).content).toMatch(/^Undone/);
     await world.advance(MESSAGE_UPDATE_MS);
     expect(pollOf(world)).toMatchObject({ state: 'open', closesAt: POLL_CLOSE, decidesAt: POLL_CLOSE });
-    expect(pollConsole(world).buttons.map((button) => button.label)).toEqual(['Close the poll now']);
+    expect(pollConsole(world).buttons.map((button) => button.label)).toEqual(['Log']);
   });
 
   it('undone, closed again: the old Undo button does not open the poll a second time', async () => {
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     const old = postWith(world, CLOSED);
     const { customId } = old.button('Undo');
     await deputy.click(old, 'Undo');
     await world.advance(MESSAGE_UPDATE_MS);
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     const { closesAt } = pollOf(world);
     expect((await deputy.sendClick(old, customId)).content).toMatch(/undone already/);
     expect(pollOf(world).closesAt).toBe(closesAt);
   });
 
-  it('a member who loses the council while the click waits closes nothing', async () => {
+  it('an administrator who is none any more while the click waits closes nothing', async () => {
+    const admin = world.admin();
+    const panel = await admin.slash('tournament_close_poll', { in: councilChannel(world) });
     const release = holdLock();
-    const click = judge.tryClick(pollConsole(world), 'Close the poll now');
+    const click = admin.tryClick(panel.message!, 'Close the poll now');
     await world.settle();
-    dismiss(world, judge);
+    admin.member!.roles.cache.clear();
     await release();
-    expect((await click).content).toMatch(/not in the council/);
+    expect((await click).content).toMatch(/Only an administrator/);
     expect(pollOf(world)).toMatchObject({ closesAt: POLL_CLOSE, actions: [] });
   });
 
   it('counts from the moment it is carried out, not from the click', async () => {
     const release = holdLock();
-    const click = judge.tryClick(pollConsole(world), 'Close the poll now');
+    const click = closePoll(world);
     await world.settle();
     await advanceTo(world, POLL_CLOSE + 1000);
     await release();
@@ -114,7 +125,7 @@ describe('closing the poll early', () => {
 
   it('players: no vote after the close, votes again after the undo, and no Undo of their own', async () => {
     const mallory = world.player('mallory');
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     await world.advance(MESSAGE_UPDATE_MS);
     const { customId } = pollConsole(world).button('Undo');
     const before = JSON.stringify(pollOf(world));

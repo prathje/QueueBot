@@ -527,7 +527,7 @@ export class TournamentService {
     this.actions.set('pc', {
       ...poll,
       anyComponent: true,
-      councilOnly: true,
+      ownPanel: true,
       run: (context) => this.weekly.handleClose(context),
     });
     this.actions.set('pu', {
@@ -551,6 +551,8 @@ export class TournamentService {
       postDecisions: () => this.desk.requestCycle(),
       ratedQueueMatches: (playerId, atMost) => this.ports.ratedQueueMatches(playerId, atMost),
       mayDecide: (interaction) => isCouncilMember(this.councilChannel(), memberOf(this.guild, interaction)),
+      isAdmin: (interaction) =>
+        memberOf(this.guild, interaction)?.permissions.has(PermissionFlagsBits.Administrator) ?? false,
       locked: (work) => this.lock.runExclusive(work),
       detached: (start) => this.lock.detached(start),
       lookUpMember: (playerId) => lookUpMember(this.guild, playerId),
@@ -855,6 +857,11 @@ export class TournamentService {
     if (/^\s*p\d/.test(eventId)) return this.weekly.undoPanel(eventId.trim());
     const id = await this.councilTournament();
     return id ? this.desk.startUndo(userId, id, eventId) : 'This gamemode has had no tournament yet.';
+  }
+
+  /** /tournament_close_poll. The caller has checked who asks. */
+  askToClosePoll(): Promise<Panel> {
+    return this.weekly.askToClose();
   }
 
   private lounge(): VoiceChannel | null {

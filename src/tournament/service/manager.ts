@@ -516,6 +516,16 @@ export class TournamentManager {
         );
         return;
       }
+      case 'tournament_close_poll': {
+        if (!isAdmin) {
+          await answer('You need to be an administrator to use this command.');
+          return;
+        }
+        const panel = await service.askToClosePoll();
+        if (typeof panel === 'string') await answer(panel);
+        else await interaction.editReply({ ...panel, allowedMentions: { parse: [] } });
+        return;
+      }
       case 'tournament_start_now': {
         if (!isAdmin) {
           await answer('You need to be an administrator to use this command.');

@@ -26,6 +26,7 @@ import {
   pollMessage,
   pollOf,
   weeklyGamemodes,
+  closePoll,
 } from './weekly_helpers';
 import { nextMoment, pollTimes, weeklySetupOf } from '../../src/tournament/service/weekly';
 import { formatLocalDateTime } from '../../src/tournament/service/time';
@@ -91,7 +92,7 @@ it('N3 an undo of the early close is refused once the tournament exists, also wh
   await weekly();
   const judge = appoint(world, 'judge');
   await pickAll(world, players, 1);
-  await judge.click(pollConsole(world), 'Close the poll now');
+  await closePoll(world);
   const real = world.tournamentStore.saveGamemodeData.bind(world.tournamentStore);
   world.tournamentStore.saveGamemodeData = async (g, v, data) => {
     if ((data as any).poll?.state === 'decided') throw new Error('away');

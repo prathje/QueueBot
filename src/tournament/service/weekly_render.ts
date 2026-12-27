@@ -103,7 +103,7 @@ export const votedDm = (name: string, startAt: number, channelId: string): strin
   `🗳️ The time you picked won: **${inlineName(name, 100)}** starts ${discordTimeWithRelative(startAt)}, and you are ` +
   `signed up. Check-in opens shortly before the start. If you cannot play, press **Withdraw** in <#${channelId}>.`;
 
-/** The poll in the council channel: what it does, and the button to close it. */
+/** The poll in the council channel: how it stands. Closing it early is for administrators, see closePanel. */
 export function renderPollConsole(poll: Poll, mode: string, now: number): StatusPayload {
   const open = poll.state === 'open' && now < poll.closesAt;
   const embed = new EmbedBuilder()
@@ -111,7 +111,8 @@ export function renderPollConsole(poll: Poll, mode: string, now: number): Status
     .setDescription(
       open
         ? `Open until ${discordTimeWithRelative(poll.closesAt)}. ${plural(countVoters(poll), 'player')} voted, ` +
-            `${playersNeeded(poll)} are needed at one time.`
+            `${playersNeeded(poll)} are needed at one time. An administrator can close it early with ` +
+            '`/tournament_close_poll`.'
         : poll.state === 'open'
           ? `Closed. The time is decided ${discordTimeWithRelative(poll.decidesAt)}` +
             `${poll.waitingFor ? ', or when the current tournament is over' : ''}.`
@@ -125,14 +126,31 @@ export function renderPollConsole(poll: Poll, mode: string, now: number): Status
     embeds: [embed],
     components: [
       new ActionRowBuilder<ButtonBuilder>().addComponents(
-        new ButtonBuilder()
-          .setCustomId(buttonId(poll.id, 'pc'))
-          .setLabel('Close the poll now')
-          .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder().setCustomId(buttonId(poll.id, 'c_log')).setLabel('Log').setStyle(ButtonStyle.Secondary),
       ),
     ],
   };
 }
+
+/** /tournament_close_poll: what it does, to be confirmed by the administrator who asked. */
+export const closePanel = (poll: Poll, decidesAt: number) => ({
+  content: [
+    '**Confirm:** Close the weekly time poll now',
+    `• ${plural(countVoters(poll), 'player')} voted. Nobody can vote or change their picks any more; it would have closed ` +
+      `${discordTimeWithRelative(poll.closesAt)}.`,
+    `• The time is decided ${discordTimeWithRelative(decidesAt)}. With too few votes the poll opens again until its ` +
+      'regular end.',
+    '↩️ Until then it can be undone in the council channel.',
+  ].join('\n'),
+  components: [
+    new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(buttonId(poll.id, 'pc'))
+        .setLabel('Close the poll now')
+        .setStyle(ButtonStyle.Danger),
+    ),
+  ],
+});
 
 export const undoRow = (id: string, action: string, arg: string): ActionRowBuilder<ButtonBuilder> =>
   new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -147,6 +165,7 @@ export const POLL_TEXT = {
   closed: 'This poll is closed: votes cannot be changed any more.',
   notMember: 'Only members of this server can vote.',
   malformed: 'That is not one of the times of this poll.',
+  adminOnly: 'Only an administrator of the server can close the poll early. Nothing was changed.',
   notStored: '⚠️ Your vote may not have been saved (the storage failed). Please try again in a moment.',
   tooNew: (played: number, needed: number): string =>
     `⚠️ They do not count yet: you have ${played} of the ${needed} rated queue matches in this gamemode that a vote ` +

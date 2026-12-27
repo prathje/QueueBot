@@ -28,6 +28,7 @@ import { discordTime, discordTimeWithRelative } from './time';
 import { forEachBounded, withTimeout } from './timeout';
 import { countVoters, decidePoll, pollTimes, vote, weeklySetupOf, WeeklySettings } from './weekly';
 import {
+  closePanel,
   playersNeeded,
   POLL_TEXT,
   renderPoll,
@@ -77,6 +78,8 @@ export interface CycleHost {
   postDecisions(): void;
   /** Whether whoever clicked is in the council at this moment. */
   mayDecide(interaction: ButtonContext['interaction']): boolean;
+  /** Whether they are an administrator of the server at this moment. */
+  isAdmin(interaction: ButtonContext['interaction']): boolean;
   locked<T>(work: () => Promise<T>): Promise<T>;
   detached<T>(start: () => T): T;
   lookUpMember(playerId: string): Promise<GuildMember | 'gone' | 'unknown'>;
@@ -620,10 +623,21 @@ export class WeeklyCycle {
     };
   }
 
+  /** /tournament_close_poll. The caller has checked who asks; it is checked again when they confirm. */
+  async askToClose(): Promise<Panel> {
+    const { poll } = await this.read();
+    const now = this.host.now();
+    if (poll?.state !== 'open') return 'There is no weekly poll that is open.';
+    if (now >= poll.closesAt) return 'The poll is closed already.';
+    return closePanel(poll, now + EARLY_CLOSE_DELAY_MS);
+  }
+
+  /** Closes the poll early: only for administrators. The council decides nothing about when the players can vote. */
   async handleClose(context: ButtonContext): Promise<string> {
     const { interaction, tournamentId: pollId } = context;
     const by = interaction.user.id;
-    return this.council(interaction, pollId, (poll, now) => {
+    const refusal = (): string | null => (this.host.isAdmin(interaction) ? null : POLL_TEXT.adminOnly);
+    return this.council(pollId, refusal, (poll, now) => {
       const decidesAt = now + EARLY_CLOSE_DELAY_MS;
       if (now >= poll.closesAt) return 'The poll is closed already.';
       const action: PollAction = {
@@ -644,7 +658,8 @@ export class WeeklyCycle {
   async handleUndo(context: ButtonContext): Promise<string> {
     const { interaction, tournamentId: pollId, arg } = context;
     const by = interaction.user.id;
-    return this.council(interaction, pollId, (poll, now) => {
+    const refusal = (): string | null => (this.host.mayDecide(interaction) ? null : NOT_COUNCIL);
+    return this.council(pollId, refusal, (poll, now) => {
       const action = poll.actions.find((candidate) => candidate.id === arg);
       if (!action) return 'There is nothing to undo here.';
       if (action.undoneBy) return 'That was undone already.';
@@ -663,8 +678,8 @@ export class WeeklyCycle {
 
   /** Carries a decision about the poll out. Time and membership are those of the moment it is made, under the lock. */
   private async council(
-    interaction: ButtonContext['interaction'],
     pollId: string,
+    refusal: () => string | null,
     change: (poll: Poll, now: number) => string | { poll: Poll; answer: string },
   ): Promise<string> {
     const found: { outcome: ReturnType<typeof change> } = { outcome: POLL_TEXT.over };
@@ -675,8 +690,9 @@ export class WeeklyCycle {
       await this.mutate((data) => {
         found.outcome = POLL_TEXT.over;
         const { poll } = data;
-        if (!this.host.mayDecide(interaction)) {
-          found.outcome = NOT_COUNCIL;
+        const refused = refusal();
+        if (refused !== null) {
+          found.outcome = refused;
           return null;
         }
         if (poll?.id !== pollId) return null;

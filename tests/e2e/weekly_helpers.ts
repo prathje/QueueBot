@@ -62,3 +62,10 @@ export const advanceTo = async (world: World, at: number): Promise<void> => {
 export const passClose = (world: World): Promise<void> => advanceTo(world, pollOf(world).decidesAt + 2 * MINUTE);
 
 export const weeklyTexts = (world: World): string[] => weeklyChannel(world).history.map((message) => message.content);
+
+/** An administrator closes the poll early: the command, and the button that confirms it. */
+export async function closePoll(world: World, admin: ScriptedPlayer = world.admin()): Promise<InteractionResult> {
+  const panel = await admin.slash('tournament_close_poll', { in: councilChannel(world) });
+  if (!panel.message) throw new Error(`Nothing to confirm: ${panel.text}`);
+  return admin.click(panel.message, 'Close the poll now');
+}

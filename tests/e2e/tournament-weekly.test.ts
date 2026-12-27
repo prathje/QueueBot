@@ -32,6 +32,7 @@ import {
   WEEK,
   weeklyGamemodes,
   weeklyTexts,
+  closePoll,
 } from './weekly_helpers';
 
 let world: World;
@@ -218,14 +219,14 @@ describe('the lock', () => {
   });
 });
 
-describe('the council', () => {
-  it('closes the poll early; it is decided ten minutes later', async () => {
+describe('closing the poll early', () => {
+  it('is for an administrator; it is decided ten minutes later', async () => {
     await begin();
     const judge = appoint(world, 'judge');
     await pickAll(world, players, 1);
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     await world.advance(MESSAGE_UPDATE_MS);
-    expect(postWith(world, 'closed the weekly poll early').content).toContain(judge.mention);
+    expect(postWith(world, 'closed the weekly poll early').content).toContain(world.admin().mention);
     expect(pollMessage(world).components).toEqual([]);
     expect(active()).toEqual([]);
     await world.advance(11 * MINUTE);
@@ -239,21 +240,67 @@ describe('the council', () => {
     await begin();
     const [judge, deputy] = [appoint(world, 'judge'), appoint(world, 'deputy')];
     await pickAll(world, players, 1);
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     const post = postWith(world, 'closed the weekly poll early');
     const { customId } = post.button('Undo');
     expect((await deputy.click(post, 'Undo')).content).toMatch(/^Undone/);
     expect((await judge.sendClick(post, customId)).content).toMatch(/undone already/);
+    // The council took it back, and cannot close it.
     await world.advance(HOUR);
     expect(pollOf(world)).toMatchObject({ state: 'open', closesAt: POLL_CLOSE, decidesAt: POLL_CLOSE });
     await pick(world, players[0], 2);
-    expect(pollConsole(world).button('Close the poll now').disabled).toBe(false);
+    expect(pollConsole(world).button('Log').disabled).toBe(false);
+  });
+
+  it('is not for the council: no button, no command, and no forged click of an old console', async () => {
+    await begin();
+    const judge = appoint(world, 'judge');
+    await pickAll(world, players, 1);
+    expect(pollConsole(world).buttons.map(({ label }) => label)).not.toContain('Close the poll now');
+    expect(pollConsole(world).embed?.description).toContain('/tournament_close_poll');
+    const { id } = pollOf(world);
+    expect((await judge.sendClick(pollConsole(world), `t:${id}:pc`)).content).toMatch(/Only an administrator/);
+    expect((await players[0].sendClick(pollMessage(world), `t:${id}:pc`)).content).toMatch(/Only an administrator/);
+    // Not with the panel of an administrator either.
+    const panel = await world.admin().slash('tournament_close_poll', { in: councilChannel(world) });
+    await judge.sendClick(pollConsole(world), panel.message!.button('Close the poll now').customId);
+    expect((await judge.slash('tournament_close_poll', { in: councilChannel(world), force: true })).content).toMatch(
+      /administrator/,
+    );
+    expect(pollOf(world)).toMatchObject({ closesAt: POLL_CLOSE, actions: [] });
+  });
+
+  it('a close by a council member that is stored from before still counts, and is undone as ever', async () => {
+    await begin();
+    const [judge, deputy] = [appoint(world, 'judge'), appoint(world, 'deputy')];
+    await pickAll(world, players, 1);
+    const now = Date.now();
+    const stored = world.tournamentData.gamemodes.get('duel')!;
+    const data = JSON.parse(stored.data);
+    data.poll.actions = [
+      {
+        id: 'p1',
+        type: 'closed',
+        at: now,
+        by: judge.id,
+        before: { closesAt: data.poll.closesAt, decidesAt: data.poll.decidesAt },
+        decidesAt: now + 10 * MINUTE,
+      },
+    ];
+    Object.assign(data.poll, { closesAt: now, decidesAt: now + 10 * MINUTE });
+    stored.data = JSON.stringify(data);
+    await world.restartBot({ kill: true });
+    await world.advance(2 * TICK_MS);
+    const post = postWith(world, 'closed the weekly poll early');
+    expect(post.content).toContain(judge.mention);
+    expect((await deputy.click(post, 'Undo')).content).toMatch(/^Undone/);
+    expect(pollOf(world)).toMatchObject({ state: 'open', closesAt: POLL_CLOSE });
   });
 
   it('cannot take the week away: with too few votes the poll goes on to its regular end', async () => {
     await begin();
     const judge = appoint(world, 'judge');
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     await world.advance(12 * MINUTE);
     expect(pollOf(world)).toMatchObject({ state: 'open', closesAt: POLL_CLOSE });
     expect(postWith(world, 'Too few votes').content).toContain('open again');

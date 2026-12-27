@@ -31,6 +31,7 @@ import {
   pollOf,
   weeklyGamemodes,
   weeklyTexts,
+  closePoll,
 } from './weekly_helpers';
 
 let world: World;
@@ -45,7 +46,7 @@ describe('the council decisions about the poll', () => {
   it('are in /tournament_log and undone by /tournament_undo, before there was any tournament', async () => {
     await begin();
     const [judge, deputy] = [appoint(world, 'judge'), appoint(world, 'deputy')];
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     await world.advance(TICK_MS);
     const log = await deputy.slash('tournament_log', { in: councilChannel(world) });
     expect(log.content).toContain('`p1`');
@@ -59,6 +60,7 @@ describe('the council decisions about the poll', () => {
     expect(auditPosts(world).filter((post) => post.findButton('Undo'))).toEqual([]);
     const again = await judge.slash('tournament_undo', { in: councilChannel(world), options: { event: 'p1' } });
     expect(again.content).toContain('undone already');
+    expect((await judge.click(pollConsole(world), 'Log')).content).toContain('`p1`');
   });
 
   it('have a post, once, also when Discord refused it and the bot was restarted', async () => {
@@ -66,7 +68,7 @@ describe('the council decisions about the poll', () => {
     const judge = appoint(world, 'judge');
     const council = councilChannel(world);
     const allow = world.discord.refuse('channel.send', (target: { id?: string }) => target?.id === council.id);
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     await world.advance(TICK_MS);
     allow();
     await world.restartBot({ kill: true });
@@ -83,7 +85,7 @@ describe('the council decisions about the poll', () => {
     await advanceTo(world, POLL_CLOSE - 5 * MINUTE);
     const allow = world.discord.refuse('channel.send', (target: { id?: string }) => target?.id === council.id);
     const { id } = pollOf(world);
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     await world.advance(12 * MINUTE);
     expect(pollOf(world).id).not.toBe(id);
     allow();
@@ -95,7 +97,7 @@ describe('the council decisions about the poll', () => {
     await begin();
     const judge = appoint(world, 'judge');
     const [mallory] = world.players('mallory');
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     const options = { in: weeklyChannel(world), options: { event: 'p1' } };
     const undone = await mallory.slash('tournament_undo', options);
     expect(undone.message?.components ?? []).toEqual([]);

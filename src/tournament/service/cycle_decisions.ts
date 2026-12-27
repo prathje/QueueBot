@@ -121,8 +121,8 @@ function pollDecisions(poll: ClosedPoll, isOpen: boolean): CycleDecision[] {
           undoneBy.by === 'system'
             ? `🗳️ Too few votes to fix the time of the weekly early (${undoneBy.best ?? 0} of ${playersNeeded(poll)}): the ` +
               `poll is open again until ${until}.`
-            : `↩️ <@${undoneBy.by}> took back that <@${action.by}> closed the weekly poll early: it closes ${until}. To ` +
-              "close it early again, use the poll's message here.",
+            : `↩️ <@${undoneBy.by}> took back that <@${action.by}> closed the weekly poll early: it closes ${until}. An ` +
+              'administrator can close it early again with `/tournament_close_poll`.',
         undone: null,
         undoable: false,
         events: [],

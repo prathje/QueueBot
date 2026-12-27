@@ -78,6 +78,12 @@ export const tournamentCommands = [
     .addStringOption(gamemodeOption)
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
+  new SlashCommandBuilder()
+    .setName('tournament_close_poll')
+    .setDescription('Close the time poll of the weekly tournament early, after a confirm step (Admin only)')
+    .addStringOption(gamemodeOption)
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
   // Not restricted in Discord: the council (whoever sees the council channel) may use it too. The bot checks.
   new SlashCommandBuilder()
     .setName('tournament_info')

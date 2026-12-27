@@ -39,6 +39,7 @@ import {
   pollOf,
   weeklyGamemodes,
   weeklyTexts,
+  closePoll,
 } from './weekly_helpers';
 
 let world: World;
@@ -215,7 +216,7 @@ describe('D undo', () => {
     const judge = appoint(world, 'judge');
     const council = councilChannel(world);
     const allow = world.discord.refuse('channel.send', (target: { id?: string }) => target?.id === council.id);
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     allow();
     await world.advance(3 * MINUTE);
     expect(pollOf(world).closesAt).toBeLessThan(POLL_CLOSE);
@@ -328,7 +329,7 @@ describe('D poll', () => {
     world = await World.start({ gamemodes: weeklyGamemodes() });
     const judge = appoint(world, 'judge');
     await pickAll(world, world.players(...NAMES), 1);
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     await world.advance(12 * MINUTE);
     const first = pollOf(world).id;
     await world
@@ -549,7 +550,7 @@ describe('A attacks', () => {
     const pid = pollOf(world).id;
     await m.sendClick(pollMessage(world), `t:${pid}:pc`);
     expect(pollOf(world).actions).toEqual([]);
-    await judge.click(pollConsole(world), 'Close the poll now');
+    await closePoll(world);
     await m.sendClick(pollMessage(world), `t:${pid}:pu:p1`);
     expect(pollOf(world).actions[0].undoneBy).toBeUndefined();
   });
