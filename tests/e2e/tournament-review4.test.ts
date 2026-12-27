@@ -40,13 +40,14 @@ import {
   weeklyGamemodes,
   weeklyTexts,
   closePoll,
+  startWithOneVote,
 } from './weekly_helpers';
 
 let world: World;
 let players: ScriptedPlayer[];
 const NAMES = ['ann', 'bob', 'cat', 'dan', 'eve'];
 const begin = async (names = NAMES, options = {}): Promise<void> => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players(...names);
   await createTournament(world, { name: 'Test Cup', team_size: 1, ...options });
   await enrol(world, players);
@@ -212,7 +213,7 @@ describe('D undo', () => {
     expect((await stand(players[0])).content).toContain('You stand for the council');
   });
   it('D11 a poll closed early can be taken back when the audit post failed', async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes() });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes() });
     const judge = appoint(world, 'judge');
     const council = councilChannel(world);
     const allow = world.discord.refuse('channel.send', (target: { id?: string }) => target?.id === council.id);
@@ -277,7 +278,7 @@ describe('D crash between post and store', () => {
       match(data) ? new Promise(() => undefined) : real(g, v, data);
   };
   it('D16 one post about a skipped week', async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes() });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes() });
     await advanceTo(world, POLL_CLOSE - MINUTE);
     hang((d) => d.poll?.told?.channel === true);
     await world.advance(2 * MINUTE);
@@ -286,7 +287,7 @@ describe('D crash between post and store', () => {
     expect(weeklyTexts(world).filter((t) => t.includes('No Duel weekly this week'))).toHaveLength(1);
   });
   it('D17 one message with a live menu per poll', async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes() });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes() });
     await advanceTo(world, POLL_CLOSE - MINUTE);
     const first = pollOf(world).id;
     hang((d) => d.poll?.id !== first && d.poll?.messageId);
@@ -299,7 +300,7 @@ describe('D crash between post and store', () => {
 
 describe('D poll', () => {
   it('D18 a typo in the config at a restart does not throw the votes away', async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes() });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes() });
     await pickAll(world, world.players(...NAMES), 1);
     const before = pollOf(world).id;
     await world.killBot();
@@ -312,7 +313,7 @@ describe('D poll', () => {
   });
   // Product owner's decision: see `minRatedMatchesToVote` for what can be switched on against it.
   it('D19 five accounts that never come take the week from the four honest players', async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes() });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes() });
     const honest = world.players('ann', 'bob', 'cat', 'dan');
     await pickAll(world, world.players('m1', 'm2', 'm3', 'm4', 'm5'), 1);
     await pickAll(world, honest, 4);
@@ -326,7 +327,7 @@ describe('D poll', () => {
   // With the old votes the tournament that was just cancelled would be there again at the next close, unasked. Who
   // wants it back undoes the cancellation.
   it('D20 early close, decision, cancellation: the next poll starts without votes', async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes() });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes() });
     const judge = appoint(world, 'judge');
     await pickAll(world, world.players(...NAMES), 1);
     await closePoll(world);
@@ -345,7 +346,7 @@ describe('D poll', () => {
 
 describe('D election', () => {
   it('D21 accounts on the waitlist that check in and never play do not elect the council', async () => {
-    world = await World.start({
+    world = await startWithOneVote({
       gamemodes: weeklyGamemodes({ enabled: false }, { teamSize: 1, settings: { base: { maxTeams: 4 } } }),
     });
     players = world.players('ann', 'bob', 'cat', 'dan', 'mallory', 's1', 's2', 's3', 's4');
@@ -365,7 +366,7 @@ describe('D election', () => {
 
 describe('A attacks', () => {
   it('A1 a poll id with tournament actions, a tournament id with poll actions', async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes() });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes() });
     const [m] = world.players('mallory');
     const poll = pollOf(world);
     const before = JSON.stringify(pollOf(world));
@@ -379,13 +380,13 @@ describe('A attacks', () => {
     expect(JSON.stringify(pollOf(world))).toBe(before);
   });
   it('A2 a vote exactly at the close', async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes({ lockDelayMinutes: 30 }) });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes({ lockDelayMinutes: 30 }) });
     const [m] = world.players('mallory');
     await advanceTo(world, POLL_CLOSE);
     expect((await m.sendSelect(pollMessage(world), `t:${pollOf(world).id}:pv`, ['1'])).content).toMatch(/closed/);
   });
   it('A3 100 votes at once are one ballot each', async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes() });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes() });
     const [m] = world.players('mallory');
     const msg = pollMessage(world);
     await Promise.all(
@@ -395,7 +396,7 @@ describe('A attacks', () => {
     expect(Object.keys(Object.values(pollOf(world).votes)[0])).toHaveLength(1);
   });
   it('A4 a departed voter is not enrolled', async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes() });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes() });
     players = world.players(...NAMES);
     await pickAll(world, players, 1);
     players[0].leaveGuild();
@@ -422,7 +423,7 @@ describe('A attacks', () => {
     expect(dmTexts(t)).toHaveLength(1);
   });
   it('A7 an invitation does not get anybody past a full list', async () => {
-    world = await World.start({
+    world = await startWithOneVote({
       gamemodes: weeklyGamemodes({ enabled: false }, { teamSize: 2, settings: { base: { maxTeams: 4 } } }),
     });
     players = world.players('a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'w');
@@ -544,7 +545,7 @@ describe('A attacks', () => {
     expect(activeTournament(world).meta.election).toBeUndefined();
   });
   it('A18 a forged early close and undo by a player, also with the real action id', async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes() });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes() });
     const judge = appoint(world, 'judge');
     const [m] = world.players('mallory');
     const pid = pollOf(world).id;
@@ -587,7 +588,7 @@ describe('A attacks', () => {
     const slots = days.flatMap((weekday) =>
       ['17:00', '18:00', '19:00', '20:00', '21:00'].map((time) => ({ weekday, time })),
     );
-    world = await World.start({ gamemodes: weeklyGamemodes({ slots }) });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes({ slots }) });
     const [ann] = world.players('ann');
     expect((await pick(world, ann, ...slots.keys())).content.match(/<t:/g)!.length).toBe(26);
     await world.advance(MESSAGE_UPDATE_MS);

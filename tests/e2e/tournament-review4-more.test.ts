@@ -27,6 +27,7 @@ import {
   pollOf,
   weeklyGamemodes,
   closePoll,
+  startWithOneVote,
 } from './weekly_helpers';
 import { nextMoment, pollTimes, weeklySetupOf } from '../../src/tournament/service/weekly';
 import { formatLocalDateTime } from '../../src/tournament/service/time';
@@ -35,12 +36,12 @@ let world: World;
 let players: ScriptedPlayer[];
 afterEach(() => world?.dispose());
 const weekly = async (config = {}) => {
-  world = await World.start({ gamemodes: weeklyGamemodes(config) });
+  world = await startWithOneVote({ gamemodes: weeklyGamemodes(config) });
   players = world.players('ann', 'bob', 'cat', 'dan', 'eve');
 };
 
 it('N1 answers: D9, D10, D13', async () => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players(...Array.from({ length: 27 }, (_, n) => `p${n}`));
   await createTournament(world, { name: 'Test Cup', team_size: 1 });
   await enrol(world, players);

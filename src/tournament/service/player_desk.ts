@@ -252,8 +252,14 @@ export class PlayerDesk {
     if (refusal) return refusal;
     const settings = settingsOf(found.record);
     const known = this.host.knownMaps(settings.teamSize);
-    const { mapPoolSize } = runSettingsOf(settings);
-    return mapPanel(context.tournamentId, found.meta, context.interaction.user.id, known, mapPoolSize, notice);
+    return mapPanel(
+      context.tournamentId,
+      found.meta,
+      context.interaction.user.id,
+      known,
+      runSettingsOf(settings),
+      notice,
+    );
   }
 
   private async electionPanel(context: ButtonContext, notice: string | null, page: number): Promise<ButtonReply> {
@@ -263,9 +269,9 @@ export class PlayerDesk {
     if (refusal) return refusal;
     const { shown } = candidatePage(found.meta, page);
     const names = new Map(Object.entries(await this.host.lookUpNames(shown)));
-    const { councilSeats } = runSettingsOf(settingsOf(found.record));
+    const rules = runSettingsOf(settingsOf(found.record));
     const playerId = context.interaction.user.id;
-    return electionPanel(context.tournamentId, found.meta, playerId, councilSeats, notice, names, page);
+    return electionPanel(context.tournamentId, found.meta, playerId, rules, notice, names, page);
   }
 
   private async changeTeam(

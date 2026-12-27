@@ -67,7 +67,14 @@ import { openProposals, rankMaps } from './map_vote';
 import { MAX_START_AHEAD_MS } from './limits';
 import { holdOf, keptOutOf } from './queue_hold';
 import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
-import { hasSomethingLeft, RunSettings, runSettingsOf, standbyInUse } from './running';
+import {
+  hasSomethingLeft,
+  MAX_COUNCIL_MIN_VOTES,
+  MAX_MAP_POOL,
+  RunSettings,
+  runSettingsOf,
+  standbyInUse,
+} from './running';
 import {
   changeLines,
   electionViewOf,
@@ -1061,8 +1068,10 @@ const SETTING_FIELDS: readonly SettingField[] = [
   { key: 'premadeTeams', extra: true, choices: ON_OFF, baseOnly: true, untilStart: true },
   { key: 'mapVoting', extra: true, choices: ON_OFF, baseOnly: true, untilStart: true },
   { key: 'mapPoolSize', extra: true, choices: numbers(3, 5, 7, 9), baseOnly: true, untilStart: true },
+  { key: 'minVotedMaps', extra: true, range: [1, MAX_MAP_POOL], baseOnly: true, untilStart: true },
   { key: 'councilElection', extra: true, choices: ON_OFF, baseOnly: true, untilStart: true },
   { key: 'councilSeats', extra: true, choices: numbers(1, 2, 3, 4, 5), baseOnly: true, untilStart: true },
+  { key: 'councilMinVotes', extra: true, range: [1, MAX_COUNCIL_MIN_VOTES], baseOnly: true, untilStart: true },
 ];
 
 const TARGETS: Record<string, SettingsTarget> = {

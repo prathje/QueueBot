@@ -58,8 +58,10 @@ const SETTING_NAMES: Record<string, string> = {
   premadeTeams: 'premade teams',
   mapVoting: 'maps chosen by the players',
   mapPoolSize: 'maps in the chosen pool',
+  minVotedMaps: 'maps with votes needed for a chosen pool',
   councilElection: 'council election',
   councilSeats: 'seats in the election',
+  councilMinVotes: 'votes needed for a seat',
 };
 export const settingName = (key: string): string => SETTING_NAMES[key] ?? key;
 

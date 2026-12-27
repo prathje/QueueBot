@@ -1,7 +1,7 @@
 /** What the end-to-end tests of the weekly cycle share. */
 import type { CycleData, Poll } from '../../src/tournament/service/cycle_data';
 import type { GamemodeConfig, WeeklyConfig } from '../../src/types';
-import { EmulatedMessage, InteractionResult, ScriptedPlayer, TEST_GAMEMODES, World } from '../emulator';
+import { EmulatedMessage, InteractionResult, ScriptedPlayer, TEST_GAMEMODES, World, WorldOptions } from '../emulator';
 import { councilChannel, HOUR, MINUTE, weeklyChannel } from './tournament_helpers';
 
 /** The worlds start on Saturday 2026-01-10, 13:00 in Berlin: the first poll closes on the Monday after. */
@@ -68,4 +68,21 @@ export async function closePoll(world: World, admin: ScriptedPlayer = world.admi
   const panel = await admin.slash('tournament_close_poll', { in: councilChannel(world) });
   if (!panel.message) throw new Error(`Nothing to confirm: ${panel.text}`);
   return admin.click(panel.message, 'Close the poll now');
+}
+
+/** A world in which one vote is enough for a seat in the council: the tests that are not about the number of votes. */
+export function startWithOneVote({ gamemodes = TEST_GAMEMODES, ...options }: WorldOptions = {}): Promise<World> {
+  if (gamemodes === 'default') throw new Error('not for the production gamemodes');
+  return World.start({
+    ...options,
+    gamemodes: gamemodes.map((gamemode) => {
+      const { tournament } = gamemode;
+      const base = tournament?.settings?.base;
+      const extra = { councilMinVotes: 1, ...base?.extra };
+      return {
+        ...gamemode,
+        tournament: { ...tournament, settings: { ...tournament?.settings, base: { ...base, extra } } },
+      };
+    }),
+  });
 }

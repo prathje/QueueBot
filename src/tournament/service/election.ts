@@ -4,8 +4,9 @@
  * Signed-up players stand, and every signed-up player has one vote. It is counted when check-in closes, among those
  * who really play: candidates and voters have to have checked in and got a place in a team. An account that is only
  * signed up to vote, or checks in at the end of the waitlist, is therefore worth nothing unless somebody sits there
- * and plays with it. A candidate needs at least one vote of somebody else; where votes are equal, who stood first is
- * ahead.
+ * and plays with it. A candidate needs a minimum of votes (`councilMinVotes`, their own is one of them); where votes are
+ * equal, who stood first is ahead. When fewer candidates than seats have enough, the other seats stay empty; when nobody
+ * has, nothing changes about the council.
  *
  * The result keeps everybody who got enough votes, also who was taken out by the council, and who has a seat follows
  * from it each time it is asked (`seatedBy`). So a decision about a candidate has the same effect, and can be taken
@@ -102,14 +103,11 @@ export function standings(
   meta: ServiceMeta,
   counts: (playerId: string) => boolean = (playerId) => signedUp(meta, playerId),
   candidates: readonly string[] = candidatesOf(meta),
-): Array<{ playerId: string; votes: number; others: number }> {
+): Array<{ playerId: string; votes: number }> {
   const votes = Object.entries(electionOf(meta).votes).filter(([voter]) => counts(voter));
   return candidates
     .filter(counts)
-    .map((playerId) => {
-      const own = votes.filter(([, candidate]) => candidate === playerId);
-      return { playerId, votes: own.length, others: own.filter(([voter]) => voter !== playerId).length };
-    })
+    .map((playerId) => ({ playerId, votes: votes.filter(([, candidate]) => candidate === playerId).length }))
     .sort((a, b) => b.votes - a.votes); // stable: who stood first
 }
 
@@ -119,7 +117,7 @@ export function standings(
  */
 export function countElection(
   meta: ServiceMeta,
-  seats: number,
+  { seats, minVotes }: { seats: number; minVotes: number },
   admitted: ReadonlySet<string>,
   gone: ReadonlySet<string>,
   at: number,
@@ -129,9 +127,7 @@ export function countElection(
     signedUp(meta, playerId) && admitted.has(playerId) && !gone.has(playerId);
   // The council's decisions left aside: they are applied when it is asked who has a seat.
   const everybody = candidatesOf({ ...meta, election: { ...election, barred: [] } });
-  const ranking = standings(meta, plays, everybody)
-    .filter((candidate) => candidate.others > 0)
-    .map(({ playerId, votes }) => ({ playerId, votes }));
+  const ranking = standings(meta, plays, everybody).filter(({ votes }) => votes >= minVotes);
   const elected = seatedBy(idsOf(ranking), seats, new Set(election.barred));
   const winners = ranking.filter(({ playerId }) => elected.includes(playerId));
   return { ...election, result: { at, winners, candidates: candidatesOf(meta).length, ranking, seats } };

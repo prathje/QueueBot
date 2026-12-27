@@ -44,6 +44,7 @@ import {
   pollOf,
   weeklyGamemodes,
   weeklyTexts,
+  startWithOneVote,
 } from './weekly_helpers';
 
 let world: World;
@@ -57,7 +58,7 @@ const press = (player: ScriptedPlayer, action: string, values?: string[]) => {
   return values ? player.sendSelect(statusMessage(world), id, values) : player.sendClick(statusMessage(world), id);
 };
 const begin = async (count: number, options = {}): Promise<void> => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players(...Array.from({ length: count }, (_, n) => NAMES[n] ?? `p${n}`));
   await runTournament(world, players, { options: { team_size: 1, ...options } });
   await world.advance(MINUTE);
@@ -65,7 +66,7 @@ const begin = async (count: number, options = {}): Promise<void> => {
 const inCouncil = (player: ScriptedPlayer): boolean => player.canSee(councilChannel(world));
 /** ann is elected by bob. */
 const elected = async (options = {}, count = 5): Promise<void> => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players(...NAMES, 'fay', 'gus', 'hal', 'ivy').slice(0, count);
   await createTournament(world, { name: 'Test Cup', team_size: 1, ...options });
   await enrol(world, players);
@@ -172,7 +173,7 @@ describe('ratings', () => {
 
 describe('posts', () => {
   it('a second week without a tournament is told again, with the same words, also after a restart', async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes() });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes() });
     const told = (): number => weeklyTexts(world).filter((text) => text.includes('No Duel weekly this week')).length;
     await passClose(world);
     expect(told()).toBe(1);
@@ -224,7 +225,7 @@ describe('posts', () => {
 
 describe('seats', () => {
   it('the bot dies between giving access and noting it, and an administrator takes it away: it stays away', async () => {
-    world = await World.start();
+    world = await startWithOneVote();
     players = world.players(...NAMES);
     const real = world.tournamentStore.saveGamemodeData.bind(world.tournamentStore);
     world.tournamentStore.saveGamemodeData = async (gamemode, version, data) => {
@@ -282,7 +283,7 @@ describe('seats', () => {
 
 describe('the undo of a replacement', () => {
   it('who was removed gets nothing by it: not the place, not the match, and not by any button of theirs', async () => {
-    world = await World.start();
+    world = await startWithOneVote();
     players = world.players(...NAMES);
     const [ann, , , , eve] = players;
     await runTournament(world, players, { options: { team_size: 1 }, checkedIn: players.slice(0, 4) });
@@ -355,7 +356,7 @@ describe('seats and leaving', () => {
 
 describe('the count of matches fails', () => {
   const poll = async (weekly = {}): Promise<void> => {
-    world = await World.start({ gamemodes: weeklyGamemodes({ minRatedMatchesToVote: 1, ...weekly }) });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes({ minRatedMatchesToVote: 1, ...weekly }) });
     players = world.players(...NAMES);
     await pickAll(world, players.slice(0, 4), 1);
   };

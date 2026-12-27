@@ -32,6 +32,8 @@ import {
   pollOf,
   weeklyGamemodes,
   weeklyTexts,
+  startWithOneVote,
+  closePoll,
 } from './weekly_helpers';
 
 let world: World;
@@ -52,7 +54,7 @@ const facts = () =>
   ]);
 const inCouncil = (p: ScriptedPlayer) => p.canSee(councilChannel(world));
 const elected = async () => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players('ann', 'bob', 'cat', 'dan', 'eve');
   await createTournament(world, { name: 'Test Cup', team_size: 1, rated: false });
   await enrol(world, players);
@@ -127,18 +129,17 @@ it('A8 standing and voting with an old panel after the start changes no seat', a
 });
 
 const poll = async (weekly = {}) => {
-  world = await World.start({ gamemodes: weeklyGamemodes(weekly) });
+  world = await startWithOneVote({ gamemodes: weeklyGamemodes(weekly) });
 };
 
 it('A9-A11 poll: forged close and undo, votes after the early close, votes without matches', async () => {
   await poll({ minRatedMatchesToVote: 1 });
-  const judge = appoint(world, 'judge');
   const [m, ...rest] = world.players('mal', 'm2', 'm3', 'm4', 'm5');
   const id = pollOf(world).id;
   const customs = pollConsole(world).buttons.map((b) => b.customId);
   for (const c of [...customs, `t:${id}:pu:p1`, `t:${id}:c_log`]) await m.sendClick(pollMessage(world), c);
   expect(pollOf(world).actions).toEqual([]);
-  await judge.click(pollConsole(world), pollConsole(world).buttons[0].label);
+  await closePoll(world);
   await world.advance(MINUTE);
   expect(pollOf(world).actions).toHaveLength(1);
   const before = JSON.stringify(pollOf(world).votes);
@@ -153,7 +154,7 @@ it('A9-A11 poll: forged close and undo, votes after the early close, votes witho
 });
 
 it('A12 a dissolved team is not remade under its name in other letters', async () => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players('ann', 'bob', 'cat', 'dan');
   const judge = appoint(world, 'judge');
   await createTournament(world, { name: 'Test Cup', team_size: 2, rated: false });
@@ -184,7 +185,7 @@ describe('time', () => {
     expect(at! - wanted).toBeLessThanOrEqual(MINUTE);
   };
   it('T1 check-in and start are on time after days of quiet, with a restart shortly before', async () => {
-    world = await World.start();
+    world = await startWithOneVote();
     players = world.players('ann', 'bob', 'cat', 'dan');
     await createTournament(world, { name: 'Test Cup', team_size: 1 });
     await enrol(world, players);

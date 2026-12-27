@@ -17,16 +17,7 @@ import { inlineName, plainName } from '../format';
 import { buttonId } from './ids';
 import { candidatesOf, ElectionRefusal, electionOf, standings, voteOf } from './election';
 import { isActive } from './enrolment';
-import {
-  countingProposals,
-  mapMenus,
-  MapRefusal,
-  mapVoteOf,
-  mapVotesOf,
-  MAX_PROPOSALS,
-  MIN_POOL,
-  rankMaps,
-} from './map_vote';
+import { countingProposals, mapMenus, MapRefusal, mapVoteOf, mapVotesOf, MAX_PROPOSALS, rankMaps } from './map_vote';
 import type { ServiceMeta } from './meta';
 import {
   allTeams,
@@ -39,6 +30,8 @@ import {
   TeamRefusal,
   teamOfPlayer,
 } from './teams';
+import { plural } from './render';
+import type { RunSettings } from './running';
 import type { PanelRow } from './service';
 
 const mention = (playerId: string): string => `<@${playerId}>`;
@@ -194,7 +187,7 @@ export function mapPanel(
   meta: ServiceMeta,
   playerId: string,
   known: readonly string[],
-  size: number,
+  { mapPoolSize, minVotedMaps }: Pick<RunSettings, 'mapPoolSize' | 'minVotedMaps'>,
   notice: string | null,
 ): PlayerPanel {
   const ranked = rankMaps(meta);
@@ -207,8 +200,8 @@ export function mapPanel(
   return panel(
     notice,
     [
-      `**Maps** — the ${size} with the most votes are played. With fewer than ${Math.min(size, MIN_POOL)} it is the ` +
-        'usual pool.',
+      `**Maps** — the ${mapPoolSize} with the most votes are played. With fewer than ` +
+        `${Math.min(mapPoolSize, minVotedMaps)} it is the usual pool.`,
       ...ranked.map((map) => tally(map.votes, `${inlineName(map.map, 60)}${own.includes(map.map) ? ' ✅' : ''}`)),
       ...(ranked.length === 0 ? ['*Nobody has proposed a map yet.*'] : []),
       enrolled
@@ -272,7 +265,7 @@ export function electionPanel(
   id: string,
   meta: ServiceMeta,
   playerId: string,
-  seats: number,
+  { councilSeats: seats, councilMinVotes }: Pick<RunSettings, 'councilSeats' | 'councilMinVotes'>,
   notice: string | null,
   names: ReadonlyMap<string, string>,
   wantedPage = 0,
@@ -288,7 +281,8 @@ export function electionPanel(
     [
       `**Council election** — ${seats === 1 ? 'one seat' : `${seats} seats`}. The council settles disputes and can ` +
         'change results. The votes are counted when check-in closes; **only who has checked in counts**, voters and ' +
-        'candidates. A candidate needs a vote of somebody else.',
+        `candidates. A candidate needs at least ${plural(councilMinVotes, 'vote')} for a seat; a seat nobody has enough ` +
+        'votes for stays empty.',
       ...list
         .slice(0, CANDIDATES_SHOWN)
         .map((entry) =>

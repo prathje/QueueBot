@@ -23,8 +23,6 @@ export interface MapVote {
   votes: Record<string, string[]>;
 }
 
-/** A pool of fewer maps is not worth a ban or a vote: the pool of the queue is played then. */
-export const MIN_POOL = 3;
 /** So many proposals that count can be made, see `countingProposals`. */
 export const MAX_PROPOSALS = 25;
 
@@ -125,15 +123,18 @@ export const mapMenus = (meta: ServiceMeta): Array<{ from: number; maps: string[
   return menus;
 };
 
-/** The pool the players chose, null when the pool of the queue is played. */
+/**
+ * The pool the players chose, null when the pool of the queue is played: a pool of fewer than `minimum` maps
+ * (`minVotedMaps`) is not worth a ban or a vote.
+ */
 export function chosenMaps(
   meta: ServiceMeta,
-  size: number,
+  { size, minimum }: { size: number; minimum: number },
   known: readonly string[],
   gone: ReadonlySet<string>,
 ): string[] | null {
   const ranked = rankMaps(meta, gone).filter((proposal) => proposal.votes > 0 && known.includes(proposal.map));
-  return ranked.length < Math.min(size, MIN_POOL) ? null : ranked.slice(0, size).map((proposal) => proposal.map);
+  return ranked.length < Math.min(size, minimum) ? null : ranked.slice(0, size).map((proposal) => proposal.map);
 }
 
 /** Null: there is no such proposal, or it is in that state already. */

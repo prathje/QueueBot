@@ -23,13 +23,14 @@ import {
   weeklyChannel,
   withdraw,
 } from './tournament_helpers';
+import { startWithOneVote } from './weekly_helpers';
 
 let world: World;
 let players: ScriptedPlayer[];
 
 const NAMES = ['ann', 'bob', 'cat', 'dan', 'eve'];
-const begin = async (names = NAMES, options = {}): Promise<void> => {
-  world = await World.start();
+const begin = async (names = NAMES, options = {}, rules?: 'as they are'): Promise<void> => {
+  world = await (rules ? World.start() : startWithOneVote());
   players = world.players(...names);
   await createTournament(world, { name: 'Test Cup', team_size: 1, ...options });
   await enrol(world, players);
@@ -191,6 +192,32 @@ describe('the maps', () => {
   });
 });
 
+describe('the maps needed for a chosen pool', () => {
+  it('are three; the council changes that until the start, and it is undone by another member', async () => {
+    await begin(NAMES);
+    const [judge, deputy] = [appoint(world, 'judge'), appoint(world, 'deputy')];
+    const [ann, bob] = players;
+    await propose(ann, 'ctf_one');
+    await propose(bob, 'dm_two');
+    expect((await openMaps(ann)).content).toContain('With fewer than 3 it is the usual pool');
+    await decide(world, judge, 'Settings', ['base', 'minVotedMaps', '=2']);
+    expect((await openMaps(ann)).content).toContain('With fewer than 2 it is the usual pool');
+    await undo(world, deputy, postWith(world, 'maps with votes needed for a chosen pool: 2'));
+    expect((await openMaps(ann)).content).toContain('With fewer than 3 it is the usual pool');
+    await decide(world, judge, 'Settings', ['base', 'minVotedMaps', '=2']);
+    await start();
+    expect(pool()).toEqual(['ctf_one', 'dm_two']);
+  });
+
+  it('without a change two maps are not enough', async () => {
+    await begin(NAMES);
+    await propose(players[0], 'ctf_one');
+    await propose(players[1], 'dm_two');
+    await start();
+    expect(pool()).toBeUndefined();
+  });
+});
+
 describe('the council election', () => {
   it('gives the winners the council channel at the start, and says who they are', async () => {
     await begin();
@@ -218,6 +245,74 @@ describe('the council election', () => {
     await decide(world, dan, 'Pause');
     await undo(world, ann, postWith(world, /paused/i));
     expect(world.logs.error).toEqual([]);
+  });
+
+  describe('the votes needed for a seat', () => {
+    const NINE = [...NAMES, 'fay', 'gus', 'hal', 'ida'];
+
+    it('are three, their own included: who has fewer gets none, and the seat stays empty', async () => {
+      await begin(NINE, {}, 'as they are');
+      const [ann, bob, cat, dan, eve, fay] = players;
+      for (const candidate of [ann, bob]) await stand(candidate);
+      for (const voter of [ann, cat, dan]) await elect(voter, ann);
+      for (const voter of [bob, eve]) await elect(voter, bob);
+      expect((await openElection(fay)).content).toContain('at least 3 votes');
+      await world.advance(MESSAGE_UPDATE_MS);
+      expect(JSON.stringify(statusMessage(world).embed)).toContain('3 seats, 3 votes needed');
+      await start();
+      expect(winners()).toEqual([ann.id]);
+      expect(players.filter(inCouncil)).toEqual([ann]);
+      // Nobody moves up without enough votes.
+      const judge = appoint(world, 'judge');
+      await decide(world, judge, 'Maps & election', ['ann']);
+      await world.advance(TICK_MS);
+      expect(players.filter(inCouncil)).toEqual([]);
+    });
+
+    it('when nobody has enough, the seats of the last election go on; one who has enough replaces them all', async () => {
+      await begin(NINE, {}, 'as they are');
+      const [ann, bob, cat, dan] = players;
+      for (const candidate of [ann, bob]) await stand(candidate);
+      for (const voter of players.slice(0, 3)) await elect(voter, ann);
+      for (const voter of players.slice(3, 6)) await elect(voter, bob);
+      await start();
+      await playToEnd(world);
+      expect(players.filter(inCouncil)).toEqual([ann, bob]);
+
+      await createTournament(world, { name: 'Next Cup', team_size: 1, start: '2026-01-24 19:30' });
+      await enrol(world, players);
+      await stand(cat);
+      for (const voter of [cat, dan]) await elect(voter, cat);
+      await start();
+      expect(startedPost()).toBeDefined();
+      expect(winners()).toEqual([]);
+      expect(players.filter(inCouncil)).toEqual([ann, bob]);
+      await playToEnd(world);
+
+      await createTournament(world, { name: 'Third Cup', team_size: 1, start: '2026-01-31 19:30' });
+      await enrol(world, players);
+      await stand(cat);
+      for (const voter of [bob, cat, dan]) await elect(voter, cat);
+      await start();
+      expect(players.filter(inCouncil)).toEqual([cat]);
+    });
+
+    it('are changed by the council until the votes are counted, and changed back by another member', async () => {
+      await begin(NINE, {}, 'as they are');
+      const [judge, deputy] = [appoint(world, 'judge'), appoint(world, 'deputy')];
+      const [ann, bob, cat] = players;
+      await stand(ann);
+      for (const voter of [bob, cat]) await elect(voter, ann);
+      await decide(world, judge, 'Settings', ['base', 'councilMinVotes', '=2']);
+      expect((await openElection(bob)).content).toContain('at least 2 votes');
+      await undo(world, deputy, postWith(world, 'votes needed for a seat: 2'));
+      expect((await openElection(bob)).content).toContain('at least 3 votes');
+      await decide(world, judge, 'Settings', ['base', 'councilMinVotes', '=2']);
+      await start();
+      expect(winners()).toEqual([ann.id]);
+      await expect(decide(world, judge, 'Settings', ['base', 'councilMinVotes', '=1'])).rejects.toThrow();
+      expect(winners()).toEqual([ann.id]);
+    });
   });
 
   it('replaces the elected ones next time, but never who an administrator let in', async () => {
@@ -325,14 +420,14 @@ describe('the council election', () => {
     });
 
     it('sock puppets that do not play, and a vote for oneself, win nothing', async () => {
-      await begin([...NAMES, 'mallory', 's1', 's2', 's3']);
-      const [ann, bob] = players;
+      await begin([...NAMES, 'mallory', 's1', 's2', 's3'], {}, 'as they are');
+      const [ann, bob, cat, dan] = players;
       const [mallory, ...socks] = players.slice(5);
       await stand(mallory);
       await elect(mallory, mallory);
       for (const sock of socks) await elect(sock, mallory);
       await stand(ann);
-      await elect(bob, ann);
+      for (const voter of [bob, cat, dan]) await elect(voter, ann);
       await start(players.slice(0, 6));
       expect(winners()).toEqual([ann.id]);
       expect(inCouncil(mallory)).toBe(false);
@@ -420,7 +515,7 @@ describe('the council election', () => {
 });
 
 it('the status message stays within the limits of Discord with everything on it', async () => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players(...Array.from({ length: 60 }, (_, n) => `player-with-a-long-name-${n}`));
   await createTournament(world, { name: 'Test Cup', team_size: 2 });
   await enrol(world, players);
@@ -448,7 +543,7 @@ it('the status message stays within the limits of Discord with everything on it'
 });
 
 it('proposals of players who withdrew (and took their vote back) leave room for others', async () => {
-  world = await World.start();
+  world = await startWithOneVote();
   const maps = Array.from({ length: 30 }, (_, n) => `map_${n}`);
   const meta = {
     enrolments: Object.fromEntries(

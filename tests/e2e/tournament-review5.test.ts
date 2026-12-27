@@ -35,7 +35,7 @@ import {
   liveMatchOf,
   playMatch,
 } from './tournament_helpers';
-import { cycle } from './weekly_helpers';
+import { cycle, startWithOneVote } from './weekly_helpers';
 import { withSeatAction, holdersOf } from '../../src/tournament/service/seat_record';
 
 let world: World;
@@ -61,7 +61,7 @@ const cup = async (votes: Array<[number, number]>, options = {}): Promise<void> 
 };
 const NEXT = { name: 'Next Cup', start: '2026-01-24 19:30' };
 const elected = async (): Promise<void> => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players(...NAMES);
   await cup([[1, 0]]);
   await start();
@@ -71,7 +71,7 @@ const flip = (w: string) => (w === 'A' ? 'B' : 'A');
 afterEach(() => world?.dispose());
 
 it('R1 the last corrected ranking in the channel is the true one: corrected, restart, corrected, undone', async () => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players(...NAMES.slice(0, 4));
   const judge = appoint(world, 'judge');
   await cup([], { rated: false });
@@ -120,7 +120,7 @@ it('R1 the last corrected ranking in the channel is the true one: corrected, res
 });
 
 it('R2 undoing "bring in as standby" does not bring a banned player back into the team', async () => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players(...NAMES);
   const judge = appoint(world, 'judge');
   await createTournament(world, { name: 'Test Cup', team_size: 1, rated: false });
@@ -141,7 +141,7 @@ it('R2 undoing "bring in as standby" does not bring a banned player back into th
 });
 
 it('R3 a mate who leaves does not cost an elected player the council seat', async () => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players('ann', 'bob', 'cat', 'dan', 'eve', 'fay', 'gus', 'hal');
   await cup([[1, 0]], { team_size: 2, rated: false });
   await start();
@@ -329,7 +329,7 @@ it('R7b the same, the store fails to load that tournament once in the first tick
 });
 
 it('R8 nobody is offered as standby who cannot be brought in (player of a withdrawn team)', async () => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players(...NAMES);
   const judge = appoint(world, 'judge');
   await createTournament(world, { name: 'Test Cup', team_size: 1, rated: false });
@@ -358,7 +358,7 @@ it('R9 the audit log cannot be read for a while: access stays, then goes; a hand
 });
 
 it('R10 a result the database refused, then a crash: the game is rated in the end', async () => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players(...NAMES.slice(0, 4));
   await cup([]);
   await start();

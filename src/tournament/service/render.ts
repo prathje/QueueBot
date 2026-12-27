@@ -395,7 +395,8 @@ export function renderStatus(
 /** What the players decide themselves: the teams they made. Each list has a budget, so that the embed stays small. */
 function communityFields(record: TournamentRecord, meta: ServiceMeta): Array<{ name: string; value: string }> {
   const settings = settingsOf(record);
-  const { premadeTeams, mapVoting, mapPoolSize, councilElection, councilSeats } = runSettingsOf(settings);
+  const { premadeTeams, mapVoting, mapPoolSize, councilElection, councilSeats, councilMinVotes } =
+    runSettingsOf(settings);
   const fields: Array<{ name: string; value: string }> = [];
   const teams = premadeTeams && settings.teamSize > 1 ? teamLines(meta, settings.teamSize) : [];
   if (teams.length > 0) fields.push({ name: `Premade teams (${teams.length})`, value: clipLines(teams, 'team', 700) });
@@ -407,7 +408,7 @@ function communityFields(record: TournamentRecord, meta: ServiceMeta): Array<{ n
   if (councilElection) {
     const lines = standings(meta).map(({ playerId, votes }) => `\`${String(votes).padStart(2)}\` ${mention(playerId)}`);
     fields.push({
-      name: `Council election (${plural(councilSeats, 'seat')}${electionOf(meta).closed ? ', closed' : ''})`,
+      name: `Council election (${plural(councilSeats, 'seat')}, ${plural(councilMinVotes, 'vote')} needed${electionOf(meta).closed ? ', closed' : ''})`,
       value:
         lines.length > 0
           ? clipLines(lines, 'candidate', 500)

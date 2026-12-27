@@ -2364,13 +2364,23 @@ export class TournamentService {
     const admitted = new Set(state.teams.flatMap((team) => team.players));
     const started = await this.mutate(record.id, (current) => {
       if (current.phase !== 'checkin') return null;
-      const mapPool = run.mapVoting ? chosenMaps(current, run.mapPoolSize, known, goneVoters) : null;
+      const mapPool = run.mapVoting
+        ? chosenMaps(current, { size: run.mapPoolSize, minimum: run.minVotedMaps }, known, goneVoters)
+        : null;
       return {
         ...current,
         phase: 'running',
         run: { startedAt: now, names, announced: {}, ...(mapPool ? { mapPool } : {}) },
         ...(run.councilElection
-          ? { election: countElection(current, run.councilSeats, admitted, goneVoters, now) }
+          ? {
+              election: countElection(
+                current,
+                { seats: run.councilSeats, minVotes: run.councilMinVotes },
+                admitted,
+                goneVoters,
+                now,
+              ),
+            }
           : {}),
       };
     });

@@ -47,6 +47,7 @@ import {
   pollOf,
   weeklyGamemodes,
   closePoll,
+  startWithOneVote,
 } from './weekly_helpers';
 
 let world: World;
@@ -69,7 +70,7 @@ function holdLock(): () => Promise<void> {
 describe('closing the poll early', () => {
   const CLOSED = 'closed the weekly poll early';
   beforeEach(async () => {
-    world = await World.start({ gamemodes: weeklyGamemodes() });
+    world = await startWithOneVote({ gamemodes: weeklyGamemodes() });
     players = world.players('ann', 'bob', 'cat', 'dan');
     judge = appoint(world, 'judge');
     deputy = appoint(world, 'deputy');
@@ -161,7 +162,7 @@ describe('teams, maps and the election', () => {
     };
   };
   const signUp = async (teamSize: number): Promise<void> => {
-    world = await World.start();
+    world = await startWithOneVote();
     players = world.players('ann', 'bob', 'cat', 'dan', 'eve', 'fay');
     judge = appoint(world, 'judge');
     deputy = appoint(world, 'deputy');
@@ -250,7 +251,7 @@ describe('teams, maps and the election', () => {
 describe('standby players brought in, and players who make trouble', () => {
   let banned: ScriptedPlayer;
   const run = async (): Promise<void> => {
-    world = await World.start();
+    world = await startWithOneVote();
     players = world.players(...Array.from({ length: 9 }, (_, index) => `p${index + 1}`));
     judge = appoint(world, 'judge');
     deputy = appoint(world, 'deputy');

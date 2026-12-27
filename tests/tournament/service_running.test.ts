@@ -48,8 +48,10 @@ describe('run settings', () => {
       premadeTeams: true,
       mapVoting: true,
       mapPoolSize: 5,
+      minVotedMaps: 3,
       councilElection: true,
       councilSeats: 3,
+      councilMinVotes: 3,
     });
     expect(runSettingsOf({ extra: {} })).toEqual(DEFAULT_RUN_SETTINGS);
     expect(runSettingsOf({ extra: undefined as any })).toEqual(DEFAULT_RUN_SETTINGS);

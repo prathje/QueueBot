@@ -40,9 +40,13 @@ export interface RunSettings {
   mapVoting: boolean;
   /** So many of the maps with the most votes are played. */
   mapPoolSize: number;
+  /** With fewer maps that have votes the pool of the queue is played. */
+  minVotedMaps: number;
   /** The players elect members of the council. */
   councilElection: boolean;
   councilSeats: number;
+  /** A candidate needs this many votes for a seat. */
+  councilMinVotes: number;
 }
 
 export const DEFAULT_RUN_SETTINGS: Readonly<RunSettings> = Object.freeze({
@@ -55,12 +59,15 @@ export const DEFAULT_RUN_SETTINGS: Readonly<RunSettings> = Object.freeze({
   premadeTeams: true,
   mapVoting: true,
   mapPoolSize: 5,
+  minVotedMaps: 3,
   councilElection: true,
   councilSeats: 3,
+  councilMinVotes: 3,
 });
 
 export const MAX_MAP_POOL = 15;
 export const MAX_COUNCIL_SEATS = 9;
+export const MAX_COUNCIL_MIN_VOTES = 50;
 
 /** The most minutes a setting can ask for: a day. */
 const MAX_MINUTES = 24 * 60;
@@ -82,7 +89,7 @@ export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunS
     const value = extra[key];
     return typeof value === 'boolean' ? value : DEFAULT_RUN_SETTINGS[key];
   };
-  const count = (key: 'mapPoolSize' | 'councilSeats', most: number): number => {
+  const count = (key: 'mapPoolSize' | 'minVotedMaps' | 'councilSeats' | 'councilMinVotes', most: number): number => {
     const value = extra[key];
     return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= most
       ? value
@@ -101,8 +108,10 @@ export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunS
     premadeTeams: flag('premadeTeams'),
     mapVoting: flag('mapVoting'),
     mapPoolSize: count('mapPoolSize', MAX_MAP_POOL),
+    minVotedMaps: count('minVotedMaps', MAX_MAP_POOL),
     councilElection: flag('councilElection'),
     councilSeats: count('councilSeats', MAX_COUNCIL_SEATS),
+    councilMinVotes: count('councilMinVotes', MAX_COUNCIL_MIN_VOTES),
   };
 }
 

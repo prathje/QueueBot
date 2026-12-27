@@ -22,7 +22,7 @@ import {
   TICK_MS,
   weeklyChannel,
 } from './tournament_helpers';
-import { cycle } from './weekly_helpers';
+import { cycle, startWithOneVote } from './weekly_helpers';
 
 let world: World;
 let players: ScriptedPlayer[];
@@ -52,7 +52,7 @@ const nextCup = (votes: Array<[number, number]>): Promise<void> =>
   cup(votes, { name: 'Next Cup', start: '2026-01-24 19:30' });
 /** ann is elected (by bob); cat and dan as given. */
 const elected = async (...more: Array<[number, number]>): Promise<void> => {
-  world = await World.start();
+  world = await startWithOneVote();
   players = world.players(...NAMES);
   await cup([[1, 0], ...more]);
   expect(inCouncil(players[0])).toBe(true);
@@ -112,7 +112,7 @@ describe('when the tournament is over', () => {
   });
 
   it('the next in the election moves up when a seat is taken away, and out again when it is given back', async () => {
-    world = await World.start();
+    world = await startWithOneVote();
     players = world.players(...NAMES, 'fay', 'gus', 'hal');
     // Three seats: ann, bob, cat; dan is fourth.
     await cup([
@@ -246,7 +246,7 @@ describe('administrators', () => {
 
 describe('failures', () => {
   it('a crash right after the access was given: the bot knows it as its own and takes it back', async () => {
-    world = await World.start();
+    world = await startWithOneVote();
     players = world.players(...NAMES);
     const real = world.tournamentStore.saveGamemodeData.bind(world.tournamentStore);
     // The bot dies before it can note that the access is given.
@@ -304,7 +304,7 @@ describe('failures', () => {
   });
 
   it('posts whose ids were lost in a crash are found again, not made twice, at every stage', async () => {
-    world = await World.start();
+    world = await startWithOneVote();
     players = world.players(...NAMES);
     const judge = appoint(world, 'judge');
     /** The bot dies after everything is posted; of what it wrote down since then nothing is left. */
@@ -410,7 +410,7 @@ describe('attacks', () => {
   });
 
   it('made-up pages and candidates neither break a panel nor count', async () => {
-    world = await World.start();
+    world = await startWithOneVote();
     players = world.players(...NAMES);
     await createTournament(world, { name: 'Test Cup', team_size: 1 });
     await enrol(world, players);
@@ -431,7 +431,7 @@ describe('attacks', () => {
   });
 
   it('a removed council member who is elected by socks on the waitlist gets no seat', async () => {
-    world = await World.start();
+    world = await startWithOneVote();
     players = world.players(...NAMES, 's1', 's2', 's3', 's4');
     await createTournament(world, { name: 'Test Cup', team_size: 1 });
     await enrol(world, players);
