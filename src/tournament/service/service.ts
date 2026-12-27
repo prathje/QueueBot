@@ -2452,10 +2452,11 @@ export class TournamentService {
       const view = run && electionViewOf(id, active.meta, run.state);
       if (view) views.push(view);
     }
+    let missed = false;
     if (this.electionsStale) {
       const recent = (await this.store.listRecent(this.gamemode.id, ELECTIONS_BACK)).map((record) => record.id);
       for (const id of new Set([...recent, ...(known ? [known.tournamentId] : [])])) {
-        const loaded = id === active?.record.id ? null : await this.loadQuietly(id);
+        const loaded = id === active?.record.id ? null : await this.loadQuietly(id, () => (missed = true));
         if (!loaded?.meta.election?.result) continue;
         const run = await loadLog(this.store, id);
         const view = run && electionViewOf(id, loaded.meta, run.state);
@@ -2468,7 +2469,8 @@ export class TournamentService {
         withElection(data, view, channel.id, (playerId) => looksOurs(channel, playerId)),
       );
     }
-    this.electionsStale = false;
+    // What could not be read is read with the next tick.
+    this.electionsStale = missed;
     await this.seatAccess.sync({
       channel,
       botId,
@@ -2797,13 +2799,17 @@ export class TournamentService {
     return snapshot;
   }
 
-  /** What the store has of a tournament; null when it has nothing or cannot be read (which is only logged). */
-  private async loadQuietly(tournamentId: string): Promise<TournamentSnapshot | null> {
+  /**
+   * What the store has of a tournament; null when it has nothing or cannot be read (which is only logged). `onFailure`:
+   * the store failed, so it is worth asking again. Data of a newer bot stays unreadable.
+   */
+  private async loadQuietly(tournamentId: string, onFailure?: () => void): Promise<TournamentSnapshot | null> {
     try {
       const loaded = await this.store.load(tournamentId);
       return loaded ? { record: loaded.record, meta: parseMeta(loaded.record.meta) } : null;
     } catch (error) {
       console.error(`Could not read tournament ${tournamentId}:`, error);
+      if (!(error instanceof MetaVersionError)) onFailure?.();
       return null;
     }
   }
@@ -2928,23 +2934,30 @@ export class TournamentService {
   private async followUp(): Promise<void> {
     if (!this.followUpsLeft) return;
     const { followUps } = await this.weekly.mutate(() => null);
+    // One that keeps failing does not keep the others from theirs.
+    const steps = new Steps(`Follow-ups of ${this.gamemode.id}`);
     for (const [id, { events }] of Object.entries(followUps ?? {})) {
-      const loaded = await loadLog(this.store, id);
-      const { record, state } = loaded ?? {};
-      // An active one goes on (or is finished) by its own steps.
-      if (record && state && record.status !== 'active' && state.events.length !== events) {
-        await this.runner.correctResults(id, state);
-        if (getPhase(state) === 'completed') {
-          await this.postCorrectedRanking({ record, meta: parseMeta(record.meta) }, state);
-        }
-        if (!this.desk.hasPosted(id, state.events.length)) {
-          this.desk.request(id);
-          continue;
-        }
-      }
-      await this.weekly.mutate((data) => withFollowUp(data, id, null));
+      await steps.run(id, () => this.followUpOn(id, events));
     }
     this.followUpsLeft = Object.keys((await this.weekly.mutate(() => null)).followUps ?? {}).length > 0;
+    steps.throwFailure();
+  }
+
+  private async followUpOn(id: string, events: number): Promise<void> {
+    const loaded = await loadLog(this.store, id);
+    const { record, state } = loaded ?? {};
+    // An active one goes on (or is finished) by its own steps.
+    if (record && state && record.status !== 'active' && state.events.length !== events) {
+      await this.runner.correctResults(id, state);
+      if (getPhase(state) === 'completed') {
+        await this.postCorrectedRanking({ record, meta: parseMeta(record.meta) }, state);
+      }
+      if (!this.desk.hasPosted(id, state.events.length)) {
+        this.desk.request(id);
+        return;
+      }
+    }
+    await this.weekly.mutate((data) => withFollowUp(data, id, null));
   }
 
   private async postCorrectedRanking(snapshot: TournamentSnapshot, state: TournamentState): Promise<void> {
@@ -2961,7 +2974,7 @@ export class TournamentService {
           const channel = channels[where];
           const [line] = content.split('\n');
           // The newest one is what everybody reads: if it says the same, it is there.
-          const newest = channel && (await this.own.find(channel, (post) => post.content.split('\n')[0] === line));
+          const newest = channel && (await this.own.newest(channel, (post) => post.content.split('\n')[0] === line));
           const message =
             newest?.content === content ? newest : await channel?.send({ content, allowedMentions: { parse: [] } });
           this.postedIds.set(key, message?.id ?? null);
@@ -3039,7 +3052,7 @@ export class TournamentService {
           else if (wasCancelled || getPhase(preview.state) !== 'completed') {
             throw new RefusedError(
               `The tournament would have to go on, but **${inlineName(other.name, 100)}** is active in this gamemode. ` +
-                'Two tournaments cannot run at the same time.',
+                'Two tournaments cannot run at the same time: this can be done when that one is over.',
             );
           }
         }

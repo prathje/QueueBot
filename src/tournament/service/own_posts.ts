@@ -3,7 +3,7 @@
  * dies in between knows nothing of it. Whoever is about to post something that must be there once asks here first.
  *
  * What this process posts itself is remembered by whoever posts it. So one look per channel is enough: at what was
- * there before the first post that is asked for.
+ * there before the first post that is asked for. Where the newest post counts, whoever made it, `newest` looks again.
  */
 import type { Message, TextChannel } from 'discord.js';
 import { isGone } from './status_message';
@@ -46,13 +46,26 @@ export class OwnPosts {
     return null;
   }
 
+  /** Like `find`, as the channel is now: with what this process has posted itself. */
+  async newest(channel: TextChannel, is: (message: Message) => boolean): Promise<Message | null> {
+    return (await this.read(channel)).find(is) ?? null;
+  }
+
   private async look(channel: TextChannel): Promise<Message[]> {
+    const own = await this.read(channel);
+    this.before.set(channel.id, own);
+    return own;
+  }
+
+  /** The newest first. */
+  private async read(channel: TextChannel): Promise<Message[]> {
     let own: Message[];
     try {
       const found = await channel.messages.fetch({ limit: LOOK_BACK });
       own = [...found.values()]
         .filter((message) => message.author.id === this.botId())
         .sort((a, b) => b.createdTimestamp - a.createdTimestamp);
+      this.failures.delete(channel.id);
     } catch (error) {
       const failures = (this.failures.get(channel.id) ?? 0) + 1;
       this.failures.set(channel.id, failures);
@@ -60,7 +73,6 @@ export class OwnPosts {
       console.error(`Could not look for earlier posts in #${channel.name}, posting without:`, error);
       own = [];
     }
-    this.before.set(channel.id, own);
     return own;
   }
 }
