@@ -89,13 +89,14 @@ tournament: {
         mapVoting: true,
         mapPoolSize: 5,
         minVotedMaps: 3, // fewer: the maps of the queue are played
-        councilElection: true,
+        councilElection: true, // false: no election; the council is whoever has access to its channel
         councilSeats: 3,
         councilMinVotes: 3, // for a seat
         // While it is played
         shortTeamWaitMinutes: 5, // a team short of a player waits this long for the council, then it forfeits
         maxMissedReadyUps: 2, // so many forfeits and the team is out
-        scoreEntryMinutes: 2, // to enter the score after a game; 0: not at all
+        scoreEntryMinutes: 2, // to enter the score after a game; 0: not at all. The final is paired after it
+        maxGameScore: 30, // the most one team can score in a game (1 to 999)
       },
     },
   },
@@ -104,7 +105,7 @@ tournament: {
 
 The poll is in `<gamemode>-weekly`. When it closes, the tournament is created there and announced in the LFG channel; after the final, or a skipped week, the next poll opens. If the block has a mistake in it, the bot alerts the administrators and the poll is paused, not thrown away. There are no commands for players: they use the buttons on the poll and on the tournament message (**Enrol**, **Team**, **Maps**, **Council**).
 
-The council (whoever can see `<gamemode>-weekly-council`, and administrators) uses the console in that channel, where every decision can be undone by any member. All settings above except those of the weekly block can be changed there too. Only the council puts standby players into teams: the bot asks it with one button for each of them. It also locks or releases single players for the queues, sets scores, and starts a game again with the current line-ups. Commands: `/tournament_create`, `/tournament_cancel`, `/tournament_info`, `/tournament_start_now`, `/tournament_log`, `/tournament_undo`, and for administrators only `/tournament_close_poll` (closes the time poll early). Elected members get access to the council channel until the next election; administrators have the last word by giving or removing access to that channel. The bot should have **View Audit Log**, so that it can tell access given by hand from its own. A manual tournament uses up no weekly number; while it is on, the weekly waits.
+The council (whoever can see `<gamemode>-weekly-council`, and administrators) uses the console in that channel, where every decision can be undone by any member. All settings above except those of the weekly block can be changed there too. Only the council puts standby players into teams: the bot asks it with one button for each of them. It also locks or releases single players for the queues, sets scores, and starts a game again with the current line-ups. Commands: `/tournament_create`, `/tournament_cancel`, `/tournament_info`, `/tournament_start_now`, `/tournament_log`, `/tournament_undo`, and for administrators only `/tournament_close_poll` (closes the time poll early) and `/tournament_council add | remove | list` (adds or removes council members by hand and shows who is in the council and why; only an administrator can undo that). Elected members get access to the council channel until the next election; administrators have the last word, with that command or by giving or removing access to that channel. A change of the number of matches needed to vote holds for polls and tournaments that open after it. The bot should have **View Audit Log**, so that it can tell access given by hand from its own. A manual tournament uses up no weekly number; while it is on, the weekly waits.
 
 ## Discord Bot Permissions
 
