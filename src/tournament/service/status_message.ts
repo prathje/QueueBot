@@ -75,6 +75,8 @@ export class StatusMessage {
   /** Requests about the message go out one after the other. */
   private queue: Promise<unknown> = Promise.resolve();
   private busy = false;
+  /** Pictures that are being drawn. Not part of the queue: the text (and its buttons) does not wait for them. */
+  private drawing: Promise<void> | null = null;
 
   /** The last text that was written, null when that is not known (just attached, or the edit failed). */
   private shownText: string | null = null;
@@ -120,9 +122,8 @@ export class StatusMessage {
     this.attached = false;
     this.shownImages = null;
     this.failedKey = null;
-    this.triedKind = null;
     this.staleSince = null;
-    // `uploads` stays: a message that is deleted again and again does not get around the limit.
+    // `uploads` and `triedKind` stay: a message that is deleted again and again does not get around the limit.
   }
 
   /** What the message should show from now on. Written soon; nothing happens when it shows that already. */
@@ -191,6 +192,8 @@ export class StatusMessage {
       if (this.message && this.view && !this.textFailed) await this.writeText(false);
     });
     this.detach();
+    // What it draws is dropped, but it must not go on behind the back of the caller.
+    await this.drawing;
   }
 
   // --- what is due -------------------------------------------------------------------------------------------------
@@ -228,7 +231,9 @@ export class StatusMessage {
     const now = Date.now();
     let due = Number.POSITIVE_INFINITY;
     if (!this.textFailed && this.textDiffers()) due = Math.max(now, this.lastEditAt + TEXT_DELAY_MS);
-    if (this.needsUpload()) {
+    if (this.drawing) {
+      // Looked at again when it is done.
+    } else if (this.needsUpload()) {
       this.staleSince ??= now;
       due = Math.min(due, Math.max(now, this.uploadDue()));
     } else {
@@ -237,9 +242,18 @@ export class StatusMessage {
     if (due === Number.POSITIVE_INFINITY) return;
     this.timer = setTimeout(() => {
       this.timer = null;
+      if (!this.drawing && this.needsUpload() && this.uploadDue() <= Date.now()) {
+        this.drawing = this.upload()
+          .catch((error) => console.error('Error showing the tournament images:', error))
+          .then(() => {
+            this.drawing = null;
+            this.schedule();
+          });
+        this.schedule();
+        return;
+      }
       void this.exclusively(async () => {
-        if (this.needsUpload() && this.uploadDue() <= Date.now()) await this.upload();
-        else if (!this.textFailed) await this.writeText(false);
+        if (!this.textFailed) await this.writeText(false);
       }).then(() => this.schedule());
     }, due - now);
   }
@@ -273,6 +287,10 @@ export class StatusMessage {
     this.uploads = [...this.uploads, Date.now()].slice(-IMAGE_MAX_PER_WINDOW);
 
     const drawn = await renderImages(images);
+    await this.exclusively(() => this.putImages(message, images, drawn));
+  }
+
+  private async putImages(message: Message, images: ImageSet, drawn: ImageFile[] | null): Promise<void> {
     // Meanwhile the tournament went on: the newest text goes with the pictures, unless they are of another phase.
     if (this.message !== message || !this.view) return;
     if (this.view.images?.kind !== images.kind) return;

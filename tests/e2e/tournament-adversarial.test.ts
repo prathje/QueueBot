@@ -876,7 +876,9 @@ describe('a store that fails or is slow', () => {
       .admin()
       .slash('tournament_cancel', { in: weeklyChannel(world), options: { reason: 'x' } });
 
-    expect(reply.content).toBe('⚠️ The cancellation of **Test Cup** may not have been saved (the storage failed). Check with /tournament_info in a moment: if it is not cancelled, please try again.');
+    expect(reply.content).toBe(
+      '⚠️ The cancellation of **Test Cup** may not have been saved (the storage failed). Check with /tournament_info in a moment: if it is not cancelled, please try again.',
+    );
     expect(activeTournament(world).meta.phase).toBe('registration');
     expect(weeklyChannel(world).history).toHaveLength(1);
     expect((await alice.click(message, 'Enrol')).content).toBe('✅ You are enrolled in **Test Cup**.');
