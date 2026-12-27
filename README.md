@@ -73,18 +73,21 @@ tournament: {
     ],
     lockDelayMinutes: 0, // between the close of the poll and the decision
     minTeams: 4, // fewer players for the best time: no tournament this week
+    minRatedMatchesToVote: 0, // rated queue matches in this gamemode a player needs for their vote to count
     autoEnrolVoters: true, // who voted for the winning time is signed up
     checkInMinutes: 30,
     nameTemplate: '{mode} Weekly #{number}',
   },
   // What players decide before a tournament starts, for weekly and manual ones
-  settings: { extra: { premadeTeams: true, mapVoting: true, mapPoolSize: 5, councilElection: true, councilSeats: 3 } },
+  settings: {
+    base: { extra: { premadeTeams: true, mapVoting: true, mapPoolSize: 5, councilElection: true, councilSeats: 3 } },
+  },
 }
 ```
 
-The poll is in `<gamemode>-weekly`. When it closes, the tournament is created there and announced in the LFG channel; after the final, or a skipped week, the next poll opens. There are no commands for players: they use the buttons on the poll and on the tournament message (**Enrol**, **Team**, **Maps**, **Council**).
+The poll is in `<gamemode>-weekly`. When it closes, the tournament is created there and announced in the LFG channel; after the final, or a skipped week, the next poll opens. If the block has a mistake in it, the bot alerts the administrators and the poll is paused, not thrown away. There are no commands for players: they use the buttons on the poll and on the tournament message (**Enrol**, **Team**, **Maps**, **Council**).
 
-The council (whoever can see `<gamemode>-weekly-council`, and administrators) uses the console in that channel, where every decision can be undone by any member. Commands: `/tournament_create`, `/tournament_cancel`, `/tournament_info`, `/tournament_start_now`, `/tournament_log`, `/tournament_undo`. A manual tournament uses up no weekly number; while it is on, the weekly waits.
+The council (whoever can see `<gamemode>-weekly-council`, and administrators) uses the console in that channel, where every decision can be undone by any member. Commands: `/tournament_create`, `/tournament_cancel`, `/tournament_info`, `/tournament_start_now`, `/tournament_log`, `/tournament_undo`. Elected members get access to the council channel until the next election; administrators have the last word by giving or removing access to that channel. The bot should have **View Audit Log**, so that it can tell access given by hand from its own. A manual tournament uses up no weekly number; while it is on, the weekly waits.
 
 ## Discord Bot Permissions
 
@@ -98,7 +101,7 @@ The bot requires the following permissions:
 - Create Public Threads, Create Private Threads
 - Connect, Speak (Voice)
 - Move Members (Voice; tournament players between the lounge and their match)
-- View Audit Log (optional; names who changed the tournament council)
+- View Audit Log (optional; names who changed the tournament council, and tells access given by hand from that of an election)
 - Use Slash Commands
 
 `Manage Roles` is also what lets the bot give elected council members access to the council channel.
