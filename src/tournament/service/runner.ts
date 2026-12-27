@@ -43,7 +43,7 @@ import type {
   TournamentState,
 } from '../types';
 import { appendToLog, bundle, EventBatch, loadLog } from './core_log';
-import type { LiveMatch, LoggedGame, ResultVerdict, TournamentMatchSpec, TournamentPorts } from './ports';
+import type { AcceptedGame, LiveMatch, LoggedGame, ResultVerdict, TournamentMatchSpec, TournamentPorts } from './ports';
 import {
   canStillBeDecided,
   gameDurationText,
@@ -290,6 +290,35 @@ export function loggedGames(state: TournamentState): LoggedGame[] {
   return games;
 }
 
+/**
+ * Every game of the log that was played in a match and has a winner. A game only gets the id of a match together with
+ * its result: one that the council decided without a match has none.
+ */
+export function acceptedGames(state: TournamentState): AcceptedGame[] {
+  const off = new Set([...state.reverted, ...state.skipped.map(({ eventId }) => eventId)]);
+  const reports = new Map<string, TournamentEvent & { type: 'gameReported' }>();
+  for (const event of state.events) {
+    if (event.type === 'gameReported' && !off.has(event.id))
+      reports.set(`${event.encounterId}:${event.gameNumber}`, event);
+  }
+  return Object.values(state.encounters).flatMap(({ id, games, settings }) =>
+    games.flatMap(({ matchId, number, result }) => {
+      const report = reports.get(`${id}:${number}`);
+      if (!matchId || !report || !result || result.winner === 'draw') return [];
+      const forcedBy = report.role === 'council' ? report.actor : undefined;
+      return [
+        {
+          matchId,
+          winningTeam: result.winner === 'A' ? (1 as const) : (2 as const),
+          rated: settings.rated,
+          at: result.reportedAt,
+          ...(forcedBy ? { forcedBy } : {}),
+        },
+      ];
+    }),
+  );
+}
+
 export class TournamentRunner {
   /** The live match of each encounter, by encounter id. At most one per encounter. */
   private readonly live = new Map<string, LiveEntry>();
@@ -482,14 +511,17 @@ export class TournamentRunner {
   }
 
   /**
-   * After a start of the bot: a game whose MatchResult is stored but whose result is not in the log (the process
-   * died between the two) is reported now, so it is neither lost nor played again. What the log does not take is
+   * After a start of the bot: a game whose result is in the log but whose MatchResult is not stored gets it. One whose
+   * MatchResult is stored but whose result is not in the log (the process died between the two) is reported now, so it
+   * is neither lost nor played again. What the log does not take is
    * marked as refused and never offered again. Rejects when that could not be done: the step then creates no match
    * and the next tick tries again.
    */
   private async recover(snapshot: RunnerSnapshot): Promise<void> {
     const tournamentId = snapshot.record.id;
     try {
+      const log = await loadLog(this.host.store, tournamentId);
+      if (log) await this.restoreResults(tournamentId, log.state);
       const results = await this.host.ports.storedResults(tournamentId);
       if (results.length === 0) return;
       const now = this.host.now();
@@ -591,6 +623,12 @@ export class TournamentRunner {
       );
     }
     if (this.unsettled.size > 0) throw new Error('some results are not settled yet');
+    await this.restoreResults(tournamentId, state);
+  }
+
+  private async restoreResults(tournamentId: string, state: TournamentState): Promise<void> {
+    const games = acceptedGames(state);
+    if (games.length > 0) await this.host.ports.restoreResults(tournamentId, games);
   }
 
   /**

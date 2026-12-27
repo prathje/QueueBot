@@ -94,6 +94,17 @@ export interface LoggedGame {
   reason?: string;
 }
 
+/** A game in the log that was played in a match, see TournamentPorts.restoreResults. */
+export interface AcceptedGame {
+  matchId: string;
+  winningTeam: 1 | 2;
+  rated: boolean;
+  /** When the log got the result. */
+  at: number;
+  /** Discord id of who forced it. */
+  forcedBy?: string;
+}
+
 /** What becomes of a stored result: it counts for the tournament (and the ratings, if those are on), or not at all. */
 export type ResultVerdict = { accepted: true; rated: boolean } | { accepted: false; reason: string };
 
@@ -134,6 +145,12 @@ export interface TournamentPorts {
    * it changes nothing. Returns how many results changed; rejects when that could not be stored: ask again.
    */
   correctResults(tournamentId: string, games: readonly LoggedGame[]): Promise<number>;
+  /**
+   * Stores the results that are missing: the database refused them, and the bot died before they could be stored after
+   * all. They count like any accepted result. To be called when every result that is only late has been settled.
+   * Rejects when that could not be stored: ask again.
+   */
+  restoreResults(tournamentId: string, games: readonly AcceptedGame[]): Promise<void>;
   /**
    * Computes the ratings again, in the background, if an update of them failed before. Called with every tick; does
    * nothing when they are up to date.

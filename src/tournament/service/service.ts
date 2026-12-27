@@ -602,6 +602,8 @@ export class TournamentService {
         settleResult: (matchId, verdict) => this.lock.detached(() => this.ports.settleResult(matchId, verdict)),
         correctResults: (tournamentId, games) =>
           this.lock.detached(() => this.ports.correctResults(tournamentId, games)),
+        restoreResults: (tournamentId, games) =>
+          this.lock.detached(() => this.ports.restoreResults(tournamentId, games)),
         refreshRatings: () => this.lock.detached(() => this.ports.refreshRatings()),
         drain: () => this.ports.drain(),
         resultsChannel: () => this.ports.resultsChannel(),

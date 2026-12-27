@@ -8,8 +8,10 @@
  */
 import { Client, Guild, TextChannel } from 'discord.js';
 import { ordinal } from 'openskill';
+import { Match } from '../models/Match';
 import { MatchResult } from '../models/MatchResult';
 import type {
+  AcceptedGame,
   LiveMatch,
   LoggedGame,
   ResultVerdict,
@@ -20,7 +22,7 @@ import type {
 import { withTimeout } from '../tournament/service/timeout';
 import { IMatch, IMatchResult, MatchState, tournamentQueueId } from '../types';
 import { alertAdmins } from './admin_alerts';
-import { MatchHandler, MatchMapSelectionOptions } from './match_handler';
+import { MatchHandler, MatchMapSelectionOptions, UNDECIDED_MAP } from './match_handler';
 import { PlayerService } from './players';
 import type { RatingService } from './rating';
 import { postMatchResultToWebhook } from './results_webhook';
@@ -58,6 +60,8 @@ export class TournamentBridge implements TournamentPorts {
   private recomputeFailed = false;
   /** Results the database did not take, by match id: they are saved when they are settled. */
   private readonly unsaved = new Map<string, { save(): Promise<unknown> }>();
+  /** Matches of the log that are not stored at all: the administrators know. */
+  private readonly lost = new Set<string>();
   /** Accepted results whose rating update was not started, because the database failed at that moment. */
   private readonly unrated = new Set<string>();
 
@@ -390,6 +394,57 @@ export class TournamentBridge implements TournamentPorts {
     // Also when an earlier call stored a correction and then failed on the next result.
     this.refreshRatings();
     return changed;
+  }
+
+  /** See TournamentPorts. Who played is on the match, which was stored when it was made; who won is what the log says. */
+  async restoreResults(tournamentId: string, games: readonly AcceptedGame[]): Promise<void> {
+    const known = new Set((await MatchResult.find({ tournamentId })).map((result) => result.matchId));
+    for (const game of games) {
+      const { matchId } = game;
+      if (known.has(matchId) || this.lost.has(matchId)) continue;
+      const match = await Match.findOne({ matchId });
+      if (!match) {
+        // Nothing says who played. Not asked again, and nothing waits for it.
+        this.lost.add(matchId);
+        console.error(`The result of tournament match ${matchId} is not stored, and neither is the match`);
+        alertAdmins(`RESULT LOST: tournament match ${matchId.slice(0, 8)} counts for the tournament but is not rated`);
+        continue;
+      }
+      const { team1, team2 } = match.teams;
+      const players = [...team1, ...team2];
+      const displayNames: Record<string, string> = {};
+      for (const playerId of players) {
+        displayNames[playerId] = (await this.playerService.getPlayer(playerId))?.username ?? playerId;
+      }
+      const completedAt = new Date(game.at);
+      const { mode, bans, votes, firstBanTeam } = match.mapSelection ?? {};
+      const result = new MatchResult({
+        matchId,
+        queueId: match.queueId,
+        gamemodeId: match.gamemodeId,
+        winningTeam: game.winningTeam,
+        map: match.map || UNDECIDED_MAP,
+        teams: { team1: [...team1], team2: [...team2] },
+        players,
+        displayNames,
+        startedAt: match.startedAt ?? completedAt,
+        completedAt,
+        resultSource: game.forcedBy ? 'forced' : 'votes',
+        ...(game.forcedBy ? { forcedBy: game.forcedBy } : {}),
+        tournamentId,
+        encounterId: match.encounterId,
+        gameNumber: match.gameNumber,
+        acceptance: 'accepted',
+        ...(game.rated ? {} : { rated: false }),
+        ...(mode ? { mapSelection: { mode, bans, votes, firstBanTeam, pool: match.mapPool ?? [] } } : {}),
+      });
+      // Noted first: a write whose answer is lost may have arrived.
+      if (game.rated) this.ratingsOutdated = true;
+      await result.save();
+      console.log(`Result of tournament match ${matchId} was missing, stored again from the log`);
+      void postMatchResultToWebhook(result);
+    }
+    this.refreshRatings();
   }
 
   refreshRatings(): void {
