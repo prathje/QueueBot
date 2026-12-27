@@ -109,7 +109,7 @@ describe('boot', () => {
       expect(oneVsOne).toHaveLength(1);
       expect(oneVsOne[0].embed?.title).toBe('Duel 1v1 Queue');
       expect(oneVsOne[0].embed?.description).toBe('**Map Pool:** dm_one, dm_two');
-      expect(fields(oneVsOne[0])).toEqual({ 'Players in Queue': '0/2', Algorithm: 'random teams' });
+      expect(fields(oneVsOne[0])).toEqual({ 'Players in Queue': '0/2', Algorithm: 'Random Teams' });
       expect(oneVsOne[0].buttons.map((button) => [button.label, button.customId, button.disabled])).toEqual([
         ['Join Queue', 'join_queue_duel_1v1', false],
         ['Leave Queue', 'leave_queue_duel_1v1', false],
@@ -118,7 +118,7 @@ describe('boot', () => {
       ]);
 
       expect(twoVsTwo).toHaveLength(1);
-      expect(fields(twoVsTwo[0])).toEqual({ 'Players in Queue': '0/4', Algorithm: 'fair teams' });
+      expect(fields(twoVsTwo[0])).toEqual({ 'Players in Queue': '0/4', Algorithm: 'Fairest' });
     });
 
     it('leaves the results and lfg channels empty', () => {

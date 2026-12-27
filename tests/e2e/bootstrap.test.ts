@@ -10,7 +10,7 @@ import { InMemoryTournamentStore } from '../../src/tournament/storage';
 
 type BotModule = typeof import('../../src/bot');
 
-const SIGNALS = ['SIGINT', 'SIGTERM', 'unhandledRejection'] as const;
+const SIGNALS = ['SIGINT', 'SIGTERM', 'unhandledRejection', 'uncaughtException'] as const;
 const ENV_KEYS = ['DISCORD_TOKEN', 'GUILD_ID', 'MONGODB_URI', 'RESULTS_WEBHOOK_URL'] as const;
 
 async function settle(): Promise<void> {
@@ -264,6 +264,31 @@ describe('bootstrap', () => {
       const queueMessage = discord.guild.channels.cache.find((channel) => channel.name === 'dm-1v1') as any;
       expect(queueMessage.history[0].field('Status')).toBe('💤 Queue is currently sleeping');
       expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it('shuts down once, however many signals come', async () => {
+      const { QueueBot } = load();
+      await new QueueBot().start();
+      const press = (signal: NodeJS.Signals) => (addedListeners(signal)[0] as () => Promise<void>)();
+
+      await drive(Promise.all([press('SIGTERM'), press('SIGTERM'), press('SIGINT')]).then(() => undefined));
+
+      expect(exit).toHaveBeenCalledTimes(1);
+      expect(exit).toHaveBeenCalledWith(0);
+    });
+
+    it('goes on after an exception that nobody caught, and does not report a log that is gone', () => {
+      const { QueueBot } = load();
+      new QueueBot();
+      const [handler] = addedListeners('uncaughtException') as Array<(error: unknown) => void>;
+      const error = new Error('thrown in a callback');
+
+      handler(error);
+      handler(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+
+      expect(console.error).toHaveBeenCalledTimes(1);
+      expect(console.error).toHaveBeenCalledWith('Uncaught exception:', error);
+      expect(exit).not.toHaveBeenCalled();
     });
 
     it('logs an unhandled promise rejection instead of crashing', () => {

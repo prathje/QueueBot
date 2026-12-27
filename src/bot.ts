@@ -7,7 +7,7 @@ import {
   MessageFlags,
   ModalSubmitInteraction,
   PermissionFlagsBits,
-  StringSelectMenuInteraction,
+  Interaction,
 } from 'discord.js';
 import { config, validateEnvironment } from './config/environment';
 import { connectToDatabase } from './config/database';
@@ -18,18 +18,19 @@ import { GamemodeConfig } from './types';
 import { deployCommands } from './commands/deploy';
 import { commands } from './commands';
 import { handleExportCommand } from './commands/export';
-import { MatchmakingAlgorithm } from './services/matchmaking';
+import { ALGORITHM_NAMES, MatchmakingAlgorithm } from './services/matchmaking';
 import { PlayerService } from './services/players';
 import { MatchHandler } from './services/match_handler';
 import { Queue } from './services/queue';
 import { TournamentBridge } from './services/tournament_bridge';
 import { MatchState, getTeamName } from './types';
 import { normaliseMatchIdInput } from './utils';
+import { isClaimed } from './utils/interactions';
+import { inlineMap, MAX_MAP_NAME, MAX_REASON, plainName, plural } from './utils/text';
 import { adminAlerts } from './services/admin_alerts';
 import { MAP_SELECTION_MODES, MapSelectionMode } from './services/map_selection';
 import { InMemoryTournamentStore, TournamentStore } from './tournament/storage';
 import { isTournamentButton, isTournamentComponent, TournamentManager } from './tournament/service/manager';
-import type { CouncilInteraction } from './tournament/service/council';
 import { TEXT } from './tournament/service/render';
 import { RestoredBlock, restoreQueueBlocks } from './tournament/service/restore_block';
 import type { TournamentImageRenderer } from './tournament/service/images';
@@ -235,6 +236,10 @@ export class QueueBot {
   private readonly guildId: string;
   /** False for an embedded bot (see QueueBotOptions). */
   private readonly ownsProcess: boolean;
+  /** Whether the bot can do what it is asked for. */
+  private phase: 'starting' | 'up' | 'stopping' = 'starting';
+  /** Set by the first shutdown(); every further one gets the same. */
+  private stopped: Promise<void> | null = null;
   private listenerLogInterval: NodeJS.Timeout | null = null;
   /** Settles when the initialisation that follows the client's 'ready' event is done. */
   private readonly initialized: Promise<void>;
@@ -286,17 +291,13 @@ export class QueueBot {
       await this.initializeBot();
     });
 
+    // There from the first moment to the last: it takes the commands, and it answers whatever nobody else has taken.
     this.client.on('interactionCreate', async (interaction) => {
-      if (
-        isTournamentComponent(interaction) &&
-        isTournamentButton(interaction.customId) &&
-        this.tournamentLayer !== 'up'
-      ) {
-        await this.answerWithoutTournaments(interaction);
-        return;
-      }
-      if (!interaction.isChatInputCommand()) return;
-      await this.handleSlashCommand(interaction);
+      // The other listeners say in this very tick what is theirs.
+      await Promise.resolve();
+      if (isClaimed(interaction)) return;
+      if (interaction.isChatInputCommand()) await this.handleSlashCommand(interaction);
+      else if (interaction.isMessageComponent() || interaction.isModalSubmit()) await this.answerUnclaimed(interaction);
     });
 
     this.client.on('error', (error) => {
@@ -310,15 +311,22 @@ export class QueueBot {
       this.reportUnexpectedError('Unhandled promise rejection', reason);
     });
 
-    process.on('SIGINT', async () => {
-      console.log('Received SIGINT, shutting down gracefully...');
-      await this.shutdown();
+    // The same for an exception that nobody caught, and on purpose without an exit: the state changes of the bot are made
+    // in one step before anything is awaited, so one failed callback leaves nothing half done, while an exit would cancel
+    // every running match, and nothing in this setup starts the bot again.
+    process.on('uncaughtException', (error) => {
+      // Nobody reads the log any more: reporting that would only raise the next one.
+      if ((error as NodeJS.ErrnoException)?.code === 'EPIPE') return;
+      this.reportUnexpectedError('Uncaught exception', error);
     });
 
-    process.on('SIGTERM', async () => {
-      console.log('Received SIGTERM, shutting down gracefully...');
-      await this.shutdown();
-    });
+    // A second signal changes nothing: the shutdown runs once.
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+      process.on(signal, async () => {
+        console.log(`Received ${signal}, ${this.stopped ? 'already shutting down' : 'shutting down gracefully...'}`);
+        await this.shutdown();
+      });
+    }
   }
 
   private async initializeBot(): Promise<void> {
@@ -352,6 +360,7 @@ export class QueueBot {
       await this.restoreTournamentBlocks();
       await this.initializeGamemodes();
       await this.initializeTournaments();
+      if (this.phase === 'starting') this.phase = 'up';
       this.resolveInitialized();
     } catch (error) {
       console.error('Error initializing bot:', error);
@@ -453,12 +462,27 @@ export class QueueBot {
     }
   }
 
-  private async answerWithoutTournaments(interaction: CouncilInteraction): Promise<void> {
+  /**
+   * A button, menu or form that nothing listens for: while the bot starts or stops, for a gamemode that did not come up,
+   * or of something that is over. Never throws.
+   */
+  private async answerUnclaimed(interaction: Extract<Interaction, { customId: string }>): Promise<void> {
+    const ofTournament = isTournamentComponent(interaction) && isTournamentButton(interaction.customId);
+    const content =
+      this.phase !== 'up'
+        ? this.notReadyText()
+        : ofTournament
+          ? this.withoutTournamentsText()
+          : 'This does not work right now. If it is an old message, use the newest one; otherwise try again in a moment.';
     try {
-      await interaction.reply({ content: this.withoutTournamentsText(), flags: MessageFlags.Ephemeral });
+      await interaction.reply({ content, flags: MessageFlags.Ephemeral });
     } catch (error) {
-      console.error('Could not answer a tournament button:', error);
+      console.error('Could not answer an interaction nobody was there for:', error);
     }
+  }
+
+  private notReadyText(): string {
+    return this.phase === 'stopping' ? '⏳ The bot is restarting, try again in a moment.' : TEXT.startingUp;
   }
 
   private withoutTournamentsText(): string {
@@ -492,8 +516,23 @@ export class QueueBot {
   }
 
   private async handleSlashCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+    // First of all, whatever the command does: Discord waits three seconds for a sign of life, and a queue or the database
+    // may take longer than that.
+    try {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    } catch (error) {
+      console.error(`Failed to ack /${interaction.commandName}:`, error);
+      return;
+    }
+    const answer = async (content: string): Promise<void> => {
+      await interaction.editReply({ content, allowedMentions: { parse: [] } });
+    };
     try {
       const { commandName, channelId } = interaction;
+      if (this.phase !== 'up') {
+        await answer(this.notReadyText());
+        return;
+      }
 
       // Discord only offers these commands to administrators, but a server can override that per command in its
       // integration settings. The bot does not rely on it: an admin command is for administrators, full stop.
@@ -502,10 +541,7 @@ export class QueueBot {
         !interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)
       ) {
         console.log(`Refused /${commandName} from ${interaction.user.id}: not an administrator`);
-        await interaction.reply({
-          content: 'You need to be an administrator to use this command.',
-          ephemeral: true,
-        });
+        await answer('You need to be an administrator to use this command.');
         return;
       }
 
@@ -519,15 +555,12 @@ export class QueueBot {
         }
 
         if (!targetGamemode) {
-          await interaction.reply({
-            content: 'This command can only be used in a leaderboard channel.',
-            ephemeral: true,
-          });
+          await answer('This command can only be used in a leaderboard channel.');
           return;
         }
 
         if (!this.guild) {
-          await interaction.reply({ content: 'Guild is not ready yet.', ephemeral: true });
+          await answer('Guild is not ready yet.');
           return;
         }
 
@@ -537,7 +570,7 @@ export class QueueBot {
 
       if (TOURNAMENT_COMMAND_NAMES.has(commandName)) {
         if (!this.tournaments) {
-          await interaction.reply({ content: this.withoutTournamentsText(), ephemeral: true });
+          await answer(this.withoutTournamentsText());
           return;
         }
         await this.tournaments.handleCommand(interaction);
@@ -557,12 +590,11 @@ export class QueueBot {
         console.log(
           `/queue_unban by ${interaction.user.id} for ${user.id}: ${cleared ? 'cleared' : 'nothing to clear'}`,
         );
-        await interaction.reply({
-          content: cleared
+        await answer(
+          cleared
             ? `The queue ban of <@${user.id}> has been lifted and their missed ready-ups are forgotten.`
             : `<@${user.id}> has no queue ban and no missed ready-ups.`,
-          ephemeral: true,
-        });
+        );
         return;
       }
 
@@ -585,46 +617,27 @@ export class QueueBot {
         }
 
         if (!targetQueue) {
-          await interaction.reply({
-            content: 'This command can only be used in a queue channel.',
-            ephemeral: true,
-          });
+          await answer('This command can only be used in a queue channel.');
           return;
         }
 
         if (commandName === 'queue_disable') {
           await targetQueue.disable();
-          await interaction.reply({
-            content: `Queue **${targetQueue.getDisplayName()}** has been disabled. All players have been removed.`,
-            ephemeral: true,
-          });
+          await answer(`Queue **${targetQueue.getDisplayName()}** has been disabled. All players have been removed.`);
         } else if (commandName === 'queue_enable') {
           await targetQueue.enable();
-          await interaction.reply({
-            content: `Queue **${targetQueue.getDisplayName()}** has been enabled.`,
-            ephemeral: true,
-          });
+          await answer(`Queue **${targetQueue.getDisplayName()}** has been enabled.`);
         } else if (commandName === 'queue_set_algorithm') {
           const algorithmChoice = interaction.options.getString('algorithm', true);
           const algorithm = algorithmChoice as MatchmakingAlgorithm;
-          const algorithmDisplayNames: Record<string, string> = {
-            [MatchmakingAlgorithm.RANDOM_TEAMS]: 'Random Teams',
-            [MatchmakingAlgorithm.FAIR_TEAMS]: 'Fairest',
-            [MatchmakingAlgorithm.FAIR_TOP_2]: 'Fair (Top 2)',
-            [MatchmakingAlgorithm.FAIR_TOP_3]: 'Fair (Top 3)',
-            [MatchmakingAlgorithm.FAIR_TOP_4]: 'Fair (Top 4)',
-          };
-          const displayName = algorithmDisplayNames[algorithm] ?? algorithmChoice;
+          const displayName = ALGORITHM_NAMES[algorithm] ?? plainName(algorithmChoice);
 
           await targetQueue.setAlgorithm(algorithm);
-          await interaction.reply({
-            content: `Queue **${targetQueue.getDisplayName()}** algorithm set to **${displayName}**.`,
-            ephemeral: true,
-          });
+          await answer(`Queue **${targetQueue.getDisplayName()}** algorithm set to **${displayName}**.`);
         } else if (commandName === 'queue_set_map_selection') {
           const modeChoice = interaction.options.getString('mode', true);
           if (!MAP_SELECTION_MODES.includes(modeChoice as MapSelectionMode)) {
-            await interaction.reply({ content: `\`${modeChoice}\` is not a map selection mode.`, ephemeral: true });
+            await answer(`\`${plainName(modeChoice)}\` is not a map selection mode.`);
             return;
           }
           const mode = modeChoice as MapSelectionMode;
@@ -635,39 +648,33 @@ export class QueueBot {
           };
 
           await targetQueue.setMapSelectionMode(mode);
-          await interaction.reply({
-            content:
-              `Queue **${targetQueue.getDisplayName()}** map selection set to ${modeDescriptions[mode]} ` +
+          await answer(
+            `Queue **${targetQueue.getDisplayName()}** map selection set to ${modeDescriptions[mode]} ` +
               'This applies to new matches and lasts until the bot restarts.',
-            ephemeral: true,
-          });
+          );
         } else if (commandName === 'queue_map_add') {
           const mapName = interaction.options.getString('map', true);
+          if (mapName.length > MAX_MAP_NAME) {
+            await answer(`The name of a map has at most ${MAX_MAP_NAME} characters. Nothing was changed.`);
+            return;
+          }
           const success = await targetQueue.addMap(mapName);
           if (success) {
-            await interaction.reply({
-              content: `Map **${mapName}** added to queue **${targetQueue.getDisplayName()}**.`,
-              ephemeral: true,
-            });
+            await answer(`Map **${inlineMap(mapName)}** added to queue **${targetQueue.getDisplayName()}**.`);
           } else {
-            await interaction.reply({
-              content: `Map **${mapName}** is already in the map pool for queue **${targetQueue.getDisplayName()}**.`,
-              ephemeral: true,
-            });
+            await answer(
+              `Map **${inlineMap(mapName)}** is already in the map pool for queue **${targetQueue.getDisplayName()}**.`,
+            );
           }
         } else if (commandName === 'queue_map_remove') {
           const mapName = interaction.options.getString('map', true);
           const success = await targetQueue.removeMap(mapName);
           if (success) {
-            await interaction.reply({
-              content: `Map **${mapName}** removed from queue **${targetQueue.getDisplayName()}**.`,
-              ephemeral: true,
-            });
+            await answer(`Map **${inlineMap(mapName)}** removed from queue **${targetQueue.getDisplayName()}**.`);
           } else {
-            await interaction.reply({
-              content: `Map **${mapName}** could not be removed **${targetQueue.getDisplayName()}**.`,
-              ephemeral: true,
-            });
+            await answer(
+              `Map **${inlineMap(mapName)}** could not be removed from queue **${targetQueue.getDisplayName()}**.`,
+            );
           }
         }
       }
@@ -709,12 +716,9 @@ export class QueueBot {
    * ordinary completed match (ratings included); a forced cancel carries no queue cooldown or penalty.
    */
   private async handleMatchCommand(interaction: ChatInputCommandInteraction): Promise<void> {
-    // The result is stored and the ratings are updated before the answer: that can take more than three seconds.
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-
     const input = interaction.options.getString('match', true);
-    const reason = interaction.options.getString('reason')?.trim() || undefined;
-    const shown = normaliseMatchIdInput(input).slice(0, 64) || input.trim().slice(0, 64);
+    const reason = interaction.options.getString('reason')?.trim().slice(0, MAX_REASON) || undefined;
+    const shown = plainName(normaliseMatchIdInput(input) || input, 64);
 
     if (normaliseMatchIdInput(input).length < SHORT_MATCH_ID_LENGTH) {
       await interaction.editReply({
@@ -761,10 +765,12 @@ export class QueueBot {
           (reason ? `, reason: ${reason}` : ''),
       );
       const forced = await handler.forceResult(winningTeam, reason, interaction.user.id);
+      const told = handler.wasResultAnnounced()
+        ? 'The players were told in the match channel.'
+        : '⚠️ The message to the players could not be posted in the match channel: please tell them yourself.';
       await interaction.editReply({
         content: forced
-          ? `${label}: the result has been set, **${getTeamName(winningTeam)}** wins. The players were told in ` +
-            'the match channel.'
+          ? `${label}: the result has been set, **${getTeamName(winningTeam)}** wins. ${told}`
           : `${label} is already over; nothing was changed.`,
       });
       return;
@@ -773,7 +779,16 @@ export class QueueBot {
     console.log(
       `/match_cancel by ${interaction.user.id}: match ${handler.getId()}` + (reason ? `, reason: ${reason}` : ''),
     );
-    await handler.forceCancel(reason ?? 'Cancelled by an administrator');
+    // The match channel is gone at once, so whoever should read the reason gets it by DM.
+    await handler.forceCancel(reason ?? 'Cancelled by an administrator', { tellPlayers: reason !== undefined });
+    const players = handler.getMatch().players.length;
+    const told = handler.playersToldReason();
+    const reasonTold =
+      reason === undefined
+        ? ''
+        : told === players
+          ? ' The players got the reason by DM.'
+          : ` ⚠️ ${told} of ${plural(players, 'player')} got the reason by DM; the others take no messages from the bot.`;
     // Another end of the match may have got in first (the deciding vote, a timeout): then that outcome stands.
     const outcome = handler.getMatch().outcome;
     await interaction.editReply({
@@ -783,7 +798,8 @@ export class QueueBot {
             (handler.getMatch().tournamentId
               ? 'If the game still has to be played, the tournament starts it again with a new match in a moment; ' +
                 'its players stay out of the queues until the tournament is over for them.'
-              : 'Its players can queue again right away.')
+              : 'Its players can queue again right away.') +
+            reasonTold
           : `${label} was already over (${outcome ?? 'closed'}); it has only been closed.`,
     });
   }
@@ -853,7 +869,12 @@ export class QueueBot {
    *
    * The production bot exits the process afterwards; an embedded bot returns, or throws if the shutdown failed.
    */
-  async shutdown(): Promise<void> {
+  shutdown(): Promise<void> {
+    this.phase = 'stopping';
+    return (this.stopped ??= this.stop());
+  }
+
+  private async stop(): Promise<void> {
     try {
       console.log('Shutting down bot...');
 

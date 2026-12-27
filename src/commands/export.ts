@@ -10,6 +10,7 @@ import { ordinal, rate, rating } from 'openskill';
 import { MatchResult } from '../models/MatchResult';
 import { Player } from '../models/Player';
 import { RATING_DISPLAY_BASE, RATING_DISPLAY_SCALE } from '../services/rating';
+import { plural } from '../utils/text';
 
 export const exportCommands = [
   new SlashCommandBuilder()
@@ -242,7 +243,7 @@ export async function handleExportCommand(
   gamemodeId: string,
   guild: Guild,
 ): Promise<void> {
-  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  if (!interaction.deferred) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   try {
     // The rating summary only knows rated games (like the ratings themselves); the match list shows every game, with
@@ -276,7 +277,7 @@ export async function handleExportCommand(
       name: filename,
     });
     await interaction.editReply({
-      content: `Exported ${matches.length} matches · ${playerIds.length} players for **${gamemodeId}**.`,
+      content: `Exported ${plural(matches.length, 'match')} · ${plural(playerIds.length, 'player')} for **${gamemodeId}**.`,
       files: [attachment],
     });
   } catch (error) {

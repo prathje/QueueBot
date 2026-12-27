@@ -302,7 +302,7 @@ describe('restart', () => {
       await world.restartBot({ kill: true });
       await world.advance(MESSAGE_UPDATE_MS);
 
-      expect(fields(queue.history[0])).toEqual({ 'Players in Queue': '0/4', Algorithm: 'fair teams' });
+      expect(fields(queue.history[0])).toEqual({ 'Players in Queue': '0/4', Algorithm: 'Fairest' });
       expect(queue.history[0].embed?.description).toBe('**Map Pool:** ctf_one, ctf_two, ctf_three');
     });
   });

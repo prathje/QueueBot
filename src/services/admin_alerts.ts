@@ -1,3 +1,4 @@
+import { safeCut } from '../utils/text';
 import { ChannelType, Client, Guild, OverwriteType, PermissionFlagsBits, TextChannel } from 'discord.js';
 
 /** The channel the alerts go to: at the top level of the guild, for administrators and the bot only. */
@@ -7,10 +8,6 @@ export const ADMIN_ALERT_INTERVAL_MS = 60 * 1000;
 
 const SUMMARY_LIMIT = 300;
 const DETAIL_LIMIT = 1200;
-
-function shorten(text: string, limit: number): string {
-  return text.length <= limit ? text : `${text.slice(0, limit - 1)}…`;
-}
 
 /** An error (or whatever was thrown) as one short text. */
 function describeError(error: unknown): string {
@@ -28,9 +25,9 @@ function describeError(error: unknown): string {
  * `suppressed`: how many alerts were not posted since the last message.
  */
 export function formatAdminAlert(summary: string, error: unknown, suppressed: number): string {
-  const lines = [`⚠️ **${shorten(summary.replace(/\s+/g, ' ').trim(), SUMMARY_LIMIT)}**`];
+  const lines = [`⚠️ **${safeCut(summary.replace(/\s+/g, ' ').trim(), SUMMARY_LIMIT)}**`];
   if (error !== undefined) {
-    const detail = shorten(describeError(error), DETAIL_LIMIT).replace(/```/g, "'''");
+    const detail = safeCut(describeError(error), DETAIL_LIMIT).replace(/```/g, "'''");
     lines.push('```\n' + detail + '\n```');
   }
   if (suppressed > 0) {

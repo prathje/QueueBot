@@ -13,6 +13,7 @@
  */
 import { EmulatedMessage, EmulatedTextChannel, InteractionResult, ScriptedPlayer, World } from '../emulator';
 import {
+  isDead,
   CANCEL_COOLDOWN_MS,
   CLOSE_DELAY_MS,
   MESSAGE_UPDATE_MS,
@@ -182,7 +183,7 @@ describe('forged and stale button ids', () => {
     expect(match.doc().votes.team1).toHaveLength(2);
   });
 
-  it('replaying the vote buttons of a closed match records nothing and answers nobody', async () => {
+  it('replaying the vote buttons of a closed match records nothing and says that it does not work', async () => {
     const match = await startMatch(world, 'duel-2v2', FOUR);
     await decide(match, 'Red');
     await passCloseDelay();
@@ -196,7 +197,7 @@ describe('forged and stale button ids', () => {
       replies.push(await forge(player, `autojoin_queue_${match.id}`));
     }
 
-    expect(replies.some((reply) => reply.acknowledged)).toBe(false);
+    expect(replies.every(isDead)).toBe(true);
     expect(world.results()).toHaveLength(1);
     expect(world.results()[0].winningTeam).toBe(1);
     expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'completed', winningTeam: 1 });
@@ -231,7 +232,7 @@ describe('forged and stale button ids', () => {
     expect(mine.doc().votes).toMatchObject({ team1: [], team2: [], cancel: [] });
   });
 
-  it('malformed and unknown button ids are ignored without an answer and without an error', async () => {
+  it('malformed and unknown button ids do nothing, without an error', async () => {
     const match = await startMatch(world, 'duel-2v2', FOUR);
     const [player] = match.players;
     const ids = [
@@ -258,7 +259,7 @@ describe('forged and stale button ids', () => {
     const replies = [];
     for (const id of ids) replies.push(await forge(player, id, match.channel.history[0]));
 
-    expect(replies.map((reply) => reply.acknowledged)).toEqual(ids.map(() => false));
+    expect(replies.map(isDead)).toEqual(ids.map(() => true));
     expect(match.doc()).toMatchObject({ state: 'in_progress', votes: { team1: [], team2: [], cancel: [] } });
     expect(world.playerDoc(player)?.currentQueues).toEqual([]);
     expectNoErrors(...replies);
@@ -298,7 +299,7 @@ describe('forged and stale button ids', () => {
     for (const player of match.players) replies.push(await forge(player, `vote_team1_${match.id}`));
     await passCloseDelay();
 
-    expect(replies.some((reply) => reply.acknowledged)).toBe(false);
+    expect(replies.every(isDead)).toBe(true);
     expect(world.results()).toEqual([]);
     expect(match.doc()).toMatchObject({ state: 'cancelled', outcome: 'cancelled' });
     expect(world.ratings()).toEqual([]);
@@ -1212,7 +1213,7 @@ describe('auto-join', () => {
     const replayed = await forge(late, `autojoin_queue_${match.id}`);
     await passCloseDelay();
 
-    expect([reply.acknowledged, replayed.acknowledged]).toEqual([false, false]);
+    expect([isDead(reply), isDead(replayed)]).toEqual([true, true]);
     expect(world.playerDoc(late)?.currentQueues).toEqual([]);
     expectNoErrors(reply, replayed);
   });
@@ -1440,7 +1441,7 @@ describe('permissions and information', () => {
     await world.advance(MESSAGE_UPDATE_MS);
 
     expect(queue.history[0].findButton('Join Queue')?.disabled).toBe(false);
-    expect(fields(queue.history[0])).toMatchObject({ 'Players in Queue': '1/4', Algorithm: 'fair teams' });
+    expect(fields(queue.history[0])).toMatchObject({ 'Players in Queue': '1/4', Algorithm: 'Fairest' });
     expect(queue.history[0].text).not.toContain('eves_map');
     expect(replies.map((reply) => reply.ephemeral)).toEqual([true, true, true]);
   });
@@ -1510,7 +1511,7 @@ describe('leaderboard buttons', () => {
     await world.shutdownBot();
     const stopped = await forge(eve, 'show_rank_duel');
 
-    expect([unknown.acknowledged, prototype.acknowledged, stopped.delivered]).toEqual([false, false, false]);
+    expect([isDead(unknown), isDead(prototype), stopped.delivered]).toEqual([true, true, false]);
   });
 
   it('a player sees only their own rank and history, whichever button id they send', async () => {

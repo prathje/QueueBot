@@ -260,3 +260,8 @@ export async function banUntilDecided(world: World, match: RunningMatch): Promis
   await world.advance(MESSAGE_UPDATE_MS);
   return match.doc().map;
 }
+
+/** A button nothing listens for any more (or never did): it does nothing, and whoever pressed it is told in private. */
+export function isDead(reply: InteractionResult): boolean {
+  return reply.content.startsWith('This does not work right now.') && reply.ephemeral === true;
+}

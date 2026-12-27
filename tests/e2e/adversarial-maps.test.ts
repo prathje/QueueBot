@@ -8,6 +8,7 @@
  */
 import { EmulatedMessage, EmulatedTextChannel, InteractionResult, ScriptedPlayer, World } from '../emulator';
 import {
+  isDead,
   BAN_POOL,
   CLOSE_DELAY_MS,
   MESSAGE_UPDATE_MS,
@@ -241,7 +242,7 @@ describe('map bans: forged and stale buttons', () => {
     ];
 
     expect(outside.map((reply) => reply.content)).toEqual(Array(3).fill('That map is not in the pool of this match!'));
-    expect(malformed.some((reply) => reply.acknowledged)).toBe(false);
+    expect(malformed.every(isDead)).toBe(true);
     expect(bans(match)).toEqual([]);
     expectNoErrors(...outside, ...malformed);
   });
@@ -280,7 +281,7 @@ describe('map bans: forged and stale buttons', () => {
     expectNoErrors(...replies);
   });
 
-  it('map buttons of a finished match are dead: they answer nobody and touch no later match', async () => {
+  it('map buttons of a finished match are dead: they touch no later match', async () => {
     await banUntilDecided(world, match);
     await vote(match, match.players.slice(0, 3), 'Red Wins');
     await world.advance(CLOSE_DELAY_MS + MESSAGE_UPDATE_MS);
@@ -293,7 +294,7 @@ describe('map bans: forged and stale buttons', () => {
       }
     }
 
-    expect(replies.some((reply) => reply.acknowledged)).toBe(false);
+    expect(replies.every(isDead)).toBe(true);
     expect(bans(next)).toEqual([]);
     expect(match.doc()).toMatchObject({ state: 'closed', outcome: 'completed' });
     expect(world.results()).toHaveLength(1);
@@ -762,7 +763,7 @@ describe('map vote', () => {
       replies.push(await forge(player, mapButtonId(match, 'dm_one'), next.channel.history[0]));
     }
 
-    expect(replies.some((reply) => reply.acknowledged)).toBe(false);
+    expect(replies.every(isDead)).toBe(true);
     expect(next.doc()).toMatchObject({ state: 'map_selection', map: null });
     expect(next.doc().mapSelection.votes).toEqual([]);
   });

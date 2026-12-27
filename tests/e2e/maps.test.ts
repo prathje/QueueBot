@@ -4,6 +4,7 @@
  */
 import { EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
 import {
+  isDead,
   BAN_POOL,
   CLOSE_DELAY_MS,
   MESSAGE_UPDATE_MS,
@@ -62,7 +63,7 @@ describe('a 2v2 whose teams ban the map', () => {
   it('says so in the queue message', () => {
     expect(fields(queue.history[0])).toEqual({
       'Players in Queue': '0/4',
-      Algorithm: 'fair teams',
+      Algorithm: 'Fairest',
       'Map Selection': 'Map bans',
     });
     expect(fields(world.channel('duel-1v1').history[0])['Map Selection']).toBe('Map vote');
@@ -343,7 +344,7 @@ describe('a 2v2 whose teams ban the map', () => {
           const reply = await staleClick(world, match.blue[0], queue.history[0], mapButtonId(match, 'ctf_two'));
           await world.advance(10 * TURN_TIMEOUT_MS);
 
-          expect(reply.acknowledged).toBe(false);
+          expect(isDead(reply)).toBe(true);
           expect(bannedMaps(match)).toEqual(['ctf_one']);
           expect(match.doc().map).toBeNull();
         });

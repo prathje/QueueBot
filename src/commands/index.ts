@@ -1,4 +1,5 @@
 import { SlashCommandBuilder, PermissionFlagsBits } from 'discord.js';
+import { MAX_MAP_NAME, MAX_REASON } from '../utils/text';
 import { exportCommands } from './export';
 import { tournamentCommands } from '../tournament/service/slash_commands';
 
@@ -51,7 +52,9 @@ export const commands = [
   new SlashCommandBuilder()
     .setName('queue_map_add')
     .setDescription('Add a map to the queue map pool (Admin only)')
-    .addStringOption((option) => option.setName('map').setDescription('The map name to add').setRequired(true))
+    .addStringOption((option) =>
+      option.setName('map').setDescription('The map name to add').setMaxLength(MAX_MAP_NAME).setRequired(true),
+    )
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
   new SlashCommandBuilder()
@@ -83,7 +86,11 @@ export const commands = [
         .addChoices({ name: 'Red', value: 'red' }, { name: 'Blue', value: 'blue' }),
     )
     .addStringOption((option) =>
-      option.setName('reason').setDescription('Shown to the players in the match channel').setRequired(false),
+      option
+        .setName('reason')
+        .setDescription('Shown to the players in the match channel')
+        .setMaxLength(MAX_REASON)
+        .setRequired(false),
     )
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 
@@ -97,7 +104,7 @@ export const commands = [
         .setRequired(true),
     )
     .addStringOption((option) =>
-      option.setName('reason').setDescription('Shown to the players in the match channel').setRequired(false),
+      option.setName('reason').setDescription('Sent to the players by DM').setMaxLength(MAX_REASON).setRequired(false),
     )
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 

@@ -87,7 +87,7 @@ describe('slash commands', () => {
       expect(reply.files).toEqual([]);
     }
     expect(queue.history[0].findButton('Join Queue')?.disabled).toBe(false);
-    expect(fields(queue.history[0])).toMatchObject({ Algorithm: 'fair teams' });
+    expect(fields(queue.history[0])).toMatchObject({ Algorithm: 'Fairest' });
     expect(fields(queue.history[0])).not.toHaveProperty('Map Selection');
     expect(queue.history[0].text).not.toContain('dm_new');
     expect(queue.history[0].text).toContain('ctf_one');
@@ -112,8 +112,8 @@ describe('slash commands', () => {
       expect(reply.ephemeral).toBe(true);
     });
 
-    // The error answer used to be a second reply(), which throws for an interaction that was already answered or
-    // deferred - an unhandled rejection of the event listener, on top of the original failure.
+    // Every command is deferred first of all, and a second reply() throws for an interaction that was already answered
+    // or deferred - an unhandled rejection of the event listener, on top of the original failure.
     /** Runs /queue_enable with a queue whose enable() does `before` with the interaction and then fails. */
     async function failAfter(before: (interaction: EmulatedCommandInteraction) => Promise<unknown>) {
       const interaction = new EmulatedCommandInteraction(world.discord, admin.user, queue, 'queue_enable', {});
@@ -126,15 +126,15 @@ describe('slash commands', () => {
     }
 
     it('says so in a follow-up when the command had already been answered', async () => {
-      const reply = await failAfter((interaction) => interaction.reply({ content: 'Working on it', ephemeral: true }));
+      const reply = await failAfter((interaction) => interaction.editReply({ content: 'Working on it' }));
 
       expect(reply.errors).toEqual([]);
       expect(reply.content).toBe('Working on it');
       expect(reply.followUps.map((message) => message.content)).toEqual([FAILED]);
     });
 
-    it('says so in place of the "thinking..." when the command had been deferred', async () => {
-      const reply = await failAfter((interaction) => interaction.deferReply({ ephemeral: true }));
+    it('says so in place of the "thinking..." when the command had not been answered yet', async () => {
+      const reply = await failAfter(async () => undefined);
 
       expect(reply.errors).toEqual([]);
       expect(reply.thinking).toBe(false);
@@ -145,12 +145,12 @@ describe('slash commands', () => {
     it('does not throw when Discord does not take the error answer either', async () => {
       await joinQueue(queue, [world.player('alice')]);
       world.db.failNext('Player.updateOne');
-      world.discord.failNext('interaction.reply');
+      world.discord.failNext('interaction.editReply');
 
       const reply = await admin.trySlash('queue_disable', { in: queue });
 
       expect(reply.errors).toEqual([]);
-      expect(reply.acknowledged).toBe(false);
+      expect(reply.acknowledged).toBe(true);
       expect(world.logs.error.join('\n')).toContain('Could not tell the user that the slash command failed');
     });
   });
@@ -442,7 +442,7 @@ describe('slash commands', () => {
 
       const reply = await admin.slash('export_matches', { in: leaderboard });
 
-      expect(reply.content).toBe('Exported 1 matches · 4 players for **duel**.');
+      expect(reply.content).toBe('Exported 1 match · 4 players for **duel**.');
       expect(reply.ephemeral).toBe(true);
       expect(reply.files.map((file) => file.name)).toEqual(['matches-duel-2026-01-10.csv']);
       const [header, row, rest] = reply.files[0].data.toString('utf-8').split('\n');
@@ -499,7 +499,7 @@ describe('slash commands', () => {
 
       const reply = await admin.slash('export_players', { in: leaderboard });
 
-      expect(reply.content).toBe('Exported 1 matches · 4 players for **duel**.');
+      expect(reply.content).toBe('Exported 1 match · 4 players for **duel**.');
       expect(reply.files.map((file) => file.name)).toEqual(['players-duel-2026-01-10.csv']);
       const lines = reply.files[0].data.toString('utf-8').trimEnd().split('\n');
       expect(lines[0]).toBe('discordId,displayName,matches,wins,winratePercent,mu,sigma,ordinal,displayedRating');
@@ -550,7 +550,7 @@ describe('slash commands', () => {
         expect(reply.content).toBe('Queue **Duel 2v2** has been disabled. All players have been removed.');
         expect(reply.ephemeral).toBe(true);
         expect(world.playerDoc(alice)?.currentQueues).toEqual([]);
-        expect(fields(queue.history[0])).toEqual({ Status: '🚫 **Queue Disabled**', Algorithm: 'fair teams' });
+        expect(fields(queue.history[0])).toEqual({ Status: '🚫 **Queue Disabled**', Algorithm: 'Fairest' });
         expect(queue.history[0].buttons.map((button) => [button.label, button.disabled])).toEqual([
           ['Join Queue', true],
           ['Leave Queue', true],
@@ -598,7 +598,7 @@ describe('slash commands', () => {
         await world.advance(MESSAGE_UPDATE_MS);
 
         expect(reply.content).toBe('Queue **Duel 2v2** has been enabled.');
-        expect(fields(queue.history[0])).toEqual({ 'Players in Queue': '0/4', Algorithm: 'fair teams' });
+        expect(fields(queue.history[0])).toEqual({ 'Players in Queue': '0/4', Algorithm: 'Fairest' });
         expect(queue.history[0].findButton('Join Queue')?.disabled).toBe(false);
         expect((await world.player('alice').clickIn(queue, 'Join Queue')).content).toBe(
           'You joined the Duel 2v2 queue!',
@@ -633,7 +633,7 @@ describe('slash commands', () => {
           expect(world.playerDoc(match.players[0])?.currentQueues).toEqual([]);
           expect(world.playerDoc(match.players[1])?.currentQueues).toEqual([]);
           expect(world.matches({ matchId: match.id })[0].state).toBe('closed');
-          expect(fields(queue.history[0])).toEqual({ Status: '🚫 **Queue Disabled**', Algorithm: 'fair teams' });
+          expect(fields(queue.history[0])).toEqual({ Status: '🚫 **Queue Disabled**', Algorithm: 'Fairest' });
         });
 
         it('tells the players who asked for it by DM, and nobody else', async () => {
@@ -682,7 +682,7 @@ describe('slash commands', () => {
         await world.advance(MESSAGE_UPDATE_MS);
 
         expect(reply.content).toBe('Queue **Duel 2v2** algorithm set to **Random Teams**.');
-        expect(fields(queue.history[0]).Algorithm).toBe('random teams');
+        expect(fields(queue.history[0]).Algorithm).toBe('Random Teams');
       });
 
       it('only offers the known algorithms', () => {
@@ -711,7 +711,7 @@ describe('slash commands', () => {
         expect(reply.ephemeral).toBe(true);
         expect(fields(queue.history[0])).toEqual({
           'Players in Queue': '0/4',
-          Algorithm: 'fair teams',
+          Algorithm: 'Fairest',
           'Map Selection': 'Map bans',
         });
       });
@@ -728,7 +728,7 @@ describe('slash commands', () => {
           'Queue **Duel 2v2** map selection set to **Random**: the map is picked when a match is created. ' +
             'This applies to new matches and lasts until the bot restarts.',
         );
-        expect(fields(queue.history[0])).toEqual({ 'Players in Queue': '0/4', Algorithm: 'fair teams' });
+        expect(fields(queue.history[0])).toEqual({ 'Players in Queue': '0/4', Algorithm: 'Fairest' });
       });
 
       it('only offers the known modes', () => {
@@ -795,7 +795,7 @@ describe('slash commands', () => {
 
         expect(fields(world.channel('duel-2v2').history[0])).toEqual({
           'Players in Queue': '0/4',
-          Algorithm: 'fair teams',
+          Algorithm: 'Fairest',
         });
       });
     });
@@ -825,8 +825,8 @@ describe('slash commands', () => {
         await world.advance(MESSAGE_UPDATE_MS);
 
         expect(removed.content).toBe('Map **ctf_two** removed from queue **Duel 2v2**.');
-        expect(last.content).toBe('Map **ctf_one** could not be removed **Duel 2v2**.');
-        expect(unknown.content).toBe('Map **nope** could not be removed **Duel 2v2**.');
+        expect(last.content).toBe('Map **ctf_one** could not be removed from queue **Duel 2v2**.');
+        expect(unknown.content).toBe('Map **nope** could not be removed from queue **Duel 2v2**.');
         expect(pool()).toBe('**Map Pool:** ctf_one');
       });
 
