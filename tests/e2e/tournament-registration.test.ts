@@ -939,7 +939,7 @@ describe('the status message', () => {
       'Format',
       'Enrolled (0 players, 0 teams)',
       'Waitlist (0)',
-      'Council election (3 seats)',
+      'Council election (3 seats, 3 votes needed)',
       'To run',
       'Layout',
     ]);
@@ -977,7 +977,7 @@ describe('the status message', () => {
       'Format',
       'Enrolled (4 players, 2 teams)',
       'Waitlist (1)',
-      'Council election (3 seats)',
+      'Council election (3 seats, 3 votes needed)',
       'To run',
       'Layout',
     ]);

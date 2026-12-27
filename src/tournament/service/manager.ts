@@ -311,7 +311,7 @@ export class TournamentManager {
         return;
       }
     }
-    const form = parsed && interaction.isButton() ? service?.formFor(parsed.action, parsed.tournamentId) : null;
+    const form = parsed && interaction.isButton() ? service?.formFor(interaction, parsed) : null;
     if (form && interaction.isButton()) {
       try {
         await interaction.showModal(form);

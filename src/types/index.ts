@@ -284,13 +284,13 @@ export interface WeeklyConfig {
   /** A time needs enough voters for this many teams, otherwise the week is skipped. Defaults to 4. */
   minTeams?: number;
   /**
-   * Only the votes of players with at least this many rated queue matches in this gamemode count (games of tournaments
-   * do not). Against accounts that are only there to vote. Defaults to 0: every vote counts.
+   * The older name of `tournament.minRatedMatches`, which is about every vote. Still read when that is not set.
    */
   minRatedMatchesToVote?: number;
   /**
    * When the matches of a voter cannot be counted (the database fails), the decision waits this many minutes and is then
-   * made with every vote; the administrators are told. 0 to 1440, defaults to 60.
+   * made with every vote; the administrators are told. 0 to 1440, defaults to 60. The start of a tournament, where the
+   * other votes are counted, waits five minutes at most.
    */
   matchCountPatienceMinutes?: number;
   /** Whether the voters of the winning time are enrolled right away. Defaults to true. */
@@ -311,6 +311,12 @@ export interface GamemodeTournamentConfig {
   checkinMinutes?: number;
   /** Players per team when a tournament is created without a team size, see defaultTeamSize(). */
   teamSize?: number;
+  /**
+   * Whoever votes or contributes (time poll, maps, council election) needs at least this many rated queue matches in
+   * this gamemode; games of tournaments do not count. Against accounts that are only there to vote. The council can
+   * change it. 0 to 1000, defaults to 0: everybody may.
+   */
+  minRatedMatches?: number;
   /** The gamemode level of the tournament settings (src/tournament/settings.ts). */
   settings?: SettingsOverrides;
   /** The weekly tournament. Off by default. */

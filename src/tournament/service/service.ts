@@ -129,6 +129,8 @@ import {
   withdrawConfirmRow,
 } from './render';
 import { countElection, electionOf } from './election';
+import { Eligibility, minimumOf } from './eligibility';
+import { RuleDesk } from './rule_desk';
 import { chosenMaps, mapVoteOf } from './map_vote';
 import { customIdsOf, OwnPosts } from './own_posts';
 import { ElectionView, electionViewOf, seatsOf, withElection } from './seat_record';
@@ -214,6 +216,16 @@ interface WeeklyExtras {
 export type ServiceResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
 /** What a button does. Later stages add their own with `registerAction`. */
+/** The start waits this long at most until the matches of the voters can be counted. */
+const START_PATIENCE_MINUTES = 5;
+const startPatienceMs = ({ tournament }: GamemodeConfig): number =>
+  Math.min(START_PATIENCE_MINUTES, tournament?.weekly?.matchCountPatienceMinutes ?? START_PATIENCE_MINUTES) * 60_000;
+
+/** Everybody whose voice counts before the start: the voters, and who is voted for. */
+const votersIn = (meta: ServiceMeta): string[] => [
+  ...new Set([...Object.keys(mapVoteOf(meta).votes), ...Object.entries(electionOf(meta).votes).flat()]),
+];
+
 export interface ButtonAction {
   /** Only the council (see isCouncil) may press it. */
   councilOnly?: boolean;
@@ -226,7 +238,7 @@ export interface ButtonAction {
   /** The answer is a panel of whoever clicked: a click on a message only they see edits it instead of adding one. */
   ownPanel?: boolean;
   /** A button that opens a form first, see formFor. */
-  form?(tournamentId: string): ModalBuilder;
+  form?(tournamentId: string, arg: string | undefined): ModalBuilder;
 }
 
 /** A row of a message only its reader sees. */
@@ -435,6 +447,8 @@ export class TournamentService {
   private settingsChecked: { tournamentId: string; events: number } | null = null;
   /** The time poll of the weekly tournament and what comes of it, see weekly_cycle.ts. */
   private readonly weekly: WeeklyCycle;
+  private readonly eligibility: Eligibility;
+  private readonly rules: RuleDesk;
   /** Whether there may be follow-ups, see FollowUp. After a start of the bot that is not known. */
   private followUpsLeft = true;
   /** A step was asked for (a match ended) and waits for the lock; more requests add nothing. */
@@ -495,7 +509,12 @@ export class TournamentService {
       council(({ interaction, tournamentId, arg }) => this.desk.step(interaction, tournamentId, arg)),
     );
 
+    this.eligibility = new Eligibility({
+      minimum: () => this.weekly.minimum(),
+      ratedQueueMatches: (playerId, atMost) => this.ports.ratedQueueMatches(playerId, atMost),
+    });
     const players = new PlayerDesk({
+      eligibility: this.eligibility,
       guild: this.guild,
       knownMaps: (teamSize) => knownMapsOf(this.gamemode, teamSize),
       now: () => this.clock.now(),
@@ -549,7 +568,7 @@ export class TournamentService {
       councilChannel: () => this.councilChannel(),
       own: this.own,
       postDecisions: () => this.desk.requestCycle(),
-      ratedQueueMatches: (playerId, atMost) => this.ports.ratedQueueMatches(playerId, atMost),
+      eligibility: this.eligibility,
       mayDecide: (interaction) => isCouncilMember(this.councilChannel(), memberOf(this.guild, interaction)),
       isAdmin: (interaction) =>
         memberOf(this.guild, interaction)?.permissions.has(PermissionFlagsBits.Administrator) ?? false,
@@ -564,6 +583,19 @@ export class TournamentService {
       dmLater: (playerIds, content) => this.dmLater(playerIds, content),
       kick: () => this.kick(),
     });
+
+    this.rules = new RuleDesk({
+      gamemode: this.gamemode,
+      now: () => this.clock.now(),
+      read: () => this.weekly.read(),
+      change: (change) => this.lock.runExclusive(() => this.weekly.mutate(change)),
+      mayDecide: (interaction) => isCouncilMember(this.councilChannel(), memberOf(this.guild, interaction)),
+      decided: () => {
+        this.desk.requestCycle();
+        this.weekly.render();
+      },
+    });
+    for (const [name, action] of Object.entries(this.rules.actions())) this.actions.set(name, action);
 
     this.ports = options.ports;
     this.desk = new CouncilDesk({
@@ -830,9 +862,15 @@ export class TournamentService {
     return this.desk.modalFor(interaction.user.id, tournamentId, arg);
   }
 
-  /** The form a player's button opens, null when it opens none. Waits for nothing, like modalFor. */
-  formFor(action: string, tournamentId: string): ModalBuilder | null {
-    return this.actions.get(action)?.form?.(tournamentId) ?? null;
+  /** The form a button opens, null when it opens none (or not for them). Waits for nothing, like modalFor. */
+  formFor(
+    interaction: CouncilInteraction,
+    { action, tournamentId, arg }: { action: string; tournamentId: string; arg?: string },
+  ): ModalBuilder | null {
+    const known = this.actions.get(action);
+    if (!known?.form) return null;
+    if (known.councilOnly && !isCouncilMember(this.councilChannel(), memberOf(this.guild, interaction))) return null;
+    return known.form(tournamentId, arg);
   }
 
   /** Whether the answer to this action replaces the message it came from, if only the clicking user sees that. */
@@ -855,6 +893,7 @@ export class TournamentService {
   /** /tournament_undo. The caller has checked who asks. */
   async councilUndo(userId: string, eventId: string): Promise<Panel> {
     if (/^\s*p\d/.test(eventId)) return this.weekly.undoPanel(eventId.trim());
+    if (/^\s*q\d/.test(eventId)) return this.rules.undoPanel(eventId.trim());
     const id = await this.councilTournament();
     return id ? this.desk.startUndo(userId, id, eventId) : 'This gamemode has had no tournament yet.';
   }
@@ -2291,6 +2330,7 @@ export class TournamentService {
     const outcome = closeCheckIn(meta, capacityRulesOf(record), left);
     const names: Record<string, string> = {};
     let state = loaded.state;
+    let tooNew: ReadonlySet<string> = new Set();
     if (!state.layout) {
       if (!outcome.canStart) {
         const reason = TEXT.tooFewTeams(outcome.teamCount, settings.minTeams, settings.teamSize);
@@ -2302,6 +2342,9 @@ export class TournamentService {
         );
       }
 
+      const counted = await this.countVoters(snapshot, left);
+      if (counted === 'wait') return this.mutate(record.id, () => null);
+      tooNew = counted;
       Object.assign(names, await this.lookUpNames([...outcome.admitted, ...outcome.standby]));
       let ordinals = new Map<string, number>();
       if (settings.draftMethod === 'fair') {
@@ -2350,15 +2393,16 @@ export class TournamentService {
       );
       state = appended.state;
     } else {
+      // The bot died right after the draft. Nobody waits now: what cannot be counted at once counts.
+      const counted = await this.countVoters(snapshot, left, 0);
+      if (counted !== 'wait') tooNew = counted;
       Object.assign(names, await this.lookUpNames(participantsOf(state)));
     }
     this.runState = { tournamentId: record.id, state };
 
     // The votes are counted once, here. Nobody can vote since the start time, so counting again after a crash gives the same.
     const run = runSettingsOf(settings);
-    const goneVoters = await this.goneOf([
-      ...new Set([...Object.keys(mapVoteOf(meta).votes), ...Object.entries(electionOf(meta).votes).flat()]),
-    ]);
+    const goneVoters = new Set([...(await this.goneOf(votersIn(meta))), ...tooNew]);
     const known = knownMapsOf(this.gamemode, settings.teamSize);
     // From the log: the same after a crash. Who only waits as a substitute has no say in who gets a seat.
     const admitted = new Set(state.teams.flatMap((team) => team.players));
@@ -2405,6 +2449,42 @@ export class TournamentService {
     });
     this.dmLater(outcome.dropped, TEXT.droppedNoCheckinDm(record.name));
     return started;
+  }
+
+  /**
+   * Who voted on the maps or the council, or stands for it, and played too few rated matches for that, see
+   * eligibility.ts. 'wait': that cannot be read, and the start waits for it. Only for minutes, everybody is there.
+   */
+  private async countVoters(
+    { record, meta }: TournamentSnapshot,
+    gone: ReadonlySet<string>,
+    patienceMs = startPatienceMs(this.gamemode),
+  ): Promise<ReadonlySet<string> | 'wait'> {
+    const voters = votersIn(meta).filter((playerId) => !gone.has(playerId));
+    if (voters.length === 0) return new Set();
+    const counted = await this.eligibility.count(voters, minimumOf(await this.weekly.read(), this.gamemode), {
+      failedAt: meta.checkin?.countFailedAt,
+      dueAt: meta.startAt,
+      patienceMs,
+      now: () => this.clock.now(),
+    });
+    if (counted.kind === 'known') return counted.tooNew;
+    const what = `the matches of the voters of ${record.name} (${record.id}) cannot be counted`;
+    console.error(`Tournament: ${what}:`, counted.error);
+    if (counted.kind === 'everybody') {
+      alertAdmins(`TOURNAMENT VOTES COUNTED WITHOUT THE MINIMUM OF MATCHES: ${what}`, counted.error);
+      return new Set();
+    }
+    if (counted.first) {
+      await this.mutate(record.id, (current) =>
+        current.phase === 'checkin' && current.checkin
+          ? { ...current, checkin: { ...current.checkin, countFailedAt: counted.since } }
+          : null,
+      );
+      const minutes = Math.round(patienceMs / 60_000);
+      alertAdmins(`TOURNAMENT START WAITS: ${what}. It starts in ${minutes} minutes at the latest`, counted.error);
+    }
+    return 'wait';
   }
 
   private rememberName(interaction: CouncilInteraction): void {

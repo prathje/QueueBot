@@ -149,7 +149,12 @@ describe('the message around the pictures', () => {
     const message = statusMessage(world);
     expect(message.embed?.description).toContain('**Start:** <t:');
     expect(message.embed?.description).toContain('**Phase:** 🟢');
-    expect(statusFieldNames(message)).toEqual(['Format', 'Players', 'Council election (3 seats)', 'To run']);
+    expect(statusFieldNames(message)).toEqual([
+      'Format',
+      'Players',
+      'Council election (3 seats, 3 votes needed)',
+      'To run',
+    ]);
     expect(message.buttons.map((button) => button.label)).toContain('Enrol');
   });
 
@@ -295,7 +300,12 @@ describe('without a picture', () => {
     await enrol(world, world.players('p3'));
     await world.advance(UPLOAD_MS + 5000);
     expect(message.fileNames).toEqual(['sign-ups.png']);
-    expect(statusFieldNames(message)).toEqual(['Format', 'Players', 'Council election (3 seats)', 'To run']);
+    expect(statusFieldNames(message)).toEqual([
+      'Format',
+      'Players',
+      'Council election (3 seats, 3 votes needed)',
+      'To run',
+    ]);
   });
 
   it('clicks are answered while a picture is being drawn', async () => {

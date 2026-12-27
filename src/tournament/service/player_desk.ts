@@ -9,6 +9,7 @@
 import { Guild, GuildMember, PermissionFlagsBits } from 'discord.js';
 import type { TournamentRecord } from '../storage/types';
 import { elect, stand, standDown } from './election';
+import { Eligibility, ELIGIBILITY_TEXT } from './eligibility';
 import { isActive, markNotified } from './enrolment';
 import { mapMenus, proposeMap, voteMaps } from './map_vote';
 import type { ServiceMeta } from './meta';
@@ -47,6 +48,8 @@ export interface PlayerDeskHost {
   ): Promise<{ record: TournamentRecord; meta: ServiceMeta }>;
   read(tournamentId: string): Promise<{ record: TournamentRecord; meta: ServiceMeta } | null>;
   lookUpMember(playerId: string): Promise<GuildMember | 'gone' | 'unknown'>;
+  /** Who may vote and contribute. */
+  eligibility: Eligibility;
   lookUpNames(playerIds: readonly string[]): Promise<Record<string, string>>;
   dmLater(playerIds: readonly string[], content: string): void;
 }
@@ -88,6 +91,7 @@ export class PlayerDesk {
             proposeMap(meta, playerId, map, this.host.knownMaps(settingsOf(record).teamSize), this.host.now()),
           PLAYER_TEXT.mapRefusal,
           PLAYER_TEXT.proposed(map),
+          true,
         );
       }),
       mv: maps(async (context, playerId) => {
@@ -99,12 +103,19 @@ export class PlayerDesk {
             menus.length > 1 ? menus.find(({ from }) => String(from) === (context.arg ?? '0')) : undefined;
           return voteMaps(meta, playerId, wanted, offered?.maps);
         };
-        return this.decide(context, 'mapVoting', change, PLAYER_TEXT.mapRefusal, PLAYER_TEXT.votedMaps(wanted.length));
+        return this.decide(
+          context,
+          'mapVoting',
+          change,
+          PLAYER_TEXT.mapRefusal,
+          PLAYER_TEXT.votedMaps(wanted.length),
+          wanted.length > 0,
+        );
       }),
       em: election(async () => null),
       es: election((context, playerId) => {
         const change = (meta: ServiceMeta) => stand(meta, playerId, this.host.now());
-        return this.decide(context, 'councilElection', change, PLAYER_TEXT.electionRefusal, PLAYER_TEXT.stands);
+        return this.decide(context, 'councilElection', change, PLAYER_TEXT.electionRefusal, PLAYER_TEXT.stands, true);
       }),
       ew: election((context, playerId) => {
         const change = (meta: ServiceMeta) => standDown(meta, playerId);
@@ -115,7 +126,7 @@ export class PlayerDesk {
         if (!wanted || wanted.length > 1) return TEXT.unknownAction;
         const change = (meta: ServiceMeta) => elect(meta, playerId, wanted[0] ?? null);
         const done = wanted.length > 0 ? PLAYER_TEXT.voted : PLAYER_TEXT.votedNobody;
-        return this.decide(context, 'councilElection', change, PLAYER_TEXT.electionRefusal, done);
+        return this.decide(context, 'councilElection', change, PLAYER_TEXT.electionRefusal, done, wanted.length > 0);
       }),
       tm: team(async () => null),
       // Opens the form; run() is only reached when that did not work.
@@ -246,12 +257,23 @@ export class PlayerDesk {
     ) => { ok: true; meta: ServiceMeta } | { ok: false; refusal: R },
     refused: (refusal: R) => string,
     done: string,
+    /** Only for who may vote and contribute; taking something back is for everybody. */
+    restricted = false,
   ): Promise<string> {
+    const asked = restricted ? this.host.eligibility.ask(context.interaction.user.id) : null;
+    const tooNew = asked && (await asked);
+    if (tooNew) return ELIGIBILITY_TEXT.refused(tooNew);
     const stored = await this.store(context, feature, (meta, record) => {
       const result = change(meta, record);
       return result.ok ? result.meta : refused(result.refusal);
     });
     return 'refusal' in stored ? stored.refusal : done;
+  }
+
+  /** The answer to a step, and what somebody needs who wants to vote. */
+  private async lead(context: ButtonContext, notice: string | null): Promise<string | null> {
+    const line = await this.host.eligibility.line(context.interaction.user.id);
+    return [notice, line].filter((part) => part !== null).join('\n') || null;
   }
 
   private async mapPanel(context: ButtonContext, notice: string | null): Promise<ButtonReply> {
@@ -261,13 +283,14 @@ export class PlayerDesk {
     if (refusal) return refusal;
     const settings = settingsOf(found.record);
     const known = this.host.knownMaps(settings.teamSize);
+    const lead = await this.lead(context, notice);
     return mapPanel(
       context.tournamentId,
       found.meta,
       context.interaction.user.id,
       known,
       runSettingsOf(settings),
-      notice,
+      lead,
     );
   }
 
@@ -280,7 +303,8 @@ export class PlayerDesk {
     const names = new Map(Object.entries(await this.host.lookUpNames(shown)));
     const rules = runSettingsOf(settingsOf(found.record));
     const playerId = context.interaction.user.id;
-    return electionPanel(context.tournamentId, found.meta, playerId, rules, notice, names, page);
+    const lead = await this.lead(context, notice);
+    return electionPanel(context.tournamentId, found.meta, playerId, rules, lead, names, page);
   }
 
   private async changeTeam(

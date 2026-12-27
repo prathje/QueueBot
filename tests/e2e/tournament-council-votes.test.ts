@@ -87,7 +87,7 @@ describe('closing the poll early', () => {
     expect((await deputy.click(pollConsole(world), 'Undo')).content).toMatch(/^Undone/);
     await world.advance(MESSAGE_UPDATE_MS);
     expect(pollOf(world)).toMatchObject({ state: 'open', closesAt: POLL_CLOSE, decidesAt: POLL_CLOSE });
-    expect(pollConsole(world).buttons.map((button) => button.label)).toEqual(['Log']);
+    expect(pollConsole(world).buttons.map((button) => button.label)).toEqual(['Who may vote', 'Log']);
   });
 
   it('undone, closed again: the old Undo button does not open the poll a second time', async () => {

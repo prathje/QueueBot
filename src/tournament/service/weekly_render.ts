@@ -3,6 +3,7 @@ import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, StringSelec
 import { inlineName } from '../format';
 import { formatDateTime } from '../image/time_labels';
 import type { Poll } from './cycle_data';
+import { ELIGIBILITY_TEXT } from './eligibility';
 import { buttonId } from './ids';
 import type { StatusPayload } from './render';
 import { discordTime, discordTimeWithRelative } from './time';
@@ -24,7 +25,8 @@ function slotLines(poll: Poll): string {
     .join('\n');
 }
 
-export function renderPoll(poll: Poll, mode: string, now: number): StatusPayload {
+/** `minMatches`: the rated queue matches a voter has to have, see eligibility.ts. */
+export function renderPoll(poll: Poll, mode: string, now: number, minMatches: number): StatusPayload {
   const open = poll.state === 'open' && now < poll.closesAt;
   const needed = playersNeeded(poll);
   const size = poll.teamSize === 1 ? '1v1' : `teams of ${poll.teamSize}`;
@@ -34,11 +36,7 @@ export function renderPoll(poll: Poll, mode: string, now: number): StatusPayload
       `Pick **every** time you could play (${size}). You can change your picks until the poll closes ` +
         `${discordTimeWithRelative(poll.closesAt)}.`,
       `The time with the most players wins if at least **${needed} players** picked it.`,
-      ...(poll.minMatches
-        ? [
-            `Only votes of players with at least ${plural(poll.minMatches, 'rated queue match', 'rated queue matches')} here count.`,
-          ]
-        : []),
+      ...(minMatches > 0 ? [`Only votes of ${ELIGIBILITY_TEXT.rule(minMatches)} here count.`] : []),
     );
   } else if (poll.state === 'open') {
     lines.push(
@@ -104,7 +102,7 @@ export const votedDm = (name: string, startAt: number, channelId: string): strin
   `signed up. Check-in opens shortly before the start. If you cannot play, press **Withdraw** in <#${channelId}>.`;
 
 /** The poll in the council channel: how it stands. Closing it early is for administrators, see closePanel. */
-export function renderPollConsole(poll: Poll, mode: string, now: number): StatusPayload {
+export function renderPollConsole(poll: Poll, mode: string, now: number, minMatches: number): StatusPayload {
   const open = poll.state === 'open' && now < poll.closesAt;
   const embed = new EmbedBuilder()
     .setTitle(`🗳️ ${mode} Weekly: time poll`.slice(0, 256))
@@ -112,7 +110,7 @@ export function renderPollConsole(poll: Poll, mode: string, now: number): Status
       open
         ? `Open until ${discordTimeWithRelative(poll.closesAt)}. ${plural(countVoters(poll), 'player')} voted, ` +
             `${playersNeeded(poll)} are needed at one time. An administrator can close it early with ` +
-            '`/tournament_close_poll`.'
+            `\`/tournament_close_poll\`.\nWho may vote and contribute: **${ELIGIBILITY_TEXT.rule(minMatches)}**.`
         : poll.state === 'open'
           ? `Closed. The time is decided ${discordTimeWithRelative(poll.decidesAt)}` +
             `${poll.waitingFor ? ', or when the current tournament is over' : ''}.`
@@ -126,6 +124,10 @@ export function renderPollConsole(poll: Poll, mode: string, now: number): Status
     embeds: [embed],
     components: [
       new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(buttonId(poll.id, 'qs'))
+          .setLabel('Who may vote')
+          .setStyle(ButtonStyle.Secondary),
         new ButtonBuilder().setCustomId(buttonId(poll.id, 'c_log')).setLabel('Log').setStyle(ButtonStyle.Secondary),
       ),
     ],
@@ -167,9 +169,6 @@ export const POLL_TEXT = {
   malformed: 'That is not one of the times of this poll.',
   adminOnly: 'Only an administrator of the server can close the poll early. Nothing was changed.',
   notStored: '⚠️ Your vote may not have been saved (the storage failed). Please try again in a moment.',
-  tooNew: (played: number, needed: number): string =>
-    `⚠️ They do not count yet: you have ${played} of the ${needed} rated queue matches in this gamemode that a vote ` +
-    'needs. They count if you have them when the poll closes.',
   picks(poll: Poll, playerId: string): string {
     const picks = Object.prototype.hasOwnProperty.call(poll.votes, playerId) ? poll.votes[playerId] : {};
     const times = Object.keys(picks)

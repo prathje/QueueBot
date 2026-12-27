@@ -65,6 +65,8 @@ export interface CheckinRecord {
   downMs: number;
   /** An administrator chose to start after this many minutes: no more check-in than that is owed to the players. */
   shortenedTo?: number;
+  /** Since when the matches of the voters cannot be counted; about this start only if not from before `startAt`. */
+  countFailedAt?: number;
   /** How often the start was postponed because the bot had been down, see MAX_POSTPONEMENTS. */
   postponements?: number;
 }

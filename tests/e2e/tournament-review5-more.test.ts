@@ -358,7 +358,10 @@ describe('the count of matches fails', () => {
   const poll = async (weekly = {}): Promise<void> => {
     world = await startWithOneVote({ gamemodes: weeklyGamemodes({ minRatedMatchesToVote: 1, ...weekly }) });
     players = world.players(...NAMES);
+    // They voted when it could not be looked up whether they may.
+    const repair = breakCount();
     await pickAll(world, players.slice(0, 4), 1);
+    repair();
   };
   const breakCount = (): (() => void) => {
     const { MatchResult } = models();

@@ -2,6 +2,7 @@
  * What the Discord layer keeps per gamemode between tournaments, in the store's GamemodeData: the time poll of the
  * weekly tournament. Plain JSON with string ids and epoch milliseconds, versioned like the meta of a tournament.
  */
+import type { RuleAction } from './eligibility';
 import { MetaVersionError } from './meta';
 import type { PostRecord } from './seat_record';
 import type { Ballots } from './weekly';
@@ -50,8 +51,6 @@ export interface Poll extends Ballots {
   slots: number[];
   teamSize: number;
   minTeams: number;
-  /** Rated queue matches a player needs for their vote to count. Absent: none. */
-  minMatches?: number;
   /** Since when they cannot be counted; about this decision only if it is not from before `decidesAt`. */
   countFailedAt?: number;
   messageId: string | null;
@@ -87,6 +86,8 @@ export interface CycleData {
   unposted?: ClosedPoll[];
   /** By tournament. */
   followUps?: Record<string, FollowUp>;
+  /** What the council decided about who may vote, see eligibility.ts. */
+  ruleActions?: RuleAction[];
   /** Whatever else is stored (by other parts of the layer) stays. */
   [key: string]: unknown;
 }

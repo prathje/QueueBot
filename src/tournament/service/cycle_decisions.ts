@@ -1,10 +1,11 @@
 /**
  * The council's decisions that belong to the gamemode and not to one tournament: closing the time poll early, and who
- * loses (or gets back) a seat in the council. In the same words, posts and log as all the others. Pure.
+ * loses (or gets back) a seat in the council, and who may vote. In the same words, posts and log as all the others. Pure.
  */
 import type { ActionRowBuilder, ButtonBuilder } from 'discord.js';
 import { Decision, undoRow } from './council_render';
 import { ClosedPoll, CycleData, hasPostsLeft } from './cycle_data';
+import { ELIGIBILITY_TEXT, ruleActionsOf } from './eligibility';
 import { PostRecord, SeatAction, seatActionsOf, seatsOf } from './seat_record';
 import { discordTimeWithRelative } from './time';
 import { playersNeeded, undoRow as pollUndoRow } from './weekly_render';
@@ -132,6 +133,57 @@ function pollDecisions(poll: ClosedPoll, isOpen: boolean): CycleDecision[] {
   });
 }
 
+const setRulePost =
+  (id: string, key: 'post' | 'undoPost') =>
+  (data: CycleData, post: PostRecord): CycleData => ({
+    ...data,
+    ruleActions: ruleActionsOf(data).map((action) => (action.id === id ? { ...action, [key]: post } : action)),
+  });
+
+/** Who may vote, see eligibility.ts. */
+function ruleDecisions(data: CycleData): CycleDecision[] {
+  return ruleActionsOf(data).flatMap((action) => {
+    const { id, by, before, after, undoneBy } = action;
+    const undoId = `${id}-undo`;
+    const text = `let only ${ELIGIBILITY_TEXT.rule(after)} vote and contribute (before: ${ELIGIBILITY_TEXT.rule(before)})`;
+    const said = after === 0 ? text.replace('let only everybody', 'let everybody') : text;
+    const changed: CycleDecision = {
+      key: `rule:${id}`,
+      current: true,
+      post: action.post,
+      row: pollUndoRow(action.on, 'qu', id),
+      setPost: setRulePost(id, 'post'),
+      decision: {
+        id,
+        at: action.at,
+        actor: by,
+        text: said,
+        undone: undoneBy ? { id: undoId, by: undoneBy.by } : null,
+        undoable: true,
+        events: [],
+      },
+    };
+    if (!undoneBy) return [changed];
+    const undone: CycleDecision = {
+      key: `rule:${undoId}`,
+      current: true,
+      post: action.undoPost,
+      row: null,
+      setPost: setRulePost(id, 'undoPost'),
+      decision: {
+        id: undoId,
+        at: undoneBy.at,
+        actor: undoneBy.by,
+        text: `undid \`${id}\` (<@${by}> ${said})`,
+        undone: null,
+        undoable: false,
+        events: [],
+      },
+    };
+    return [changed, undone];
+  });
+}
+
 /** Oldest first. */
 export function cycleDecisions(data: CycleData): CycleDecision[] {
   const { poll, unposted } = data;
@@ -139,5 +191,6 @@ export function cycleDecisions(data: CycleData): CycleDecision[] {
     ...(unposted ?? []).flatMap((old) => pollDecisions(old, false)),
     ...(poll ? pollDecisions(poll, poll.state === 'open') : []),
     ...seatDecisions(data),
+    ...ruleDecisions(data),
   ].sort((a, b) => a.decision.at - b.decision.at);
 }

@@ -18,6 +18,7 @@ import type { TournamentRecord } from '../storage/types';
 import { inlineName } from '../format';
 import { NOT_COUNCIL, Panel } from './council';
 import { CycleData, emptyCycle, parseCycle, Poll, PollAction, pollIsDone, withPoll } from './cycle_data';
+import { Eligibility, ELIGIBILITY_TEXT, minimumOf } from './eligibility';
 import { buttonId } from './ids';
 import type { ServiceMeta } from './meta';
 import { customIdsOf, OwnPosts } from './own_posts';
@@ -25,7 +26,7 @@ import type { StatusPayload } from './render';
 import type { ButtonContext } from './service';
 import { isGone, StatusMessage } from './status_message';
 import { discordTime, discordTimeWithRelative } from './time';
-import { forEachBounded, withTimeout } from './timeout';
+import { forEachBounded } from './timeout';
 import { countVoters, decidePoll, pollTimes, vote, weeklySetupOf, WeeklySettings } from './weekly';
 import {
   closePanel,
@@ -48,8 +49,6 @@ const MAX_WRITE_ATTEMPTS = 6;
 const MAX_ATTEMPTS = 5;
 const LOOKUPS = 8;
 const LOOKUP_MS = 15 * 1000;
-/** Counting the matches of all voters may take this long. The service's lock is held meanwhile. */
-const COUNT_MS = 60 * 1000;
 const DECIDED =
   'The time is decided and the tournament exists. To take that back, cancel the tournament on its console: a new poll ' +
   'opens then.';
@@ -85,8 +84,8 @@ export interface CycleHost {
   lookUpMember(playerId: string): Promise<GuildMember | 'gone' | 'unknown'>;
   /** Creates the tournament of a poll (under the lock, which the caller holds). Rejects when that did not work. */
   createWeekly(order: WeeklyOrder): Promise<{ record: TournamentRecord; meta: ServiceMeta }>;
-  /** How many rated queue matches the player played in this gamemode, counted up to `atMost`. */
-  ratedQueueMatches(playerId: string, atMost: number): Promise<number>;
+  /** Who may vote. */
+  eligibility: Eligibility;
   loadTournament(id: string): Promise<{ record: TournamentRecord; meta: ServiceMeta } | null>;
   dmLater(playerIds: readonly string[], content: string): void;
   /** Something became due: the tick should come soon (and often). */
@@ -120,6 +119,11 @@ export class WeeklyCycle {
   /** Whether a custom id with this id is about a poll of this gamemode, the current one or one before. */
   knows(id: string): boolean {
     return this.data.poll?.id === id || this.data.past.includes(id);
+  }
+
+  /** The rated queue matches whoever votes needs, as last read. */
+  minimum(): number {
+    return minimumOf(this.data, this.host.gamemode);
   }
 
   getPoll(): Poll | null {
@@ -262,7 +266,6 @@ export class WeeklyCycle {
       timezone: settings.timezone,
       teamSize: this.host.teamSize(),
       minTeams: settings.minTeams,
-      ...(settings.minMatches > 0 ? { minMatches: settings.minMatches } : {}),
       votes: {},
       nextSeq: 0,
       messageId: null,
@@ -360,7 +363,7 @@ export class WeeklyCycle {
   }
 
   /**
-   * Whose votes do not count because they played too few matches, see `minMatches`. While that cannot be looked up
+   * Whose votes do not count because they played too few matches, see eligibility.ts. While that cannot be looked up
    * nothing is decided ('wait'): the next tick asks again. Not for ever, a week without a tournament would be worse than
    * one new account that votes: after `countPatienceMs` every vote counts, and the administrators are told.
    */
@@ -370,42 +373,27 @@ export class WeeklyCycle {
     left: ReadonlySet<string>,
   ): Promise<Set<string> | 'wait'> {
     const { host } = this;
-    const { minMatches = 0 } = poll;
-    const tooNew = new Set<string>();
-    if (minMatches === 0) return tooNew;
     const voters = Object.keys(poll.votes).filter((playerId) => !left.has(playerId));
-    try {
-      await withTimeout(
-        (async () => {
-          for (const playerId of voters) {
-            if ((await host.ratedQueueMatches(playerId, minMatches)) < minMatches) tooNew.add(playerId);
-          }
-        })(),
-        COUNT_MS,
-        'counting the matches of the voters',
-      );
-      return tooNew;
-    } catch (error) {
-      const now = host.now();
-      const known = poll.countFailedAt !== undefined && poll.countFailedAt >= poll.decidesAt;
-      const since = known ? (poll.countFailedAt as number) : now;
-      const until = since + settings.countPatienceMs;
-      const what = `The matches of the voters in the weekly poll of ${host.gamemode.id} cannot be counted`;
-      console.error(`${what}:`, error);
-      if (now >= until) {
-        alertAdmins(
-          `WEEKLY DECIDED WITH EVERY VOTE: ${what}, so minRatedMatchesToVote was left aside this time`,
-          error,
-        );
-        return new Set();
-      }
-      if (!known) {
-        await this.mutatePoll(poll.id, (current) => ({ ...current, countFailedAt: now }));
-        const minutes = Math.round(settings.countPatienceMs / 60_000);
-        alertAdmins(`WEEKLY POLL WAITS: ${what}. It is tried again; in ${minutes} minutes every vote counts`, error);
-      }
-      return 'wait';
+    const counted = await host.eligibility.count(voters, this.minimum(), {
+      failedAt: poll.countFailedAt,
+      dueAt: poll.decidesAt,
+      patienceMs: settings.countPatienceMs,
+      now: () => host.now(),
+    });
+    if (counted.kind === 'known') return counted.tooNew;
+    const { error } = counted;
+    const what = `The matches of the voters in the weekly poll of ${host.gamemode.id} cannot be counted`;
+    console.error(`${what}:`, error);
+    if (counted.kind === 'everybody') {
+      alertAdmins(`WEEKLY DECIDED WITH EVERY VOTE: ${what}, so the minimum of matches was left aside this time`, error);
+      return new Set();
     }
+    if (counted.first) {
+      await this.mutatePoll(poll.id, (current) => ({ ...current, countFailedAt: counted.since }));
+      const minutes = Math.round(settings.countPatienceMs / 60_000);
+      alertAdmins(`WEEKLY POLL WAITS: ${what}. It is tried again; in ${minutes} minutes every vote counts`, error);
+    }
+    return 'wait';
   }
 
   /** What follows a poll that is over; every part once, and repeated by the tick until it worked. */
@@ -439,8 +427,13 @@ export class WeeklyCycle {
       const now = host.now();
       let failed = false;
       for (const [message, id, channel, payload] of [
-        [this.message, current.messageId, host.weeklyChannel(), renderPoll(current, host.mode, now)],
-        [this.console, current.consoleId, host.councilChannel(), renderPollConsole(current, host.mode, now)],
+        [this.message, current.messageId, host.weeklyChannel(), renderPoll(current, host.mode, now, this.minimum())],
+        [
+          this.console,
+          current.consoleId,
+          host.councilChannel(),
+          renderPollConsole(current, host.mode, now, this.minimum()),
+        ],
       ] as const) {
         if ((await this.attach(message, id, channel)) === 'failed') failed = true;
         else if (message.messageId === id && (await message.finish(view(payload), null)) === 'failed') failed = true;
@@ -527,7 +520,7 @@ export class WeeklyCycle {
   }
 
   /** Shows the poll as last seen (debounced). */
-  private render(): void {
+  render(): void {
     const { poll } = this.data;
     if (poll?.state !== 'open') return;
     const { host } = this;
@@ -542,11 +535,12 @@ export class WeeklyCycle {
   private payloadOf(key: 'messageId' | 'consoleId', poll: Poll): StatusPayload {
     const now = this.host.now();
     const { mode } = this.host;
+    const minimum = this.minimum();
     // What the clock changes: whether the poll is open, and (by the hour is often enough) how a date is written.
-    const print = JSON.stringify([poll, mode, now < poll.closesAt, Math.floor(now / 3_600_000)]);
+    const print = JSON.stringify([poll, mode, minimum, now < poll.closesAt, Math.floor(now / 3_600_000)]);
     const last = this.rendered.get(key);
     if (last?.print === print) return last.payload;
-    const payload = (key === 'messageId' ? renderPoll : renderPollConsole)(poll, mode, now);
+    const payload = (key === 'messageId' ? renderPoll : renderPollConsole)(poll, mode, now, minimum);
     this.rendered.set(key, { print, payload });
     return payload;
   }
@@ -558,6 +552,10 @@ export class WeeklyCycle {
     const { interaction, tournamentId: pollId } = context;
     const playerId = interaction.user.id;
     const found: { answer: string | null } = { answer: null };
+    // Taking everything back is always fine.
+    const asked = slots !== null && slots.length > 0 ? this.host.eligibility.ask(playerId) : null;
+    const tooNew = asked && (await asked);
+    if (tooNew) return ELIGIBILITY_TEXT.refused(tooNew);
     try {
       await this.host.locked(async () => {
         await this.mutate((data) => {
@@ -592,19 +590,8 @@ export class WeeklyCycle {
     this.render();
     const { poll } = this.data;
     if (poll?.id !== pollId) return POLL_TEXT.over;
-    return POLL_TEXT.picks(poll, playerId) + (await this.tooNewNote(poll, playerId));
-  }
-
-  /** Says so when the vote of the player does not count (yet), see `minMatches`. */
-  private async tooNewNote({ votes, minMatches = 0 }: Poll, playerId: string): Promise<string> {
-    if (minMatches === 0 || !Object.prototype.hasOwnProperty.call(votes, playerId)) return '';
-    try {
-      const played = await this.host.ratedQueueMatches(playerId, minMatches);
-      return played < minMatches ? `\n${POLL_TEXT.tooNew(played, minMatches)}` : '';
-    } catch (error) {
-      console.error(`Could not count the matches of ${playerId}:`, error);
-      return '';
-    }
+    const line = await this.host.eligibility.line(playerId);
+    return POLL_TEXT.picks(poll, playerId) + (line ? `\n${line}` : '');
   }
 
   // --- the council -------------------------------------------------------------------------------------------------

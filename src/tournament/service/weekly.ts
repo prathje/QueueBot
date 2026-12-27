@@ -7,6 +7,7 @@
  * to fill the smallest tournament; otherwise the week is skipped.
  */
 import type { GamemodeConfig, WeeklyConfig, WeeklyMoment, Weekday } from '../../types';
+import { configuredMinimum, isMinimum, MAX_MIN_MATCHES } from './eligibility';
 import { applyEnrolment, CapacityRules, markNotified, Roster } from './enrolment';
 import { DEFAULT_CHECKIN_MINUTES, MAX_CHECKIN_MINUTES, MAX_NAME_LENGTH } from './limits';
 import { DEFAULT_TIMEZONE, isValidTimeZone, parseLocalDateTime, wallClockAt } from './time';
@@ -35,8 +36,6 @@ export interface WeeklySettings {
   lockDelayMs: number;
   /** So many full teams must have picked a time for it to take place. */
   minTeams: number;
-  /** Rated queue matches a player needs for their vote to count; 0: none. */
-  minMatches: number;
   /** So long the decision waits for that count when it fails. */
   countPatienceMs: number;
   autoEnrolVoters: boolean;
@@ -59,7 +58,6 @@ export function weeklySetupOf(gamemode: GamemodeConfig): WeeklySetup {
     slots: [...(config.slots ?? DEFAULT_SLOTS)],
     lockDelayMs: (config.lockDelayMinutes ?? 0) * 60_000,
     minTeams: config.minTeams ?? 4,
-    minMatches: config.minRatedMatchesToVote ?? 0,
     countPatienceMs: (config.matchCountPatienceMinutes ?? 60) * 60_000,
     autoEnrolVoters: config.autoEnrolVoters ?? gamemode.tournament?.settings?.base?.autoEnrollVoters ?? true,
     checkinMinutes: config.checkInMinutes ?? gamemode.tournament?.checkinMinutes ?? DEFAULT_CHECKIN_MINUTES,
@@ -79,7 +77,9 @@ export function weeklySetupOf(gamemode: GamemodeConfig): WeeklySetup {
   }
   if (!whole(settings.lockDelayMs / 60_000, 0, 24 * 60)) issues.push('lockDelayMinutes must be from 0 to 1440');
   if (!whole(settings.minTeams, 2, 64)) issues.push('minTeams must be from 2 to 64');
-  if (!whole(settings.minMatches, 0, 1000)) issues.push('minRatedMatchesToVote must be from 0 to 1000');
+  if (!isMinimum(configuredMinimum(gamemode))) {
+    issues.push(`minRatedMatches (or minRatedMatchesToVote) must be from 0 to ${MAX_MIN_MATCHES}`);
+  }
   if (!whole(settings.countPatienceMs / 60_000, 0, 24 * 60)) {
     issues.push('matchCountPatienceMinutes must be from 0 to 1440');
   }

@@ -534,7 +534,7 @@ export function renderConsole(
       ),
       row(
         ...(started ? [paused ? button('c_resume', 'Resume', ButtonStyle.Success) : button('c_pause', 'Pause')] : []),
-        ...(started ? [] : [button('c_postpone', 'Postpone the start')]),
+        ...(started ? [] : [button('c_postpone', 'Postpone the start'), button('qs', 'Who may vote')]),
         ...(warnings.length > 0 ? [button('c_warnings', 'Warnings')] : []),
         button('c_log', 'Log'),
         button('c_cancel', 'Cancel the tournament', ButtonStyle.Danger),

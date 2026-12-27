@@ -32,6 +32,7 @@ import {
   weeklyGamemodes,
   weeklyTexts,
   closePoll,
+  startWithOneVote,
 } from './weekly_helpers';
 
 let world: World;
@@ -167,6 +168,7 @@ describe('minRatedMatchesToVote', () => {
     await played(fakes, 3, { tournamentId: 't', encounterId: 'e', gameNumber: 1 });
     expect(pollMessage(world).text).toContain('at least 2 rated queue matches');
     expect((await pick(world, fakes[0], 1)).content).toContain('1 of the 2');
+    expect(pollOf(world).votes).toEqual({});
     await pickAll(world, fakes.slice(1), 1);
     expect((await pick(world, honest[0], 4)).content).not.toContain('do not count');
     await pickAll(world, honest.slice(1), 4);
@@ -179,13 +181,14 @@ describe('minRatedMatchesToVote', () => {
 
   it('a week with votes of new accounts only is skipped; a failing database decides nothing', async () => {
     await begin({ minRatedMatchesToVote: 1 });
-    await pickAll(world, world.players(...HONEST), 1);
     const { MatchResult } = (world as any).db.models;
     const { find } = MatchResult;
     const { id } = pollOf(world);
     MatchResult.find = () => {
       throw new Error('away');
     };
+    // Nobody is turned away because the bot cannot look: these votes are looked at when they are counted.
+    await pickAll(world, world.players(...HONEST), 1);
     await passClose(world);
     expect(pollOf(world)).toMatchObject({ id, state: 'open' });
     MatchResult.find = find;
@@ -211,7 +214,7 @@ it('a player who writes what the bot would post does not keep it from posting', 
 });
 
 it('the start of a large tournament: maps and council are named, no mention is cut, it is one message', async () => {
-  world = await World.start();
+  world = await startWithOneVote();
   const players = world.players(...Array.from({ length: 80 }, (_, n) => `a-player-with-a-long-name-${n}`));
   await createTournament(world, { name: 'Test Cup', team_size: 2 });
   await enrol(world, players);
