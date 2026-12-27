@@ -12,6 +12,7 @@ This project runs on Node.js and uses MongoDB for persistent storage. The discor
 - **Match Flow**: Complete match lifecycle from ready-up to result voting
 - **Voice Channels**: Automatic team voice channel creation
 - **Startup Reset**: Automatically cancels all matches and clears player states on restart
+- **Reasons reach the players**: `/match_force_result` posts the reason in the match channel, `/match_cancel` sends it by DM and tells the administrator whom it did not reach (reasons: up to 300 characters, map names: up to 64)
 - **Database**: MongoDB integration for persistent state management
 - **Tournaments**: created by administrators, or every week by a poll; with premade teams, a map vote and an elected council
 
