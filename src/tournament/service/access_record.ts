@@ -8,6 +8,7 @@
  */
 import type { CycleData } from './cycle_data';
 import { Access, isFinal, PostRecord, seatsOf, withSeats } from './seat_record';
+import { markUndone } from './undo_marks';
 
 /** What the own overwrite of a player says about seeing the council channel. */
 export type View = 'allow' | 'deny' | null;
@@ -145,32 +146,25 @@ export function withoutAccess(
   input: { by: string; at: number },
   now: (playerId: string) => { view: View; byRole: boolean },
 ): CycleData | null {
-  const actions = [...accessActionsOf(data)];
-  const target = actions.find((action) => action.id === id && !action.undoneBy);
+  const known = accessActionsOf(data);
+  const target = known.find((action) => action.id === id && !action.undoneBy);
   if (!target) return null;
   const { playerId, on } = target;
-  const undo = nextId(data);
-  const toggle = (which: string | undefined, undoneBy: string | undefined): void => {
-    const index = actions.findIndex((action) => action.id === which);
-    if (index < 0) return;
-    const { undoneBy: _old, ...rest } = actions[index];
-    actions[index] = { ...rest, ...(undoneBy ? { undoneBy } : {}) };
-    if (rest.type === 'undo') toggle(rest.target, undoneBy ? undefined : rest.id);
-  };
-  toggle(target.id, undo);
-
-  const [was, is] = [standingAccess(accessActionsOf(data), playerId), standingAccess(actions, playerId)];
   const { view, byRole } = now(playerId);
+  const undo: AccessAction = {
+    ...{ id: nextId(data), type: 'undo', at: input.at, by: input.by, playerId, on, target: target.id },
+    before: accessNow(data, playerId, view),
+  };
+  const actions = markUndone(known, undo, (action) => action.id);
+
+  const [was, is] = [standingAccess(known, playerId), standingAccess(actions, playerId)];
   let next: CycleData = { ...data, accessActions: actions };
   // An older decision that did not count: nothing changes about the channel.
   if (is?.id !== was?.id && !changedSince(data, playerId, view)) {
     if (is) next = decided(next, playerId, is.type as 'add' | 'remove', byRole, input.at);
     else next = restored(next, playerId, originally(actions, playerId), view, input.at);
   }
-  return append(next, {
-    ...{ id: undo, type: 'undo', at: input.at, by: input.by, playerId, on, target: target.id },
-    before: accessNow(data, playerId, view),
-  });
+  return append(next, undo);
 }
 
 /** As it was before the first decision. What an election says since then comes on top, by itself (seats.ts). */

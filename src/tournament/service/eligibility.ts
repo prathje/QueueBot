@@ -13,6 +13,7 @@
 import type { GamemodeConfig } from '../../types';
 import type { CycleData } from './cycle_data';
 import type { PostRecord } from './seat_record';
+import { markUndone } from './undo_marks';
 import { withTimeout } from '../../utils/timeout';
 import { plural } from '../../utils/text';
 
@@ -102,16 +103,6 @@ export function withRule(data: CycleData, action: Omit<RuleAction, 'id'>): Cycle
   return withAction(data, [...actions, { id: nextId(actions), ...action }]);
 }
 
-/** Marks an action as undone (or as standing again); an undo that is undone brings its own target back. */
-function toggle(actions: RuleAction[], id: string | undefined, undoneBy: RuleAction['undoneBy']): void {
-  const index = actions.findIndex((action) => action.id === id);
-  if (index < 0) return;
-  const { undoneBy: _old, ...rest } = actions[index];
-  actions[index] = { ...rest, ...(undoneBy ? { undoneBy } : {}) };
-  if (rest.type === 'undo')
-    toggle(actions, rest.target, undoneBy ? undefined : { by: rest.by, at: rest.at, id: rest.id });
-}
-
 /**
  * Takes a decision back, also one that took another one back. Null: there is no such decision, or it was taken back
  * already.
@@ -123,17 +114,16 @@ export function withoutRule(
   at: number,
   gamemode: Pick<GamemodeConfig, 'tournament'>,
 ): CycleData | null {
-  const actions = [...ruleActionsOf(data)];
-  const target = actions.find((action) => action.id === id && !action.undoneBy);
+  const known = ruleActionsOf(data);
+  const target = known.find((action) => action.id === id && !action.undoneBy);
   if (!target) return null;
-  const undo = nextId(actions);
-  toggle(actions, target.id, { by, at, id: undo });
   const before = minimumOf(data, gamemode);
+  const undo: RuleAction = {
+    ...{ id: nextId(known), type: 'undo', target: target.id, at, by, before, after: before, on: target.on },
+  };
+  const actions = markUndone(known, undo, (action) => ({ by: action.by, at: action.at, id: action.id }));
   const after = minimumOf({ ...data, ruleActions: actions }, gamemode);
-  return withAction(data, [
-    ...actions,
-    { id: undo, type: 'undo', target: target.id, at, by, before, after, on: target.on },
-  ]);
+  return withAction(data, [...actions, { ...undo, after }]);
 }
 
 const matches = (needed: number): string => plural(needed, 'rated queue match');

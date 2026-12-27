@@ -10,6 +10,7 @@ import type { CycleData } from './cycle_data';
 import { electionOf, rankingOf, seatedBy } from './election';
 import type { ServiceMeta } from './meta';
 import type { TournamentState } from '../types';
+import { markUndone } from './undo_marks';
 
 /**
  * What became of the access of somebody who was elected.
@@ -192,21 +193,11 @@ export function withElection(
   return { ...data, seats: fresh };
 }
 
-/** Marks an action as undone (or as standing again); an undo that is undone brings its own target back. */
-function toggle(actions: SeatAction[], id: string | undefined, undoneBy: string | undefined): void {
-  const index = actions.findIndex((action) => action.id === id);
-  if (index < 0) return;
-  const { undoneBy: _old, ...rest } = actions[index];
-  actions[index] = { ...rest, ...(undoneBy ? { undoneBy } : {}) };
-  if (rest.type === 'undo') toggle(actions, rest.target, undoneBy ? undefined : id);
-}
-
 export function withSeatAction(data: CycleData, action: Omit<SeatAction, 'id'>): CycleData {
-  const actions = [...seatActionsOf(data)];
-  const last = Number(ID.exec(actions[actions.length - 1]?.id ?? '')?.[1] ?? 0);
-  const id = `s${last + 1}`;
-  if (action.type === 'undo') toggle(actions, action.target, id);
-  actions.push({ id, ...action });
+  const before = seatActionsOf(data);
+  const last = Number(ID.exec(before[before.length - 1]?.id ?? '')?.[1] ?? 0);
+  const added: SeatAction = { id: `s${last + 1}`, ...action };
+  const actions = [...(action.type === 'undo' ? markUndone(before, added, ({ id }) => id) : before), added];
   // Never one that says who has a seat, nor one whose post is still to come.
   const about = new Set(electionsOf(storedSeats(data)).map(({ tournamentId }) => tournamentId));
   const old = actions.slice(0, -KEPT_ACTIONS).filter((known) => !known.post || about.has(known.tournamentId));

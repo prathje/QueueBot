@@ -233,6 +233,25 @@ describe('what the players did in the meantime stays', () => {
     expect(undo(meta, 'm1', now + 3)).toMatch(/None of its players is free/);
   });
 
+  it('two undos of a removal: taking one of them back changes nothing, and does not count as another removal', () => {
+    let meta = must(remove(signedUp(), 'removed', '4', now));
+    // m2 and m4 let them back in, m3 barred them again in between.
+    meta = undone(meta, ['m1', 'm2', 'm1'], now + 1);
+    expect(teamById(meta, 'p1')).not.toBeNull();
+    expect(meta.enrolments['4']).toMatchObject({ status: 'enrolled', teamId: 'p1' });
+    // m5 makes m2 stand again, m6 takes it back: m4 stands all the time.
+    meta = undone(meta, ['m3', 'm2'], now + 5);
+    expect(meta.enrolments['4']).toMatchObject({ status: 'enrolled', teamId: 'p1' });
+    // They leave the team themselves: the undo of something else does not put them back.
+    meta = settleTeams({
+      ...meta,
+      enrolments: { ...meta.enrolments, '4': { ...meta.enrolments['4'], teamId: undefined } },
+    });
+    meta = must(remove(meta, 'removed', '5', now + 8));
+    meta = undone(meta, ['m7'], now + 9);
+    expect(meta.enrolments['4'].teamId).toBeUndefined();
+  });
+
   it('a check-in for a start that was moved away does not come back with its player', () => {
     let meta = move(signedUp(), now + 10 * MINUTE, now);
     expect(meta.phase).toBe('checkin');

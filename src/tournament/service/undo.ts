@@ -25,27 +25,20 @@ import {
   teamsOf,
 } from './teams';
 import { discordTimeWithRelative } from './time';
+import { markUndone, undoneIn } from './undo_marks';
 import { inlineName } from '../format';
 import { mention } from '../../utils/test_players';
 import { plural } from '../../utils/text';
 
-/** Marks an action as undone (or as standing again); an undo that is undone brings its own target back. */
-function toggle(actions: CouncilAction[], id: string, undoneBy: string | undefined): void {
-  const index = actions.findIndex((action) => action.id === id);
-  if (index < 0) return;
-  const { undoneBy: _old, ...rest } = actions[index];
-  actions[index] = { ...rest, ...(undoneBy ? { undoneBy } : {}) };
-  const { type, target } = actions[index];
-  if (type === 'undo' && target) toggle(actions, target, undoneBy ? undefined : id);
-}
+const afterUndo = (actions: readonly CouncilAction[], undo: CouncilAction): CouncilAction[] =>
+  markUndone(actions, undo, ({ id }) => id);
 
 /** The meta with one more action in its record. */
 export function withAction(meta: ServiceMeta, action: Omit<CouncilAction, 'id'>): ServiceMeta {
-  const actions = [...(meta.council?.actions ?? [])];
-  const id = `m${actions.length + 1}`;
-  if (action.type === 'undo' && action.target) toggle(actions, action.target, id);
-  actions.push({ id, ...action });
-  return { ...meta, council: { ...meta.council, actions } };
+  const actions = meta.council?.actions ?? [];
+  const added: CouncilAction = { id: `m${actions.length + 1}`, ...action };
+  const marked = action.type === 'undo' ? afterUndo(actions, added) : actions;
+  return { ...meta, council: { ...meta.council, actions: [...marked, added] } };
 }
 
 export type TakenBack =
@@ -104,8 +97,7 @@ export function takeBack(
     }
     root = next;
   }
-  const after = [...actions];
-  toggle(after, id, 'next');
+  const after = afterUndo(actions, { id: 'next', at: now, by: '', type: 'undo', target: id });
   const about = root.effect?.kind;
   if (root.playerId !== undefined || about === 'teamDissolved' || about === 'sizeSet') {
     const taken = root.effect
@@ -495,21 +487,22 @@ interface Loss {
 function lossesOf(actions: readonly CouncilAction[]): Loss[] {
   const byId = new Map(actions.map((action) => [action.id, action]));
   const losses = new Map<string, Loss>();
-  for (const action of actions) {
-    // An undo of an undo does what the decision itself did: what counts is whether that applied then, and does now.
+  for (const [index, action] of actions.entries()) {
+    // An undo of an undo does what the decision itself did, unless another undo of it stands: what counts is whether
+    // the decision applied then, and does now.
     let root: CouncilAction | undefined = action;
-    let applied = true;
-    while (root?.type === 'undo') {
-      root = byId.get(root.target as string);
-      applied = !applied;
-    }
+    while (root?.type === 'undo') root = byId.get(root.target as string);
+    const appliedAfter = (count: number): boolean =>
+      root !== undefined && !undoneIn(actions.slice(0, count)).has(root.id);
+    const applied = appliedAfter(index + 1);
+    const changed = root === action || applied !== appliedAfter(index);
     const released = !root || (root.undoneBy === undefined) !== applied;
     const { effect, team, playerId, at } = action;
     const lose = (who: string, from: PremadeTeam, size?: number): void => {
       losses.set(who, { playerId: who, team: from, at, size, released });
     };
     // removed, or let back in and barred again.
-    if (playerId !== undefined && team && (root?.type === 'removed') === applied) lose(playerId, team);
+    if (playerId !== undefined && team && changed && (root?.type === 'removed') === applied) lose(playerId, team);
     if (effect?.kind === 'teamDissolved') effect.members.forEach((who) => lose(who, effect.team));
     if (effect?.kind === 'sizeSet') {
       for (const broken of effect.broken) broken.members.forEach((who) => lose(who, broken.team, effect.to.teamSize));
