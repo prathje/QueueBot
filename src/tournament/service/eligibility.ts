@@ -20,7 +20,7 @@ export const MAX_MIN_MATCHES = 1000;
 const ASK_MS = 5 * 1000;
 /** Looking up everybody who voted may take this long. The service's lock is held meanwhile. */
 const COUNT_MS = 60 * 1000;
-/** Decisions that are kept. The newest that stands always is. */
+/** Decisions that are kept. The newest that stands always is, and the one that held before these. */
 const KEPT_ACTIONS = 40;
 
 /** The council changed the number. Undoing that is an action, too, and can be undone. */
@@ -89,9 +89,11 @@ const nextId = (actions: readonly RuleAction[]): string =>
   `q${Number(actions[actions.length - 1]?.id.slice(1) ?? 0) + 1}`;
 
 function withAction(data: CycleData, next: readonly RuleAction[]): CycleData {
-  const standing = standingOf(next);
-  const old = next.slice(0, -KEPT_ACTIONS).filter((known) => known === standing || !known.post);
-  return { ...data, ruleActions: [...old, ...next.slice(-KEPT_ACTIONS)] };
+  const old = next.slice(0, -KEPT_ACTIONS);
+  // The one that holds when everything after it is undone.
+  const standing = standingOf(old);
+  const kept = old.filter((known) => known === standing || !known.post);
+  return { ...data, ruleActions: [...kept, ...next.slice(-KEPT_ACTIONS)] };
 }
 
 export function withRule(data: CycleData, action: Omit<RuleAction, 'id'>): CycleData {
