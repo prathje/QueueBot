@@ -19,6 +19,8 @@ export const MINUTE = 60 * 1000;
 export const HOUR = 60 * MINUTE;
 /** The tournament tick: every 30 seconds. */
 export const TICK_MS = 30 * 1000;
+/** ... and every five minutes while no gamemode has an active tournament. */
+export const IDLE_TICK_MS = 5 * 60 * 1000;
 /** Players that somebody else's click moved are told once their new status has lasted this long. */
 export const NOTICE_SETTLE_MS = 60 * 1000;
 

@@ -87,6 +87,8 @@ export interface TournamentServiceOptions {
   lfgChannel: TextChannel | null;
   store: TournamentStore;
   clock?: Clock;
+  /** Called when the gamemode gets an active tournament (the manager then ticks at the short interval). */
+  onActive?: () => void;
 }
 
 export interface CreateTournamentInput {
@@ -178,6 +180,7 @@ export class TournamentService {
   private readonly lfgChannel: TextChannel | null;
   private readonly store: TournamentStore;
   private readonly clock: Clock;
+  private readonly onActive: (() => void) | null;
   /** Everything that reads-then-writes a tournament of this gamemode runs under this lock, one after the other. */
   private readonly lock = new Mutex();
   private permanent: PermanentChannels | null = null;
@@ -195,6 +198,8 @@ export class TournamentService {
   /** Tournaments the administrators were already told about (a meta from a newer bot, a start that is due). */
   private readonly reported = new Set<string>();
   private stopped = false;
+  /** The last tick threw: whether there is a tournament to watch is not known, so the next tick comes soon. */
+  private tickFailed = false;
 
   constructor(options: TournamentServiceOptions) {
     this.client = options.client;
@@ -204,6 +209,7 @@ export class TournamentService {
     this.lfgChannel = options.lfgChannel;
     this.store = options.store;
     this.clock = options.clock ?? systemClock;
+    this.onActive = options.onActive ?? null;
 
     this.actions.set('enrol', { run: (context) => this.handleSignUp(context, 'enrol') });
     this.actions.set('withdraw', { run: (context) => this.handleSignUp(context, 'withdraw') });
@@ -230,6 +236,14 @@ export class TournamentService {
   /** The active tournament as the service last saw it (see `active`), null when there is none. */
   getActive(): TournamentSnapshot | null {
     return this.active;
+  }
+
+  /**
+   * Whether the tick has deadlines to watch for this gamemode: it has an active tournament, or the last tick failed
+   * (so that is not known). Without that the manager ticks rarely, see IDLE_TICK_INTERVAL_MS.
+   */
+  wantsFrequentTicks(): boolean {
+    return this.active !== null || this.tickFailed;
   }
 
   /** Ensures the permanent channels. The manager runs tick() right after, which picks the stored tournament up. */
@@ -649,7 +663,9 @@ export class TournamentService {
     if (this.stopped) return;
     try {
       await this.tickSteps();
+      this.tickFailed = false;
     } catch (error) {
+      this.tickFailed = true;
       console.error(`Tournament tick failed for gamemode ${this.gamemode.id}:`, error);
       alertAdmins(`TOURNAMENT TICK FAILED: gamemode ${this.gamemode.id}, it is tried again with the next tick`, error);
     }
@@ -1012,8 +1028,11 @@ export class TournamentService {
 
   private remember(snapshot: TournamentSnapshot): TournamentSnapshot {
     if (snapshot.record.gamemodeId !== this.gamemode.id) return snapshot;
-    if (snapshot.record.status === 'active') this.active = snapshot;
-    else if (this.active?.record.id === snapshot.record.id) this.active = null;
+    if (snapshot.record.status === 'active') {
+      const appeared = this.active === null;
+      this.active = snapshot;
+      if (appeared) this.onActive?.();
+    } else if (this.active?.record.id === snapshot.record.id) this.active = null;
     return snapshot;
   }
 

@@ -11,6 +11,7 @@ import {
   dmTexts,
   enrol,
   HOUR,
+  IDLE_TICK_MS,
   MINUTE,
   NOW,
   roster,
@@ -263,6 +264,63 @@ describe('the tick', () => {
       world.tournamentStore.ops.filter((op) => op === 'findActiveByGamemode').length - waiting,
     ).toBeLessThanOrEqual(2);
     expect(world.logs.error).toEqual([]);
+  });
+});
+
+describe('the tick without a tournament', () => {
+  let world: World;
+  const reads = (): number => world.tournamentStore.ops.filter((op) => op === 'findActiveByGamemode').length;
+
+  beforeEach(async () => {
+    world = await World.start();
+  });
+
+  afterEach(() => world.dispose());
+
+  it('runs every five minutes only: thirty idle days cost a few thousand ticks, not a tick every 30 seconds', async () => {
+    const before = reads();
+
+    await world.advance(30 * 24 * HOUR);
+
+    const ticks = reads() - before;
+    expect(ticks).toBeGreaterThanOrEqual((30 * 24 * HOUR) / IDLE_TICK_MS - 1);
+    expect(ticks).toBeLessThanOrEqual((30 * 24 * HOUR) / IDLE_TICK_MS + 1);
+    expect(world.logs.error).toEqual([]);
+  });
+
+  it('is back on 30 seconds as soon as a tournament is created, and slow again once it is over', async () => {
+    await world.advance(IDLE_TICK_MS - 10_000);
+    await createTournament(world, { name: 'Test Cup', start: SOON_TEXT });
+    const created = reads();
+
+    await world.advance(4 * TICK_MS);
+    expect(reads() - created).toBe(4);
+
+    await world.admin().slash('tournament_cancel', { in: weeklyChannel(world), options: { reason: 'test' } });
+    const cancelled = reads();
+    await world.advance(IDLE_TICK_MS + TICK_MS);
+    // One short tick that finds nothing, then the long interval.
+    expect(reads() - cancelled).toBeLessThanOrEqual(2);
+  });
+
+  it('picks a tournament up that a restarted bot finds in the store, on the short interval', async () => {
+    await createTournament(world, { name: 'Test Cup', start: SOON_TEXT });
+    await world.restartBot({ kill: true });
+    const booted = reads();
+
+    await world.advance(3 * TICK_MS);
+
+    expect(reads() - booted).toBe(3);
+  });
+
+  it('keeps the short interval while the store fails: whether there is a tournament is not known then', async () => {
+    world.tournamentStore.failNext('findActiveByGamemode');
+    await world.advance(IDLE_TICK_MS);
+    const failed = reads();
+
+    await world.advance(TICK_MS);
+
+    expect(reads() - failed).toBe(1);
   });
 });
 

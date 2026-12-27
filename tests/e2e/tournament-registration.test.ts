@@ -23,6 +23,7 @@ import {
   statusFields,
   statusMessage,
   storedTournaments,
+  IDLE_TICK_MS,
   TICK_MS,
   TWO_GAMEMODES,
   weeklyChannel,
@@ -550,21 +551,32 @@ describe('the tournament channels', () => {
       grant(alice);
       expect(councilVoice.connectableBy(alice.user)).toBe(false);
 
-      await world.advance(TICK_MS);
+      // Without a tournament the tick only looks after the channels, every five minutes.
+      await world.advance(IDLE_TICK_MS);
       expect(councilVoice.connectableBy(alice.user)).toBe(true);
       expect(councilVoice.connectableBy(world.player('bob').user)).toBe(false);
 
       world.discord.removeOverwriteManually(councilChannel(world), alice.user);
-      await world.advance(TICK_MS);
+      await world.advance(IDLE_TICK_MS);
       expect(councilVoice.connectableBy(alice.user)).toBe(false);
+    });
+
+    it('gets it within one short tick while a tournament is active', async () => {
+      await createTournament(world, { name: 'Test Cup' });
+      const councilVoice = world.voiceChannel('Weekly Council', 'Duel Arena');
+      grant(alice);
+
+      await world.advance(TICK_MS);
+
+      expect(councilVoice.connectableBy(alice.user)).toBe(true);
     });
 
     it('does not rewrite the voice channel permissions when nothing changed', async () => {
       grant(alice);
-      await world.advance(TICK_MS);
+      await world.advance(IDLE_TICK_MS);
       const calls = world.discord.calls.filter((call) => call === 'permissionOverwrites.set').length;
 
-      await world.advance(10 * TICK_MS);
+      await world.advance(10 * IDLE_TICK_MS);
 
       expect(world.discord.calls.filter((call) => call === 'permissionOverwrites.set')).toHaveLength(calls);
     });

@@ -28,6 +28,12 @@ import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, parseLocalDateT
 
 /** How often the due transitions are looked for. Deadlines are stored; the timer only decides how late they fire. */
 export const TICK_INTERVAL_MS = 30 * 1000;
+/**
+ * How often the tick runs while no gamemode has an active tournament: there are no deadlines then, only the
+ * permanent channels to look after (a deleted one is recreated, the council voice channel follows the text one).
+ * Creating a tournament runs a tick at once and puts the timer back on TICK_INTERVAL_MS.
+ */
+export const IDLE_TICK_INTERVAL_MS = 5 * 60 * 1000;
 
 export interface TournamentManagerOptions {
   client: Client;
@@ -35,6 +41,8 @@ export interface TournamentManagerOptions {
   store: TournamentStore;
   clock?: Clock;
   tickIntervalMs?: number;
+  /** The interval while no tournament is active, see IDLE_TICK_INTERVAL_MS. */
+  idleTickIntervalMs?: number;
 }
 
 export interface TournamentGamemode {
@@ -70,6 +78,11 @@ export class TournamentManager {
   private readonly store: TournamentStore;
   private readonly clock: Clock;
   private readonly tickIntervalMs: number;
+  private readonly idleTickIntervalMs: number;
+  /** True from initialize() to shutdown(): the timer is only armed in between. */
+  private running = false;
+  /** Whether the armed timer is the short one (a tournament is active). */
+  private timerIsFast = false;
   private readonly services = new Map<string, TournamentService>();
   private listener: ((interaction: Interaction) => Promise<void>) | null = null;
   private timer: NodeJS.Timeout | null = null;
@@ -82,6 +95,7 @@ export class TournamentManager {
     this.store = options.store;
     this.clock = options.clock ?? systemClock;
     this.tickIntervalMs = options.tickIntervalMs ?? TICK_INTERVAL_MS;
+    this.idleTickIntervalMs = Math.max(this.tickIntervalMs, options.idleTickIntervalMs ?? IDLE_TICK_INTERVAL_MS);
   }
 
   /**
@@ -99,6 +113,8 @@ export class TournamentManager {
         lfgChannel: gamemode.lfgChannel,
         store: this.store,
         clock: this.clock,
+        // A tournament appeared (created, or found in the store): back to the short interval.
+        onActive: () => this.schedule(),
       });
       try {
         await service.initialize();
@@ -116,13 +132,42 @@ export class TournamentManager {
 
     this.listener = (interaction) => this.onInteraction(interaction);
     this.client.on('interactionCreate', this.listener);
-    this.timer = setInterval(() => void this.tick(), this.tickIntervalMs);
+    this.running = true;
+    this.schedule();
+  }
+
+  /** Whether any gamemode has a tournament the tick has to watch. */
+  private hasActiveTournament(): boolean {
+    return [...this.services.values()].some((service) => service.wantsFrequentTicks());
+  }
+
+  /**
+   * (Re)arms the one timer for the next tick: after TICK_INTERVAL_MS while a tournament is active, after
+   * IDLE_TICK_INTERVAL_MS otherwise. A timer that is already armed is kept unless it is the long one and a
+   * tournament has appeared. The tick re-arms it when it is done, so ticks never pile up.
+   */
+  private schedule(): void {
+    if (!this.running) return;
+    const fast = this.hasActiveTournament();
+    if (this.timer) {
+      if (!fast || this.timerIsFast) return;
+      clearTimeout(this.timer);
+    }
+    this.timerIsFast = fast;
+    this.timer = setTimeout(
+      () => {
+        this.timer = null;
+        void this.tick().then(() => this.schedule());
+      },
+      fast ? this.tickIntervalMs : this.idleTickIntervalMs,
+    );
   }
 
   /** Stops the timer and the listener. The tournaments stay as they are in the store. */
   async shutdown(): Promise<void> {
+    this.running = false;
     if (this.timer) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = null;
     }
     if (this.listener) {
