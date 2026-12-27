@@ -508,7 +508,9 @@ describe('what a player can submit', () => {
     state = run(state, revertEvent(state, { eventId: left }, c));
     const players = state.teams.flatMap((team) => team.players);
     expect(new Set(players).size).toBe(players.length);
-    expect(state.skipped.map((entry) => entry.code)).toEqual(['playerAlreadyInTeam', 'playerAlreadyInTeam']);
+    // Whoever was replaced stays out, also when the one who was to replace them plays elsewhere.
+    expect(['T1a', 'T2a', 'T4a'].filter((playerId) => players.includes(playerId))).toEqual([]);
+    expect(state.skipped).toEqual([]);
   });
 });
 

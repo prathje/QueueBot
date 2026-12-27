@@ -356,6 +356,24 @@ export function effectLines(before: TournamentState, after: TournamentState, now
   return lines;
 }
 
+/** Who gets into a team or leaves one by an undo, and which teams are out or back. For the confirm step. */
+export function teamLines(before: TournamentState, after: TournamentState): string[] {
+  const list = (playerIds: readonly string[]): string => playerIds.map((playerId) => `<@${playerId}>`).join(', ');
+  return after.teams.flatMap((team) => {
+    const old = before.teams.find((candidate) => candidate.id === team.id);
+    if (!old) return [];
+    const name = `**${teamLabel(after, team.id)}**`;
+    const comes = team.players.filter((playerId) => !old.players.includes(playerId));
+    const goes = old.players.filter((playerId) => !team.players.includes(playerId));
+    return [
+      ...(goes.length > 0 ? [`${list(goes)} ${goes.length === 1 ? 'leaves' : 'leave'} ${name}.`] : []),
+      ...(comes.length > 0 ? [`${list(comes)} ${comes.length === 1 ? 'plays' : 'play'} for ${name} then.`] : []),
+      ...(team.withdrawn && !old.withdrawn ? [`${name} is out then.`] : []),
+      ...(!team.withdrawn && old.withdrawn ? [`${name} is back in the tournament.`] : []),
+    ];
+  });
+}
+
 /**
  * What a decision leads to beyond itself, for telling whether it still leads to what was shown. Without what changes by
  * itself while the tournament is played (the expected end, the standings).
@@ -374,6 +392,7 @@ export function consequencePrint(before: TournamentState, after: TournamentState
     getFinalRanking(after)?.[0]?.teamId,
     getWarnings(after).length > getWarnings(before).length,
     after.skipped.length - before.skipped.length,
+    teamLines(before, after),
   ]);
 }
 

@@ -54,6 +54,7 @@ import {
   settingValueText,
   targetName,
   teamLabel,
+  teamLines,
   warningLines,
 } from './council_render';
 import { applyEffect, CouncilEffect, isBeforeStartOnly } from './effects';
@@ -64,7 +65,7 @@ import { activeEnrolments, applyEnrolment, CapacityRules } from './enrolment';
 import { openProposals, rankMaps } from './map_vote';
 import { MAX_START_AHEAD_MS } from './limits';
 import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
-import { participantsOf, RunSettings, runSettingsOf, standbyInUse } from './running';
+import { RunSettings, runSettingsOf, standbyInUse } from './running';
 import {
   changeLines,
   electionViewOf,
@@ -204,7 +205,11 @@ function logProposal(
   return confirm({
     ...rest,
     ...(printEffects ? { fingerprint: `${rest.fingerprint}:${consequencePrint(ctx.state, batch.state)}` } : {}),
-    lines: [...(lines ?? []), ...effectLines(ctx.state, batch.state, ctx.now)],
+    lines: [
+      ...(lines ?? []),
+      ...(printEffects ? teamLines(ctx.state, batch.state) : []),
+      ...effectLines(ctx.state, batch.state, ctx.now),
+    ],
     undo: undo ?? UNDO_LOG,
     execute: { kind: 'log', lead, run },
   });
@@ -648,7 +653,8 @@ function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
 /** Who has signed up and is not part of the tournament: removed before the start, not checked in, or out by now. */
 export function outsidersOf({ meta, state }: Pick<FlowContext, 'meta' | 'state'>): string[] {
   if (!standbyInUse(state) || state.teams.length === 0) return [];
-  const inside = new Set(participantsOf(state));
+  // Also the players of a team that is out: they come back with their team, not as standby players.
+  const inside = new Set([...state.teams.flatMap((team) => team.players), ...state.standby]);
   return Object.values(meta.enrolments)
     .filter(({ playerId }) => !inside.has(playerId))
     .sort((a, b) => Number(b.status === 'removed') - Number(a.status === 'removed') || a.seq - b.seq)
@@ -745,7 +751,9 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
     return logProposal(ctx, {
       title: `Bring <@${playerId}> into the tournament as a standby player`,
       lines: ['They wait at the end of the standby list, cannot join queues meanwhile, and get a DM.'],
-      undo: 'Undo takes them out again (also of a team, if they got a place by then).',
+      undo:
+        'Undo takes them out again. Should they have a place in a team by then, the next standby player gets it; who ' +
+        'was replaced does not come back.',
       fingerprint: `people:${print}`,
       lead: ['standbyAdded'],
       run: run((batch, as, reason) => batch.run((s) => admitToStandby(s, { playerId, reason }, as))),
@@ -754,11 +762,16 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   if (team && action.startsWith('back:')) {
     if (!team.formerPlayers.includes(playerId)) return text(STALE);
     const free = team.players.length < resolveSettings(settingsLevels(state)).teamSize;
-    // Whoever took the place gives it back; if that is not known (they left too), the player who came last.
+    // Whoever took the place gives it back; if that is not known (they left too), one who was not in the team at first.
     const swap = [...state.events]
       .reverse()
       .find((e) => e.type === 'playerSubstituted' && e.out === playerId && team.players.includes(e.in));
-    const out = swap?.type === 'playerSubstituted' ? swap.in : team.players[team.players.length - 1];
+    const first = state.events
+      .flatMap((e) => (e.type === 'teamsFinalised' ? e.teams : []))
+      .filter((t) => t.id === team.id);
+    const later = team.players.filter((id) => !first.some((t) => t.players.includes(id)));
+    const out =
+      swap?.type === 'playerSubstituted' ? swap.in : (later[later.length - 1] ?? team.players[team.players.length - 1]);
     return logProposal(ctx, {
       title: `Bring <@${playerId}> back into ${name}`,
       lines: [

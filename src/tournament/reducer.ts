@@ -1,4 +1,5 @@
 import { encounterOutcome, nextGameNumber, sideOf } from './encounter';
+import { getPhase } from './queries';
 import { applySettingsPatch, resolveSettings } from './settings';
 import {
   ApplyResult,
@@ -129,6 +130,64 @@ function forfeitIfWithdrawn(draft: Draft, encounter: EncounterState, event: Tour
   encounter.forfeit = { by: a && b ? 'both' : a ? 'A' : 'B', cause: 'withdrawal', eventId: event.id, at: event.at };
 }
 
+/** A place in a team that nobody has: who was to take it cannot, because of a revert that comes later in the log. */
+interface OpenPlace {
+  teamId: string;
+  index: number;
+  /** Who was to take it. */
+  wanted: string;
+  /** Up to this event of the log the revert had not happened yet. */
+  until: number;
+}
+
+/** What replay() knows and reduce() alone does not. */
+interface Replaying {
+  index: number;
+  open: OpenPlace[];
+  /** Up to which event of the log this player was available, going by the reverts; null: there is no revert after this. */
+  untilFor(playerId: string, index: number): number | null;
+}
+
+/** Whether they can take a place: they wait for one, or (unless they are to come from standby) have left a team before. */
+const isAvailable = (draft: Draft, playerId: string, standbyOnly = false): boolean =>
+  !draft.teams.some((team) => team.players.includes(playerId)) &&
+  (draft.standby.includes(playerId) ||
+    (!standbyOnly && draft.teams.some((team) => team.formerPlayers.includes(playerId))));
+
+function putInto(draft: Draft, team: Draft['teams'][number], index: number, playerId: string): void {
+  team.players.splice(index, 0, playerId);
+  team.formerPlayers = team.formerPlayers.filter((player) => player !== playerId);
+  draft.standby = draft.standby.filter((player) => player !== playerId);
+}
+
+/** Takes a player out of a team they are only in because of a revert: the place is filled at once. */
+function vacate(team: Draft['teams'][number], playerId: string, { index, open }: Replaying): void {
+  const place = team.players.indexOf(playerId);
+  team.players.splice(place, 1);
+  addFormer(team, playerId);
+  open.push({ teamId: team.id, index: place, wanted: playerId, until: index });
+}
+
+/**
+ * Fills the open places whose revert has been reached: as with any player who is out, the next standby player takes the
+ * place, or the team is withdrawn. Where nothing is left to play the place stays empty. Going by the moment of the
+ * revert (not by the moment the player went out, nor by the end of the log) keeps everything that was played, and what
+ * comes later in the log changes nothing about it.
+ */
+function fillOpenPlaces(draft: Draft, replaying: Replaying, event: TournamentEvent): void {
+  for (const place of [...replaying.open]) {
+    if (place.until > replaying.index) continue;
+    const phase = getPhase({ ...draft, events: [] });
+    if (phase === 'completed' || phase === 'cancelled') continue;
+    replaying.open.splice(replaying.open.indexOf(place), 1);
+    const team = draft.teams.find((candidate) => candidate.id === place.teamId);
+    if (!team || team.withdrawn) continue;
+    const [next] = draft.standby;
+    if (next !== undefined && phase !== 'final') putInto(draft, team, place.index, next);
+    else withdraw(draft, team, event);
+  }
+}
+
 /** Takes a team out: it forfeits what it is playing right now and is not paired again. */
 function withdraw(draft: Draft, team: Draft['teams'][number], event: TournamentEvent & { reason?: string }): void {
   team.withdrawn = true;
@@ -164,7 +223,7 @@ function checkPairing(draft: Draft, paired: PairedEncounter, seenTeams: Set<stri
  * when an event is created. That way a log stays replayable when an earlier event is reverted, and games that
  * were reported are never dropped.
  */
-function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
+function reduce(draft: Draft, event: TournamentEvent, replaying?: Replaying): TournamentError | null {
   const findTeam = (id: string) => draft.teams.find((team) => team.id === id);
 
   switch (event.type) {
@@ -347,6 +406,10 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       }
       const team = draft.teams.find((candidate) => candidate.players.includes(event.playerId));
       if (!team) return fail('unknownPlayer', `player ${event.playerId} is not part of the tournament`);
+      if (replaying && event.from !== undefined && event.from !== team.id && !team.withdrawn) {
+        vacate(team, event.playerId, replaying);
+        return null;
+      }
       team.players = team.players.filter((player) => player !== event.playerId);
       addFormer(team, event.playerId);
       // A team without players cannot play: when the last one leaves, the team is out.
@@ -357,27 +420,40 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
     case 'playerSubstituted': {
       const team = findTeam(event.teamId);
       if (!team) return fail('unknownTeam', `unknown team ${event.teamId}`);
+      const available = isAvailable(draft, event.in, event.standby);
+      const until = available ? null : (replaying?.untilFor(event.in, replaying.index) ?? null);
       const index = team.players.indexOf(event.out);
       if (index === -1) {
-        // How they got into the team was taken back, so they are on standby. They are out all the same; whoever was to
-        // take the place waits on.
-        if (!draft.standby.includes(event.out) || team.players.includes(event.in)) {
-          return fail('playerNotInTeam', `player ${event.out} is not in team ${team.id}`);
-        }
+        // How they got into this team was taken back. They are out all the same, wherever they are.
+        const waited = draft.standby.includes(event.out);
         draft.standby = draft.standby.filter((player) => player !== event.out);
-        return null;
+        const other = draft.teams.find((candidate) => candidate.players.includes(event.out));
+        if (other && replaying) vacate(other, event.out, replaying);
+        // The place they were to have here is still open: it goes to whoever got it from them.
+        const place = replaying?.open.find((open) => open.teamId === team.id && open.wanted === event.out);
+        if (place && replaying) {
+          if (available) {
+            putInto(draft, team, place.index, event.in);
+            replaying.open.splice(replaying.open.indexOf(place), 1);
+          } else {
+            place.wanted = event.in;
+            place.until = Math.max(place.until, until ?? 0);
+          }
+        }
+        return waited || other || place
+          ? null
+          : fail('playerNotInTeam', `player ${event.out} is not in team ${team.id}`);
       }
-      if (draft.teams.some((candidate) => candidate.players.includes(event.in))) {
-        return fail('playerAlreadyInTeam', `player ${event.in} already plays in a team`);
+      if (!available && (until === null || !replaying)) {
+        return draft.teams.some((candidate) => candidate.players.includes(event.in))
+          ? fail('playerAlreadyInTeam', `player ${event.in} already plays in a team`)
+          : fail('unknownPlayer', `player ${event.in} is not part of the tournament`);
       }
-      // How they became a standby player may have been taken back since.
-      if (!draft.standby.includes(event.in) && !draft.teams.some((other) => other.formerPlayers.includes(event.in))) {
-        return fail('unknownPlayer', `player ${event.in} is not part of the tournament`);
-      }
-      team.players[index] = event.in;
-      team.formerPlayers = team.formerPlayers.filter((player) => player !== event.in);
+      team.players.splice(index, 1);
+      if (available) putInto(draft, team, index, event.in);
+      // How they became available was taken back since. That does not bring back the one who is out.
+      else replaying!.open.push({ teamId: team.id, index, wanted: event.in, until: until! });
       addFormer(team, event.out);
-      draft.standby = draft.standby.filter((player) => player !== event.in);
       return null;
     }
 
@@ -395,6 +471,11 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       team.players.push(event.playerId);
       team.formerPlayers.splice(index, 1);
       draft.standby = draft.standby.filter((player) => player !== event.playerId);
+      // They may have come back into a place that is still open.
+      if (replaying) {
+        const places = replaying.open.filter((open) => open.teamId === team.id);
+        if (places.length > teamSize - team.players.length) replaying.open.splice(replaying.open.indexOf(places[0]), 1);
+      }
       return null;
     }
 
@@ -484,6 +565,47 @@ function checkRevert(events: readonly TournamentEvent[], index: number): Tournam
   return null;
 }
 
+/** See Replaying.untilFor. */
+function availability(
+  events: readonly TournamentEvent[],
+  invalid: ReadonlyMap<number, ErrorCode>,
+): Replaying['untilFor'] {
+  const roots = new Map<EventId, TournamentEvent>();
+  /** Per player: the reverts (also of reverts) of what is about them. */
+  const reverts = new Map<string, number[]>();
+  const all: number[] = [];
+  /** The reverts since the last other event. One that takes back the one right before it leaves no trace. */
+  let recent: Array<{ id: EventId; forget: () => void }> = [];
+  const add = (list: number[], index: number): (() => void) => {
+    list.push(index);
+    return () => void list.splice(list.indexOf(index), 1);
+  };
+  events.forEach((event, index) => {
+    if (invalid.has(index)) return;
+    const root = event.type === 'eventReverted' ? roots.get(event.targetId) : event;
+    if (!root) return;
+    roots.set(event.id, root);
+    if (event.type !== 'eventReverted') {
+      recent = [];
+      return;
+    }
+    if (recent[recent.length - 1]?.id === event.targetId) {
+      recent.pop()!.forget();
+      return;
+    }
+    const about = [
+      ...('playerId' in root && root.playerId ? [root.playerId] : []),
+      ...(root.type === 'playerSubstituted' ? [root.in, root.out] : []),
+    ];
+    for (const playerId of about) if (!reverts.has(playerId)) reverts.set(playerId, []);
+    const undo = [all, ...about.map((playerId) => reverts.get(playerId)!)].map((list) => add(list, index));
+    recent.push({ id: event.id, forget: () => undo.forEach((forget) => forget()) });
+  });
+  // Without one that is about them: the first after the event. It stays the same however long the log gets.
+  return (playerId, index) =>
+    reverts.get(playerId)?.slice(-1)[0] ?? all.find((revert) => revert > index) ?? all[all.length - 1] ?? null;
+}
+
 /**
  * The state for a configuration and an event log. Never throws.
  *
@@ -491,6 +613,8 @@ function checkRevert(events: readonly TournamentEvent[], index: number): Tournam
  *    its target off. Reverting a revert therefore switches the original event back on.
  * 2. The remaining events are applied in order. An event that no longer applies (because something it built on
  *    is reverted now) is skipped and listed in `skipped`; it applies again as soon as its basis is back.
+ *    One exception: who was replaced in a team is out even if whoever was to replace them is not available any more.
+ *    From the revert on, the next standby player has the place, or the team is withdrawn (see fillOpenPlaces).
  *
  * The result only depends on the arguments, so replaying a stored log after a restart gives the same state.
  */
@@ -512,16 +636,19 @@ export function replay(config: TournamentConfig, events: readonly TournamentEven
     if (event.type === 'eventReverted' && !invalid.has(index) && !off.has(event.id)) off.add(event.targetId);
   }
 
+  const replaying: Replaying = { index: 0, open: [], untilFor: availability(events, invalid) };
   events.forEach((event, index) => {
+    replaying.index = index;
     const invalidCode = invalid.get(index);
     if (invalidCode) {
       draft.skipped.push({ eventId: event.id, code: invalidCode });
     } else if (off.has(event.id)) {
       draft.reverted.push(event.id);
     } else {
-      const error = reduce(draft, event);
+      const error = reduce(draft, event, replaying);
       if (error) draft.skipped.push({ eventId: event.id, code: error.code });
     }
+    if (replaying.open.length > 0) fillOpenPlaces(draft, replaying, event);
   });
 
   return { ...draft, events: events.map((event) => structuredClone(event)) };

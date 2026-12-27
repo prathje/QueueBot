@@ -504,11 +504,17 @@ export function withdrawPlayer(
   if (!isCouncil(ctx) && !(ctx.role === 'player' && ctx.actor === input.playerId)) {
     return reject('notAllowed', 'only the council or the player can do this');
   }
-  const known =
-    state.standby.includes(input.playerId) || state.teams.some((team) => team.players.includes(input.playerId));
-  if (!known) return reject('unknownPlayer', `player ${input.playerId} is not part of the tournament`);
+  const team = state.teams.find((candidate) => candidate.players.includes(input.playerId));
+  if (!team && !state.standby.includes(input.playerId)) {
+    return reject('unknownPlayer', `player ${input.playerId} is not part of the tournament`);
+  }
   if (ctx.role === 'player' && getPhase(state) === 'completed') return reject('wrongPhase', OVER);
-  return emit(state, ctx, { type: 'playerWithdrawn', playerId: input.playerId, ...withReason(input.reason) });
+  return emit(state, ctx, {
+    type: 'playerWithdrawn',
+    playerId: input.playerId,
+    from: team && !team.withdrawn ? team.id : null,
+    ...withReason(input.reason),
+  });
 }
 
 /** Replaces a player of a team by a standby player, or by one who left a team before. */
@@ -532,6 +538,7 @@ export function substitutePlayer(
     teamId: team.id,
     out: input.out,
     in: input.in,
+    ...(state.standby.includes(input.in) ? { standby: true as const } : {}),
     ...withReason(input.reason),
   });
 }

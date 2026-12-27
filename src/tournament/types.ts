@@ -383,8 +383,14 @@ export type EventBody =
   /** `shortOf`: only because this player left the team. It means nothing should it turn out that they were not in it. */
   | { type: 'teamWithdrawn'; teamId: TeamId; shortOf?: PlayerId; reason?: string }
   | { type: 'teamReinstated'; teamId: TeamId; reason?: string }
-  | { type: 'playerWithdrawn'; playerId: PlayerId; reason?: string }
-  | { type: 'playerSubstituted'; teamId: TeamId; out: PlayerId; in: PlayerId; reason?: string }
+  /**
+   * `from`: the team they left, null for none that was playing (they were on standby, or their team was out). What
+   * became of that team was decided with it. Should it turn out that they were in another one, their place there is
+   * filled like any other, see fillOpenPlaces.
+   */
+  | { type: 'playerWithdrawn'; playerId: PlayerId; from?: TeamId | null; reason?: string }
+  /** `standby`: `in` was a standby player, and not somebody whom the council brought back out of a team they had left. */
+  | { type: 'playerSubstituted'; teamId: TeamId; out: PlayerId; in: PlayerId; standby?: true; reason?: string }
   /** A former player of the team (withdrawn or substituted out) is back in it. */
   | { type: 'playerReinstated'; teamId: TeamId; playerId: PlayerId; reason?: string }
   /** Somebody who is in no team waits for a place, at the end of the standby list. */
