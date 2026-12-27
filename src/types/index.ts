@@ -84,6 +84,8 @@ export interface IMatch {
   winningTeam?: 1 | 2 | null;
   /** Where the result of a completed match came from; null/absent otherwise. */
   resultSource?: MatchResultSource | null;
+  /** Discord id of who forced the result, if known. In memory only: the MatchResult of a tournament game stores it. */
+  forcedBy?: string | null;
   /**
    * Tournament context, see MatchContext. All null/absent for a queue match. A tournament match has no queue: its
    * `queueId` is a synthetic id (see tournamentQueueId), never the id of a real queue.
@@ -183,6 +185,14 @@ export interface IMatchResult {
    * tournament). Absent or true: an ordinary rated result; no queue result has this field.
    */
   rated?: boolean | null;
+  /**
+   * Tournament results only: whether the tournament has taken the result into its log. Until it has ('pending') and
+   * when it has not ('refused', with the reason) the result is stored with `rated: false`.
+   */
+  acceptance?: 'pending' | 'accepted' | 'refused' | null;
+  refusedReason?: string | null;
+  /** Tournament results only: Discord id of who forced the result. */
+  forcedBy?: string | null;
   /** Corrections made to this result after the fact, oldest first. Absent/empty if it was never corrected. */
   edits?: IMatchResultEdit[];
   /** The map ban or vote that decided `map`. Absent for a match whose map was picked at random. */

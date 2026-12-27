@@ -833,6 +833,7 @@ export class Queue {
       return;
     }
 
+    let lookAgain = false;
     await this.matchmakingMutex
       .runExclusive(async () => {
         // The shutdown may have started while this call was waiting for the mutex.
@@ -842,7 +843,7 @@ export class Queue {
 
         const queueData: IQueue = {
           ...this.config,
-          players: this.playerService.getPlayersInQueue(this.config.id),
+          players: this.playerService.getPlayersInQueue(this.config.id).filter((id) => !this.isTakenElsewhere(id)),
           discordChannelId: this.channel?.id,
           disabled: this.disabled,
           mapSelection: this.mapSelection,
@@ -851,6 +852,14 @@ export class Queue {
         const match = await this.matchmakingService.processQueue(queueData);
 
         if (match) {
+          // Choosing the players took a while (ratings, recent maps). Whoever was taken by a tournament or another
+          // match in the meantime cannot play this one; nobody has been touched yet, so the others simply stay where
+          // they are in the queue.
+          if (match.players.some((id) => this.isTakenElsewhere(id))) {
+            console.log(`Match ${match.id} dropped: one of its players was taken while it was being put together`);
+            lookAgain = true;
+            return;
+          }
           console.log(`Match created: ${match.id}`);
 
           // Everything from marking the players up to a fully set up match is undone together: if any step fails,
@@ -864,9 +873,17 @@ export class Queue {
               if (place !== null) places.set(playerId, place);
             }
             this.placesBeforeMatch.set(match.id, places);
+            const allPlaces = await this.queuePlacesOf(match.players);
 
             // The players leave all their queues (which get notified) and are marked as being in this match.
             await this.playerService.onPlayersFoundMatch(match.players, match.id);
+            // Marking takes a while too: a tournament that starts right now wins, and the others wait on.
+            if (match.players.some((id) => this.playerService.getTournamentBlock(id) !== null)) {
+              console.log(`Match ${match.id} dropped: a tournament started with one of its players`);
+              await this.putBackInQueues(match, allPlaces);
+              lookAgain = true;
+              return;
+            }
 
             const mapSelection = await this.mapSelectionFor(match);
 
@@ -910,6 +927,53 @@ export class Queue {
       .catch((error) => {
         console.error('Error checking for match:', error);
       });
+    // Without the player who was taken the rest may still be enough for a match. This ends: who was taken is not
+    // chosen again.
+    if (lookAgain) await this.checkForMatch();
+  }
+
+  /** Playing a tournament or in another match: not somebody to make a match with, whatever the queue says. */
+  private isTakenElsewhere(playerId: string): boolean {
+    return this.playerService.getTournamentBlock(playerId) !== null || this.playerService.isPlayerInMatch(playerId);
+  }
+
+  /** The place of each player in every queue they wait in. */
+  private async queuePlacesOf(playerIds: readonly string[]): Promise<Map<string, Map<string, number>>> {
+    const all = new Map<string, Map<string, number>>();
+    for (const playerId of playerIds) {
+      const places = new Map<string, number>();
+      for (const queueId of (await this.playerService.getPlayer(playerId))?.currentQueues ?? []) {
+        const place = this.playerService.getQueuePlace(playerId, queueId);
+        if (place !== null) places.set(queueId, place);
+      }
+      all.set(playerId, places);
+    }
+    return all;
+  }
+
+  /**
+   * Undoes the marking of a match that is dropped before it was set up: its players are free again, and who does not
+   * play a tournament gets their places in the queues back. Never throws.
+   */
+  private async putBackInQueues(match: IMatch, places: Map<string, Map<string, number>>): Promise<void> {
+    this.placesBeforeMatch.delete(match.id);
+    for (const playerId of match.players) {
+      try {
+        await this.playerService.clearPlayerMatch(playerId, match.id);
+      } catch (error) {
+        console.error(`Error releasing player ${playerId} from the dropped match ${match.id}:`, error);
+        this.playerService.forgetPlayerMatch(playerId, match.id);
+      }
+      if (this.playerService.getTournamentBlock(playerId) !== null) continue;
+      for (const [queueId, place] of places.get(playerId) ?? []) {
+        try {
+          await this.playerService.addPlayerToQueue(playerId, queueId, place);
+        } catch (error) {
+          console.error(`Error putting player ${playerId} back into queue ${queueId}:`, error);
+        }
+      }
+    }
+    await this.updateQueueMessage();
   }
 
   /**

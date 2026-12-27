@@ -55,8 +55,8 @@ import {
 import { randomElement } from '../utils';
 import { Mutex } from '../utils/mutex';
 import { MessageUpdater } from '../utils/message_updater';
-import { config } from '../config/environment';
 import { alertAdmins } from './admin_alerts';
+import { postMatchResultToWebhook } from './results_webhook';
 
 /** How a match behaves. The defaults are what the queues use. */
 export interface MatchHandlerOptions {
@@ -154,6 +154,8 @@ export interface MatchEndEvent {
   winningTeam?: 1 | 2;
   /** Completed matches only: where the result came from. */
   resultSource?: MatchResultSource;
+  /** Discord id of who forced the result, when forceResult was told. */
+  forcedBy?: string;
   /**
    * Completed matches only: false if the MatchResult could not be stored. The match still counts as completed and
    * `winningTeam` is what was decided, but onMatchResult was NOT called (no rating update) and nothing was sent to
@@ -245,6 +247,14 @@ export interface MatchHandlerConfig {
    * as it always was.
    */
   rated?: boolean;
+  /**
+   * true: somebody else decides whether the result counts (the tournament: its log may have moved on). The result is
+   * then stored as `acceptance: 'pending'` and not rated, and neither onMatchResult nor the results webhook hear of
+   * it from here: whoever settles it does that. So a result that is refused was never rated, whenever the bot dies.
+   */
+  resultNeedsAcceptance?: boolean;
+  /** false: no "Match Found" DM to the players (the tournament sends its own). */
+  notifyPlayers?: boolean;
   /** Overrides for DEFAULT_MATCH_HANDLER_OPTIONS. */
   options?: MatchHandlerOptionOverrides;
 }
@@ -258,6 +268,9 @@ function cutChannelName(name: string): string {
   }
   return result;
 }
+
+/** The waits between the attempts to post the message with the Ready button; after the last one the setup fails. */
+const FIRST_MESSAGE_RETRY_MS = [1000, 3000];
 
 /** setTimeout fires immediately for delays beyond a signed 32 bit integer. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -401,8 +414,15 @@ export class MatchHandler {
   private onMatchEnd: ((event: MatchEndEvent) => void | Promise<void>) | null = null;
   private onStalled: ((event: MatchStalledEvent) => void | Promise<void>) | null = null;
   private readonly display: MatchDisplay;
+  /** The extra access every channel of the match has (see setExtraAccess for one that could not be updated). */
   private extraAccess: MatchExtraAccess[];
+  /** The access each channel was last given, as a key; a channel that is missing here has `extraAccess`. */
+  private readonly channelAccess = new Map<'text' | 'voice1' | 'voice2', string>();
   private readonly rated: boolean;
+  private readonly resultNeedsAcceptance: boolean;
+  private readonly notifyPlayers: boolean;
+  /** Players who left while the match goes on, see retirePlayer. */
+  private readonly retired = new Set<string>();
   private endReported = false;
   private interactionListener: ((interaction: any) => Promise<void>) | null = null;
   private playerNotificationMessages: Map<string, Message> = new Map();
@@ -427,6 +447,8 @@ export class MatchHandler {
     this.display = config.display ?? {};
     this.extraAccess = this.cleanExtraAccess(config.extraAccess ?? []);
     this.rated = config.rated !== false;
+    this.resultNeedsAcceptance = config.resultNeedsAcceptance === true;
+    this.notifyPlayers = config.notifyPlayers !== false;
   }
 
   private isTournamentMatch(): boolean {
@@ -450,7 +472,7 @@ export class MatchHandler {
     return name ? `${getTeamName(team)} · ${name}`.slice(0, 256) : getTeamName(team);
   }
 
-  private textOverwrites(): OverwriteResolvable[] {
+  private textOverwrites(extraAccess: readonly MatchExtraAccess[] = this.extraAccess): OverwriteResolvable[] {
     return [
       {
         id: this.guild.roles.everyone.id,
@@ -467,7 +489,7 @@ export class MatchHandler {
         type: OverwriteType.Member as const,
         allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
       })),
-      ...this.extraAccess.map((extra) => ({
+      ...extraAccess.map((extra) => ({
         id: extra.id,
         type: extra.type === 'role' ? (OverwriteType.Role as const) : (OverwriteType.Member as const),
         allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
@@ -475,7 +497,10 @@ export class MatchHandler {
     ];
   }
 
-  private voiceOverwrites(team: string[]): OverwriteResolvable[] {
+  private voiceOverwrites(
+    team: string[],
+    extraAccess: readonly MatchExtraAccess[] = this.extraAccess,
+  ): OverwriteResolvable[] {
     return [
       {
         id: this.guild.roles.everyone.id,
@@ -492,7 +517,7 @@ export class MatchHandler {
         type: OverwriteType.Member as const,
         allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
       })),
-      ...this.extraAccess
+      ...extraAccess
         .filter((extra) => !team.includes(extra.id))
         .map((extra) => ({
           id: extra.id,
@@ -521,35 +546,47 @@ export class MatchHandler {
 
   /**
    * Replaces the extra access (see MatchHandlerConfig.extraAccess) and gives the channels of the match the matching
-   * permissions: who is new gets access, who is no longer listed loses it. Does nothing when the list is the same,
-   * or once the match is being closed. Returns whether anything was changed; a channel that cannot be updated is
-   * logged, the others still are.
+   * permissions: who is new gets access, who is no longer listed loses it. Does nothing for a channel that has this
+   * list already, or once the match is being closed. Returns whether anything was changed.
+   *
+   * A channel that cannot be updated is logged and keeps counting as not updated: the next call with the same list
+   * tries it again, and getExtraAccess goes on returning the old list until every channel has the new one.
    */
   async setExtraAccess(extra: readonly MatchExtraAccess[]): Promise<boolean> {
+    if (this.closePromise || this.match.state === MatchState.CLOSED) return false;
     const next = this.cleanExtraAccess(extra);
-    const key = (list: MatchExtraAccess[]): string =>
+    const keyOf = (list: MatchExtraAccess[]): string =>
       list
         .map((entry) => `${entry.type}:${entry.id}`)
         .sort()
         .join('|');
-    if (key(next) === key(this.extraAccess) || this.closePromise || this.match.state === MatchState.CLOSED) {
-      return false;
-    }
-    this.extraAccess = next;
-    const targets: Array<[TextChannel | VoiceChannel | null, OverwriteResolvable[]]> = [
-      [this.channel, this.textOverwrites()],
-      [this.voiceChannel1, this.voiceOverwrites(this.match.teams.team1)],
-      [this.voiceChannel2, this.voiceOverwrites(this.match.teams.team2)],
-    ];
-    for (const [channel, overwrites] of targets) {
-      if (!channel) continue;
+    const wanted = keyOf(next);
+    const current = keyOf(this.extraAccess);
+    const targets = [
+      ['text', this.channel, () => this.textOverwrites(next)],
+      ['voice1', this.voiceChannel1, () => this.voiceOverwrites(this.match.teams.team1, next)],
+      ['voice2', this.voiceChannel2, () => this.voiceOverwrites(this.match.teams.team2, next)],
+    ] as const;
+    let changed = false;
+    let complete = true;
+    for (const [name, channel, overwrites] of targets) {
+      if (!channel || (this.channelAccess.get(name) ?? current) === wanted) continue;
       try {
-        await channel.permissionOverwrites.set(overwrites);
+        await channel.permissionOverwrites.set(overwrites());
+        this.channelAccess.set(name, wanted);
+        changed = true;
       } catch (error) {
-        console.error(`Error updating who sees the channels of match ${this.match.id}:`, error);
+        complete = false;
+        // What the channel has now is unknown when only the answer got lost: whatever is asked next is written.
+        this.channelAccess.set(name, 'unknown');
+        console.error(`Error updating who sees the channels of match ${this.match.id}, it is tried again:`, error);
       }
     }
-    return true;
+    if (complete) {
+      this.extraAccess = next;
+      this.channelAccess.clear();
+    }
+    return changed;
   }
 
   /**
@@ -610,6 +647,8 @@ export class MatchHandler {
     this.match.state = MatchState.CREATED;
     await this.updateMatch();
     await this.startReadyPhase();
+    // Last: nobody is told about a match that could still fail to be set up.
+    if (this.notifyPlayers) await this.notifyPlayersOfMatchChannel();
   }
 
   private async saveMatch(): Promise<void> {
@@ -696,9 +735,6 @@ export class MatchHandler {
 
       this.match.discordChannelId = this.channel.id;
       console.log(`Created match channel: ${channelName}`);
-
-      // Send private messages to all players with match channel link
-      await this.notifyPlayersOfMatchChannel();
     } catch (error) {
       console.error('Error creating match channel:', error);
       throw error;
@@ -719,6 +755,7 @@ export class MatchHandler {
         parent: this.category,
         permissionOverwrites: this.voiceOverwrites(this.match.teams.team1),
       });
+      this.match.discordVoiceChannel1Id = this.voiceChannel1.id;
 
       this.voiceChannel2 = await this.guild.channels.create({
         name: cutChannelName(names[1]),
@@ -726,8 +763,6 @@ export class MatchHandler {
         parent: this.category,
         permissionOverwrites: this.voiceOverwrites(this.match.teams.team2),
       });
-
-      this.match.discordVoiceChannel1Id = this.voiceChannel1.id;
       this.match.discordVoiceChannel2Id = this.voiceChannel2.id;
 
       console.log(`Created voice channels for match ${this.match.id}`);
@@ -1069,10 +1104,16 @@ export class MatchHandler {
     }
   }
 
+  /**
+   * Opens the ready-up. The timer is only armed once the message with the Ready button exists: rejects when Discord
+   * keeps refusing it, and the match is rolled back by whoever set it up (nobody could have readied up).
+   */
   private async startReadyPhase(): Promise<void> {
     this.match.state = MatchState.READY_UP;
     await this.updateMatch();
-    await this.updateMatchMessage(); // create the message
+    await this.postMatchMessage();
+    // Ended while the message was being posted (a shutdown, an administrator): nothing to time.
+    if (this.match.state !== MatchState.READY_UP) return;
 
     this.readyTimeout = setTimeout(() => {
       this.readyTimeout = null;
@@ -1550,6 +1591,13 @@ export class MatchHandler {
         return;
       }
 
+      if (this.retired.has(user.id)) {
+        await interaction.editReply({
+          content: 'You have left this match: a vote you cast before that still counts, but you cannot vote any more.',
+        });
+        return;
+      }
+
       if (voteType === 'cancel' && !this.options.allowCancelVote) {
         await interaction.editReply({ content: 'This match cannot be cancelled by vote!' });
         return;
@@ -1580,6 +1628,24 @@ export class MatchHandler {
         await interaction.editReply({ content: 'An error occurred while voting.' });
       } catch {}
     }
+  }
+
+  /**
+   * A player left (withdrew from the tournament) while the match is in progress and goes on without them: the vote
+   * they cast stands, but they can neither cast nor change one any more. The majority is still computed over all
+   * players the match started with, so leaving never makes it easier to win a vote. It can make a majority
+   * impossible (a 1v1 whose loser leaves without voting): then the vote timeout and whoever decides stalled matches
+   * apply. Returns false, and changes nothing, unless the match is in progress and the player is in it.
+   */
+  retirePlayer(playerId: string): boolean {
+    if (this.match.state !== MatchState.IN_PROGRESS || !this.match.players.includes(playerId)) return false;
+    this.retired.add(playerId);
+    return true;
+  }
+
+  /** The players who left while the match went on, see retirePlayer. */
+  getRetiredPlayers(): string[] {
+    return [...this.retired];
   }
 
   /**
@@ -1630,6 +1696,7 @@ export class MatchHandler {
         ...(detail !== undefined ? { detail } : {}),
         winningTeam,
         resultSource: source,
+        ...(this.match.forcedBy ? { forcedBy: this.match.forcedBy } : {}),
         resultSaved,
       };
     });
@@ -1694,6 +1761,10 @@ export class MatchHandler {
       ...this.matchContext(),
       // Only an unrated match says so: a rated result is stored as it always was.
       ...(this.rated ? {} : { rated: false }),
+      // Not rated until somebody has accepted it: see MatchHandlerConfig.resultNeedsAcceptance.
+      ...(this.resultNeedsAcceptance
+        ? { rated: false, acceptance: 'pending', ...(this.match.forcedBy ? { forcedBy: this.match.forcedBy } : {}) }
+        : {}),
       // Only a match whose map was banned or voted: a queue match with a random map is stored as it always was.
       ...(this.match.mapSelection
         ? { mapSelection: { ...this.match.mapSelection, pool: this.match.mapPool ?? [] } }
@@ -1733,9 +1804,10 @@ export class MatchHandler {
     });
 
     // A result that is not stored is not reported anywhere: no webhook, no onMatchResult (i.e. no rating update).
-    if (resultSaved) {
-      // Post match data to webhook
-      await this.postMatchResultToWebhook(matchResult);
+    // Nor is one that somebody else still has to accept: they do it when they have.
+    if (resultSaved && !this.resultNeedsAcceptance) {
+      // Post match data to webhook. Not awaited: the ratings and the players do not wait for somebody else's server.
+      void postMatchResultToWebhook(matchResult);
 
       // Call the onMatchResult callback with the result (only for completed matches)
       await this.callOnMatchResult(matchResult);
@@ -1808,88 +1880,6 @@ export class MatchHandler {
       }
     } catch (error) {
       logError(error);
-    }
-  }
-
-  private async postMatchResultToWebhook(matchResult: any): Promise<void> {
-    if (!config.api.resultsWebhookUrl) {
-      console.log('No RESULTS_WEBHOOK_URL configured, skipping match posting');
-      return;
-    }
-
-    try {
-      console.log('Raw webhook URL from config:', config.api.resultsWebhookUrl);
-
-      // Validate and parse the URL
-      let webhookUrl: string = '';
-      try {
-        // Remove quotes if they exist in the environment variable
-        webhookUrl = config.api.resultsWebhookUrl.replace(/['"]/g, '');
-        console.log('Cleaned webhook URL:', webhookUrl);
-
-        // Validate URL format
-        new URL(webhookUrl);
-        console.log('URL validation passed');
-      } catch (urlError) {
-        console.error('Invalid webhook URL format:', webhookUrl || config.api.resultsWebhookUrl);
-        console.error('URL parsing error:', urlError);
-        return;
-      }
-
-      // Send the MatchResult data directly to the webhook
-      const matchResultObj = matchResult.toObject();
-
-      // Remove MongoDB-specific fields, and the fields the payload never had: an external consumer reads this, so
-      // a queue match is sent exactly as it always was. Only a tournament match adds its context and result source.
-      // The same goes for the map selection: without one (a random map) the payload does not mention it.
-      const {
-        _id,
-        __v,
-        resultSource,
-        tournamentId,
-        encounterId,
-        gameNumber,
-        edits,
-        mapSelection,
-        rated,
-        ...cleanedData
-      } = matchResultObj;
-      const isTournamentMatch = tournamentId != null || encounterId != null;
-      const tournamentData = Object.fromEntries(
-        Object.entries({
-          resultSource,
-          tournamentId,
-          encounterId,
-          gameNumber,
-          // Only said when it is false: a rated tournament game looks as it did before the flag existed.
-          ...(rated === false ? { rated } : {}),
-        }).filter(([, value]) => value != null),
-      );
-
-      const webhookData = {
-        ...cleanedData,
-        ...(isTournamentMatch ? tournamentData : {}),
-        ...(mapSelection ? { mapSelection } : {}),
-        server: isTournamentMatch ? 'tournament' : 'queue',
-      };
-
-      console.log('Webhook payload:', JSON.stringify(webhookData, null, 2));
-
-      const response = await fetch(webhookUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(webhookData),
-      });
-
-      if (response.ok) {
-        console.log(`Successfully posted match ${matchResult.matchId} to webhook`);
-      } else {
-        console.error(`Failed to post match to webhook: ${response.status} ${response.statusText}`);
-      }
-    } catch (error) {
-      console.error('Error posting match to webhook:', error);
     }
   }
 
@@ -2049,9 +2039,24 @@ export class MatchHandler {
     }
   }
 
-  private async updateMatchMessage(): Promise<void> {
-    if (!this.channel) return;
+  /** Posts the match message, trying a few times. Rejects when it cannot be posted. */
+  private async postMatchMessage(): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      if (this.isTerminal()) return;
+      if (!this.channel) throw new Error(`Match ${this.match.id} has no channel to post its message to`);
+      try {
+        this.matchMessage = await this.channel.send(this.matchMessageOptions());
+        this.messageUpdater = new MessageUpdater(this.matchMessage);
+        return;
+      } catch (error) {
+        console.error(`Error posting the message of match ${this.match.id} (attempt ${attempt + 1}):`, error);
+        if (attempt >= FIRST_MESSAGE_RETRY_MS.length) throw error;
+        await new Promise<void>((resolve) => setTimeout(resolve, FIRST_MESSAGE_RETRY_MS[attempt]));
+      }
+    }
+  }
 
+  private matchMessageOptions(): any {
     const embed = this.createMatchEmbed();
     const buttons = this.createMatchButtons();
 
@@ -2071,15 +2076,15 @@ export class MatchHandler {
       messageOptions.components = [];
     }
 
+    return messageOptions;
+  }
+
+  /** Shows the state of the match in its message (debounced). Never throws. */
+  private async updateMatchMessage(): Promise<void> {
+    // Before the message is posted there is nothing to update: it shows the state it is posted in.
+    if (!this.channel || !this.messageUpdater) return;
     try {
-      if (this.messageUpdater) {
-        // Use debounced update
-        this.messageUpdater.update(messageOptions);
-      } else {
-        // First message creation, this executes when the match is created
-        this.matchMessage = await this.channel.send(messageOptions);
-        this.messageUpdater = new MessageUpdater(this.matchMessage);
-      }
+      this.messageUpdater.update(this.matchMessageOptions());
     } catch (error) {
       console.error('Error updating match message:', error);
     }
@@ -2148,9 +2153,9 @@ export class MatchHandler {
    *
    * From there on it is an ordinary completed match: the MatchResult is stored, onMatchResult (ratings) and
    * onMatchEnd are called, and the match closes after the usual delay. The match records `resultSource: 'forced'`.
-   * `reason` is shown to the players and passed on as `detail` in onMatchEnd.
+   * `reason` is shown to the players and passed on as `detail` in onMatchEnd; `by` is the Discord id of who decided.
    */
-  async forceResult(winningTeam: 1 | 2, reason?: string): Promise<boolean> {
+  async forceResult(winningTeam: 1 | 2, reason?: string, by?: string): Promise<boolean> {
     if (winningTeam !== 1 && winningTeam !== 2) {
       throw new Error(`forceResult: winningTeam must be 1 or 2, got ${winningTeam}`);
     }
@@ -2164,6 +2169,7 @@ export class MatchHandler {
     }
 
     console.log(`Forcing result of match ${this.match.id}: team ${winningTeam} wins (${reason ?? 'no reason given'})`);
+    this.match.forcedBy = by;
     await this.finalizeResult(winningTeam, 'forced', reason);
     return true;
   }
@@ -2177,6 +2183,7 @@ export class MatchHandler {
     const channelLink = `https://discord.com/channels/${this.guild.id}/${this.channel.id}`;
 
     for (const playerId of this.match.players) {
+      if (this.isTerminal()) return;
       try {
         const user = await this.client.users.fetch(playerId);
 

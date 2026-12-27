@@ -30,6 +30,8 @@ A graceful shutdown (`Queue.shutdown`) first marks the queue as shutting down: f
 ## Match flow
 States: `initial` -> `created` -> `ready_up` -> (`map_selection` ->) `in_progress` -> `completed` | `cancelled` -> `closed`. `map_selection` only exists for a match whose map is banned or voted, see "Map selection".
 
+Setting a match up ends with the message that has the Ready button. If Discord refuses it, it is sent again after 1 s and 3 s; if that fails too, `initialize()` rejects and the owner rolls the match back (nobody is penalised). The time to ready up starts when the message exists, and the "Match Found" DMs go out after that.
+
 A `MatchHandler` is created with one config object (`MatchHandlerConfig`): `client`, `guild`, `category` and `match` are required; `resultsChannel`, the callbacks and `options` are optional.
 
 `options` (`MatchHandlerOptions`, defaults in `DEFAULT_MATCH_HANDLER_OPTIONS` are what the queues use):
@@ -43,13 +45,13 @@ A `MatchHandler` is created with one config object (`MatchHandlerConfig`): `clie
 - `mapSelection` (`{ mode: 'random', ... }`): how the match gets its map, see "Map selection".
 
 Callbacks, in the order they are called for one match:
-1. `onMatchResult(matchResult)`: completed matches only, and only if the `MatchResult` was stored. The gamemode uses it to update ratings and leaderboard.
+1. `onMatchResult(matchResult)`: completed matches only, and only if the `MatchResult` was stored. The gamemode uses it to update ratings and leaderboard. Not called with `resultNeedsAcceptance`, see "Tournament context".
 2. `onMatchEnd(event)`: exactly once per match when it reaches `completed` or `cancelled`, whatever the reason. `event.reason` is one of `votes`, `forced_result`, `ready_timeout`, `vote_timeout`, `cancel_vote`, `force_cancel`; a completed match also carries `winningTeam`, `resultSource` and `resultSaved`. It is not awaited.
 3. `onMatchClose(matchId)`: exactly once, when the match is closed (players released, channels deleted).
 4. `onPlayersJoinQueue(playerIds, queueId)`: after the close, for the players who asked to auto-join. Without this callback the auto-join button is not shown.
 
 Besides the players' votes there are two ways to end a match from the outside:
-- `forceResult(winningTeam, reason?)`: sets the winner while the match is in `ready_up`, `map_selection` or `in_progress` (returns false otherwise). From there on it is an ordinary completed match (result stored, ratings updated, closed after `closeDelayMs`).
+- `forceResult(winningTeam, reason?, by?)`: sets the winner while the match is in `ready_up`, `map_selection` or `in_progress` (returns false otherwise). From there on it is an ordinary completed match (result stored, ratings updated, closed after `closeDelayMs`).
 - `forceCancel(reason?)`: cancels the match and closes it right away. A match that is already decided keeps its outcome and is only closed early. If the end of the match is still being reported (result being saved, `onMatchResult` running), that is finished first, in the callback order above; the returned promise resolves once the match is closed.
 
 Administrators reach both through slash commands that work in any channel: `/match_force_result match:<id> team:<Red|Blue> [reason]` and `/match_cancel match:<id> [reason]`. The id is the 8 characters of the match channel name (`match-xxxxxxxx`) or the full id; the match is looked up among the live matches of all gamemodes, and a match that is unknown or already decided is refused.
@@ -60,6 +62,10 @@ What is stored on the `Match` document when it ends, and kept when the state mov
 - `resultSource`: `votes` | `forced` (completed matches only)
 
 A completed match additionally gets a `MatchResult` document (the input of the ratings), which also carries the `resultSource`. If saving it fails, the match still counts as completed, but there is no rating update and no webhook call (`resultSaved: false` in `onMatchEnd`).
+
+The results webhook (`results_webhook.ts`) is called right after the result is stored and nobody waits for it; a request is given up after 5 s.
+
+`Queue.checkForMatch` leaves out who is in a match or kept out by a tournament, and looks again right before and right after it marks the chosen players (choosing them takes a while): if one was taken meanwhile, the match is dropped and the others keep their places.
 
 When a match closes, its players are released with `PlayerService.clearPlayerMatch(playerId, matchId)`: it only clears a player whose current match still is that match, and it ignores players the service does not know.
 
@@ -104,9 +110,11 @@ A match can belong to a tournament encounter (team A vs team B, best of N, one m
 
 The results webhook (`RESULTS_WEBHOOK_URL`) gets the `MatchResult` plus `server: 'queue'` (`'tournament'` for a tournament match). For a queue match the payload has exactly the fields it always had; `resultSource`, the context fields and `rated: false` (unrated tournaments only) are only added for a tournament match, `edits` never.
 
-`MatchResult.rated` exists only as `false`, on the results of an unrated tournament (a test event); absent means rated, so queue results are stored exactly as before. Everything that reads results for ratings filters with `{ rated: { $ne: false } }` (`RATED_ONLY` in rating.ts): the live update returns early, `recomputeRatings`, the tier list and the win counts skip them. Matchmaking's recent-map lookup goes by `queueId`, which a tournament match never shares with a queue.
+`/export_matches` has the columns `rated` and `tournamentId`; `/export_players` leaves unrated results out.
 
-What a tournament needs from `MatchHandler` beyond a queue match are options and config, not a subclass: `onReadyTimeout` / `onVoteTimeout: 'wait'` (the match stays open and `onStalled` fires once instead of a cancel), `allowCancelVote: false`, `display` (title, channel names, team names), `extraAccess` + `setExtraAccess()` (the council in the text channel and both voice channels), `rated`.
+`MatchResult.rated` exists only as `false`: on the results of an unrated tournament (a test event), and on tournament results that are not accepted (yet), see `acceptance` below; absent means rated, so queue results are stored exactly as before. Everything that reads results for ratings filters with `{ rated: { $ne: false } }` (`RATED_ONLY` in rating.ts): the live update returns early, `recomputeRatings`, the tier list and the win counts skip them. Matchmaking's recent-map lookup goes by `queueId`, which a tournament match never shares with a queue.
+
+What a tournament needs from `MatchHandler` beyond a queue match are options and config, not a subclass: `onReadyTimeout` / `onVoteTimeout: 'wait'` (the match stays open and `onStalled` fires once instead of a cancel), `allowCancelVote: false`, `display` (title, channel names, team names), `extraAccess` + `setExtraAccess()` (the council in the text channel and both voice channels; a channel whose permissions could not be written is written by the next call), `rated`, `notifyPlayers: false` (the tournament sends its own DM), `retirePlayer(id)` (a player left while the game is played: a vote they cast stands, they cast no other, and the majority is still counted over all players of the match), and `resultNeedsAcceptance`: the result is stored with `rated: false, acceptance: 'pending'` and goes neither to the ratings nor to the webhook until its owner decides.
 
 ## Ratings
 All rating writes of a gamemode go through one lock (`RatingLock` in rating.ts, shared per gamemode id):

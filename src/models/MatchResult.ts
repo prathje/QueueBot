@@ -26,6 +26,12 @@ const MatchResultSchema = new Schema<IMatchResultDocument>({
   gameNumber: { type: Number, required: false, min: 1 },
   // Only ever stored as `false` (a game of an unrated tournament): absent means rated, which is every queue result.
   rated: { type: Boolean, required: false },
+  // Only on tournament results: whether the tournament's log took the result. A 'pending' or 'refused' one is stored
+  // with `rated: false`; what is rated once it is accepted loses that flag (see TournamentBridge.settleResult).
+  acceptance: { type: String, enum: ['pending', 'accepted', 'refused'], required: false },
+  refusedReason: { type: String, required: false },
+  // Discord id of who forced the result. Only on tournament results.
+  forcedBy: { type: String, required: false },
   // Audit trail of corrections to this result. Schema only so far, nothing writes it yet.
   edits: {
     type: [
@@ -40,7 +46,7 @@ const MatchResultSchema = new Schema<IMatchResultDocument>({
     default: undefined,
   },
   // The map ban or vote that decided `map`. Only on results of matches that had one; not sent to the results
-  // webhook as such (see MatchHandler.postMatchResultToWebhook).
+  // webhook as such (see postMatchResultToWebhook).
   mapSelection: {
     type: new Schema(
       {
