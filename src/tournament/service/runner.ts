@@ -1005,11 +1005,13 @@ export class TournamentRunner {
     const tournamentId = snapshot.record.id;
     const now = this.host.now();
     if (!this.watchingSince.has(tournamentId)) this.watchingSince.set(tournamentId, now);
+    const restarts = (snapshot.meta.council?.actions ?? []).filter(({ type }) => type === 'restarted');
+    const since = Math.max(this.watchingSince.get(tournamentId)!, ...restarts.map(({ at }) => at));
     // A result that is not in the log yet decides the encounter.
     const isPlayed = (encounterId: string): boolean =>
       this.live.has(encounterId) || this.outcomes.some(({ entry }) => entry.encounterId === encounterId);
     const overdue = (current: TournamentState): WaitingEncounter | undefined =>
-      waitingEncounters(current, now, this.watchingSince.get(tournamentId)).find(
+      waitingEncounters(current, now, since).find(
         ({ encounter, teams }) =>
           !isPlayed(encounter.id) && teams.some(({ deadline }) => deadline !== null && deadline <= now),
       );

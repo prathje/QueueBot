@@ -408,11 +408,23 @@ function gamesScreen(ctx: FlowContext, path: readonly string[]): Screen {
   if (what === 'restart') {
     if (!live) return text(STALE);
     const title = `${place} (${plainTeam(ctx, red)} vs ${plainTeam(ctx, blue)})`;
+    // Whoever is in the teams now plays, not whoever started the match that ends.
+    const lineUp = [red, blue].map((id) => {
+      const players = state.teams.find((team) => team.id === id)?.players ?? [];
+      const short = isShort(state, id) ? ' and **an open place**' : '';
+      return `**${teamLabel(state, id)}**: ${players.map((playerId) => `<@${playerId}>`).join(' ')}${short}`;
+    });
     return confirm({
       title: `Start ${gameLabel(state, encounter.id, live.gameNumber)} again`,
-      lines: ['The running match ends without a result, its channels are deleted, and a new match is made.'],
+      lines: [
+        'The running match ends without a result, its channels are deleted, and a new match is made.',
+        `The new match is played by the teams as they are now — ${lineUp.join('; ')}.`,
+        ...([red, blue].some((id) => isShort(state, id))
+          ? ['⚠️ It does not start before you have filled the open place (**Players & teams**).']
+          : []),
+      ],
       undo: '**This cannot be undone**: the votes and the channels of the running match are gone.',
-      fingerprint: `restart:${live.matchId}`,
+      fingerprint: `restart:${live.matchId}:${lineUp.join()}`,
       danger: true,
       execute: { kind: 'restart', matchId: live.matchId, title },
     });

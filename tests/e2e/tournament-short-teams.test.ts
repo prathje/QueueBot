@@ -154,6 +154,61 @@ describe('the council fills a place', () => {
   });
 });
 
+describe('the council starts a running game again', () => {
+  it('with the substitution made since it began; who left has no part in the new match', async () => {
+    await run(9);
+    const match = liveMatches(world)[0];
+    const [quitter, mate] = match.red;
+    await readyMatch(world, match);
+    await drop(quitter);
+    await world.advance(TICK_MS);
+    await fillOpenPlace(world, judge);
+    const panel = await openMenu(world, judge, 'Matches & results', match.encounterId, 'restart');
+    expect(panel.text).toContain('teams as they are now');
+    expect(panel.text).toContain(players[8].mention);
+    expect(panel.text).not.toContain(quitter.mention);
+    await confirmMenu(world, judge, panel);
+    const again = liveMatchOf(world, players[8]);
+    expect(again.encounterId).toBe(match.encounterId);
+    expect(again.id).not.toBe(match.id);
+    expect(again.red.map(({ id }) => id).sort()).toEqual([mate.id, players[8].id].sort());
+    expect(match.doc()).toMatchObject({ outcome: 'cancelled' });
+    // The result of the old one cannot count any more.
+    await playMatch(world, again, 'red');
+    await world.advance(CLOSE_MS + TICK_MS);
+    expect(stateOf(world).encounters[match.encounterId].games).toMatchObject([
+      { matchId: again.id, result: { winner: 'A' } },
+    ]);
+  });
+
+  it('the same for a player who was replaced while the game was running', async () => {
+    await run(9);
+    const match = liveMatches(world)[0];
+    const [out, mate] = match.blue;
+    await readyMatch(world, match);
+    await decide(world, judge, 'Players & teams', [teamIdOf(out), `p:${out.id}`, `sub:${players[8].id}`]);
+    expect(match.doc().state).toBe('in_progress');
+    await decide(world, deputy, 'Matches & results', [match.encounterId, 'restart']);
+    const again = liveMatchOf(world, players[8]);
+    expect(again.blue.map(({ id }) => id).sort()).toEqual([mate.id, players[8].id].sort());
+  });
+
+  it('with a place still open: it says so, waits the whole time from then on, and starts when the place is filled', async () => {
+    await run(9);
+    const match = liveMatches(world)[0];
+    await readyMatch(world, match);
+    await drop(match.red[0]);
+    await world.advance(10 * MINUTE);
+    const panel = await openMenu(world, judge, 'Matches & results', match.encounterId, 'restart');
+    expect(panel.text).toContain('before you have filled the open place');
+    await confirmMenu(world, judge, panel);
+    await world.advance(4 * MINUTE);
+    expect(stateOf(world).encounters[match.encounterId].forfeit).toBeNull();
+    await fillOpenPlace(world, judge);
+    expect(liveMatchOf(world, players[8]).encounterId).toBe(match.encounterId);
+  });
+});
+
 describe('a team that stays short', () => {
   it('its match waits five minutes, is forfeited, and an undo of that gives the council the time again', async () => {
     await run(9);
@@ -168,7 +223,9 @@ describe('a team that stays short', () => {
     await undo(world, judge, postWith(world, 'the place in the team was still open'));
     await world.advance(4 * MINUTE);
     expect(encounter().forfeit).toBeNull();
-    expect(stateOf(world).noShows.filter((noShow) => noShow.teamId === teamId && noShow.kind === 'missedReadyUp')).toEqual([]);
+    expect(
+      stateOf(world).noShows.filter((noShow) => noShow.teamId === teamId && noShow.kind === 'missedReadyUp'),
+    ).toEqual([]);
     await fillOpenPlace(world, judge);
     expect(isLive(match.encounterId)).toBe(true);
   });

@@ -5,7 +5,7 @@
  * The rule: the first encounter that is due while the place is open waits `shortTeamWaitMinutes` for the council and is
  * then forfeited. The time is given once for each open place: whatever the team has to play after that is forfeited when
  * it is due, until the place is filled. Such a forfeit counts as a missed ready-up, and after `maxMissedReadyUps` of them
- * the team is out. A pause, an undo and a restart of the bot give the council the whole time again.
+ * the team is out. A pause, an undo, a game the council starts again and a restart of the bot give the whole time again.
  */
 import { currentSettings, encountersWaitingForPlayers, isShort, scheduledStartOf } from '../queries';
 import type { EncounterState, TeamState, TournamentState } from '../types';
@@ -40,7 +40,10 @@ const forfeitsOf = (state: TournamentState, team: TeamState): number =>
     ({ teamId, note, at }) => teamId === team.id && note === PLACE_OPEN && at >= (team.shortSince?.at ?? 0),
   ).length;
 
-/** The encounters that are due and wait for a player. `watchingSince`: since when the bot is there. */
+/**
+ * The encounters that are due and wait for a player. `watchingSince`: no wait began before this (the bot was not there,
+ * or the council has just ended a game to have it played again).
+ */
 export function waitingEncounters(state: TournamentState, now: number, watchingSince = 0): WaitingEncounter[] {
   const { onReadyTimeout, shortTeamWaitMinutes } = runSettingsOf(currentSettings(state));
   const fresh = Math.max(freshStart(state), watchingSince);
@@ -50,7 +53,8 @@ export function waitingEncounters(state: TournamentState, now: number, watchingS
       .filter((team) => team.id === encounter.teamA || team.id === encounter.teamB)
       .map((team) => {
         const start = scheduledStartOf(state, encounter);
-        const since = Math.max(start, team.shortSince?.at ?? 0, fresh);
+        const lastGame = Math.max(0, ...encounter.games.map((game) => game.result?.reportedAt ?? 0));
+        const since = Math.max(start, team.shortSince?.at ?? 0, lastGame, fresh);
         const waited = forfeitsOf(state, team) > 0 && fresh <= lastForfeit(state, team);
         return {
           team,
