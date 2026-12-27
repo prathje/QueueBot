@@ -81,7 +81,7 @@ import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
 import {
   hasSomethingLeft,
   MAX_COUNCIL_MIN_VOTES,
-  MAX_MAX_SCORE,
+  MAX_SCORE,
   MAX_MAP_POOL,
   RunSettings,
   runSettingsOf,
@@ -456,8 +456,12 @@ function gamesScreen(ctx: FlowContext, path: readonly string[]): Screen {
     if (!parsed && typed.trim() !== '') return text('A score looks like `10:7`, Red first.');
     const score = parsed ? { a: Number(parsed[1]), b: Number(parsed[2]) } : null;
     const { maxGameScore } = runSettingsOf(currentSettings(state));
-    if (score && Math.max(score.a, score.b) > maxGameScore) {
-      return text(`No score is higher than ${maxGameScore} (**Settings** → ${settingName('maxGameScore')}).`);
+    if (score && Math.max(score.a, score.b) > (maxGameScore ?? MAX_SCORE)) {
+      return text(
+        maxGameScore === null
+          ? `A score has at most ${String(MAX_SCORE).length} digits.`
+          : `No score is higher than ${maxGameScore} (**Settings** → ${settingName('maxGameScore')}).`,
+      );
     }
     return logProposal(ctx, {
       title: score ? `Set the score of ${label} to **${score.a}:${score.b}**` : `Remove the score of ${label}`,
@@ -1164,7 +1168,7 @@ const SETTING_FIELDS: readonly SettingField[] = [
   { key: 'shortTeamWaitMinutes', extra: true, range: [0, 60], baseOnly: true },
   { key: 'maxMissedReadyUps', extra: true, range: [1, 9], baseOnly: true },
   { key: 'scoreEntryMinutes', extra: true, range: [0, 10] },
-  { key: 'maxGameScore', extra: true, range: [1, MAX_MAX_SCORE], baseOnly: true },
+  { key: 'maxGameScore', extra: true, range: [1, MAX_SCORE], optional: true, baseOnly: true },
   { key: 'voteGraceMinutes', extra: true, range: [0, 120] },
   { key: 'maxParallelEncounters', range: [1, 50], optional: true, baseOnly: true },
   { key: 'maxDurationMinutes', range: [10, 1440], baseOnly: true },

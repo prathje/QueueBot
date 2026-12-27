@@ -3,7 +3,17 @@
  * council. And players who try to enter it for others, against the result, too late, or all the time.
  */
 import { InteractionResult, ScriptedPlayer, TEST_GAMEMODES, World } from '../emulator';
-import { appoint, auditPosts, comparable, decide, postWith, ratingRows, stateOf, undo } from './council_helpers';
+import {
+  appoint,
+  auditPosts,
+  comparable,
+  decide,
+  openMenu,
+  postWith,
+  ratingRows,
+  stateOf,
+  undo,
+} from './council_helpers';
 import {
   activeTournament,
   CLOSE_MS,
@@ -285,15 +295,49 @@ describe('attacks', () => {
     for (const [a, b] of [
       ['-1', '0'],
       ['1e2', '0'],
-      ['999', '0'],
-      ['31', '0'],
-      ['200', '0'],
+      ['1.5', '0'],
       [' ', '0'],
       ['１０', '0'],
     ]) {
       expect((await form(match.blue[0], match, match.id, a, b)).content).toContain('two whole numbers');
     }
     expect(scoreEvents()).toEqual([]);
+  });
+
+  it.each([31, 200, 9999])(
+    '%i:0 is a score like any other: there is no maximum, and nothing is unusual',
+    async (most) => {
+      await begin();
+      const match = await redWins();
+      expect((await enter(match.red[0], match, most, 0)).content).toBe('Thanks, the score is stored.');
+      expect(resultOf(match)!.score).toEqual({ a: most, b: 0 });
+      await world.advance(TICK_MS);
+      expect(councilSays('unusual')).toEqual([]);
+      expect(rounds()).toContain(`(${most}:0)`);
+    },
+  );
+
+  it('the form takes four digits, and so does the council', async () => {
+    await begin();
+    const match = await redWins();
+    const opened = await press(match.red[0], match);
+    expect(opened.modal!.inputs.map(({ maxLength }) => maxLength)).toEqual([4, 4]);
+    const path = [match.encounterId, 'score:1'];
+    const refused = await openMenu(world, judge, 'Matches & results', ...path, '=10000:0');
+    expect(refused.text).toContain('at most 4 digits');
+    await decide(world, judge, 'Matches & results', [...path, '=9999:0']);
+    expect(resultOf(match)!.score).toEqual({ a: 9999, b: 0 });
+  });
+
+  it('the council can set a maximum and take it away again', async () => {
+    await begin();
+    const match = await redWins();
+    await decide(world, judge, 'Settings', ['base', 'maxGameScore', '=30']);
+    expect((await enter(match.red[0], match, 31, 0)).content).toContain('from 0 to 30');
+    const refused = await openMenu(world, judge, 'Matches & results', match.encounterId, 'score:1', '=31:0');
+    expect(refused.text).toContain('No score is higher than 30');
+    await decide(world, judge, 'Settings', ['base', 'maxGameScore', '=']);
+    expect((await enter(match.red[0], match, 31, 0)).content).toBe('Thanks, the score is stored.');
   });
 
   it('spam: a hundred entries make two events, two posts and one line for the council', async () => {

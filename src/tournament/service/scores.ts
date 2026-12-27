@@ -21,6 +21,7 @@ import type { CommandResult, GameScore, Side, TournamentState } from '../types';
 import { plural } from '../../utils/text';
 import { CLICK_WAIT_MS } from '../../utils/clicks';
 import { buttonId } from './ids';
+import { MAX_SCORE } from './running';
 
 /** A decided game whose score can be entered. */
 export interface ScorableGame {
@@ -106,8 +107,8 @@ const versus = ({ teams: [red, blue] }: ScorableGame, { a, b }: GameScore): stri
 
 export const SCORE_TEXT = {
   ...refusals,
-  malformed: (most: number): string =>
-    `A score is two whole numbers from 0 to ${most}, more than any game has. Nothing was changed.`,
+  malformed: (most: number | null): string =>
+    `A score is two whole numbers from 0 to ${most ?? MAX_SCORE}. Nothing was changed.`,
   offer: (game: ScorableGame, minutes: number | null): string =>
     `📝 ${game.shownIn === game.matchId ? 'If you like, enter the score' : `If you like, enter the score of **game ${game.gameNumber}**`}` +
     ` (${name(game.teams[0])} : ${name(game.teams[1])}). Nobody has to: it only breaks ties in the standings and is shown with the ` +
@@ -128,8 +129,12 @@ export const SCORE_TEXT = {
     'contradicted it so far. If it is wrong: **Matches & results** → the match → **Set the score**.',
 };
 
-/** So one-sided that the council should look at it: more than half of what is possible lies between the teams. */
-export const isUnusual = ({ a, b }: GameScore, most: number): boolean => Math.abs(a - b) > most / 2;
+/**
+ * So one-sided that the council should look at it: more than half of what is possible lies between the teams. Without a
+ * maximum (`maxGameScore` null) nothing says what is possible, and no score is unusual.
+ */
+export const isUnusual = ({ a, b }: GameScore, most: number | null): boolean =>
+  most !== null && Math.abs(a - b) > most / 2;
 
 export const scoreRow = (game: ScorableGame): ActionRowBuilder<ButtonBuilder> =>
   new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -148,7 +153,7 @@ export function scoreForm(game: ScorableGame): ModalBuilder {
         .setPlaceholder('for example 10')
         .setStyle(TextInputStyle.Short)
         .setMinLength(1)
-        .setMaxLength(3),
+        .setMaxLength(String(MAX_SCORE).length),
     );
   return new ModalBuilder()
     .setCustomId(buttonId(game.tournamentId, 'sf', game.matchId))
@@ -156,10 +161,11 @@ export function scoreForm(game: ScorableGame): ModalBuilder {
     .addComponents(field('a', 'Red', game.teams[0]), field('b', 'Blue', game.teams[1]));
 }
 
-/** What was typed; null when it is no score, or higher than any game has (setting `maxGameScore`). */
-export function typedScore(red: string, blue: string, most: number): GameScore | null {
-  const [a, b] = [red, blue].map((typed) => (/^\d{1,3}$/.test(typed.trim()) ? Number(typed.trim()) : NaN));
-  return a <= most && b <= most ? { a, b } : null;
+/** What was typed; null when it is no score, or higher than `most` (setting `maxGameScore`; null: any that fits). */
+export function typedScore(red: string, blue: string, most: number | null): GameScore | null {
+  const [a, b] = [red, blue].map((typed) => (/^\d{1,6}$/.test(typed.trim()) ? Number(typed.trim()) : NaN));
+  const highest = most ?? MAX_SCORE;
+  return a <= highest && b <= highest ? { a, b } : null;
 }
 
 /** Whose side somebody is on: they played this game and are still in that team. */

@@ -45,7 +45,7 @@ describe('run settings', () => {
       maxMissedReadyUps: 2,
       shortTeamWaitMinutes: 5,
       scoreEntryMinutes: 2,
-      maxGameScore: 30,
+      maxGameScore: null,
       minCheckinMinutes: 10,
       premadeTeams: true,
       mapVoting: true,
@@ -58,6 +58,12 @@ describe('run settings', () => {
     expect(runSettingsOf({ extra: {} })).toEqual(DEFAULT_RUN_SETTINGS);
     expect(runSettingsOf({ extra: undefined as any })).toEqual(DEFAULT_RUN_SETTINGS);
     expect(runSettingsOf(DEFAULT_SETTINGS)).toEqual(DEFAULT_RUN_SETTINGS);
+  });
+
+  it('a highest score is optional: only a whole number from 1 to 9999 is one', () => {
+    const highest = (maxGameScore: unknown) => runSettingsOf({ extra: { maxGameScore } }).maxGameScore;
+    expect([1, 30, 9999].map(highest)).toEqual([1, 30, 9999]);
+    expect([null, undefined, 0, -1, 1.5, 10_000, '30'].map(highest)).toEqual(Array(7).fill(null));
   });
 
   it('are read from the extra bag, each on its own', () => {

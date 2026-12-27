@@ -230,8 +230,20 @@ describe('D3 the final and a score of the council', () => {
     expect(consoleOf(world).buttons.some(({ label }) => label === 'Warnings')).toBe(false);
   });
 
-  it('an invented 200:0 is refused; 30:0 before the final is paired is told to the council at once', async () => {
+  it('without a maximum 200:0 is stored; that it changes who is on top is told to the council at once', async () => {
     await begin();
+    const { last, winner } = await toFinal();
+    const red = last.red[0] === winner;
+    const notes = councilNotes(world).length;
+    expect((await enter(winner, last, red ? 200 : 0, red ? 0 : 200)).content).toBe('Thanks, the score is stored.');
+    await world.advance(1000);
+    const told = councilNotes(world).slice(notes).join('\n');
+    expect(told).toContain('A score changes who is on top');
+    expect(told).not.toContain('unusual score');
+  });
+
+  it('with a maximum of 30 an invented 200:0 is refused, and 30:0 is told to the council at once', async () => {
+    await begin(4, { extra: { maxGameScore: 30 } });
     const { c, last, winner } = await toFinal();
     const red = last.red[0] === winner;
     expect((await enter(winner, last, red ? 200 : 0, red ? 0 : 200)).content).toContain('from 0 to 30');

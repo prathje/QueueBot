@@ -97,7 +97,7 @@ tournament: {
         shortTeamWaitMinutes: 5, // a team short of a player waits this long for the council, then it forfeits
         maxMissedReadyUps: 2, // so many forfeits and the team is out
         scoreEntryMinutes: 2, // to enter the score after a game; 0: not at all. The final is paired after it
-        maxGameScore: 30, // the most one team can score in a game (1 to 999)
+        maxGameScore: null, // the most one team can score in a game (1 to 9999); null: no maximum
       },
     },
   },

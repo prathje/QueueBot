@@ -960,7 +960,7 @@ export class TournamentService {
     if (!sideOf(known, null, by)) return SCORE_TEXT.notYours;
     const typed = [interaction.fields.getTextInputValue('a'), interaction.fields.getTextInputValue('b')] as const;
     let score: GameScore = { a: 0, b: 0 };
-    let most = 0;
+    let most: number | null = null;
     let done: { game: ScorableGame; before: GameResult | undefined; disputed: boolean } | null = null;
     try {
       await this.decideInLog({

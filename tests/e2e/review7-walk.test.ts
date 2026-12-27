@@ -10,6 +10,7 @@ import {
   createTournament,
   enrol,
   HOUR,
+  lastTournament,
   liveMatches,
   MINUTE,
   passStart,
@@ -300,15 +301,17 @@ for (const images of ['none', 'fake'] as const) {
     await playMatch(world, live[1], 'blue');
     walk.surface = 'score form';
     for (const [who, a, b] of [
-      [0, '10', '7'],
+      [live[0].players.indexOf(live[0].red[0]), '9999', '7'],
       [1, '3', '10'],
       [0, 'x`*', '-1'],
-      [0, '999', '0'],
+      [2, '9998', '0'],
     ] as const) {
       const form = await live[0].players[who].tryClickIn(live[0].channel, 'Enter the score');
       if (form.modal) await live[0].players[who].trySubmit(form, { a, b });
     }
     await member.tryClickIn(live[0].channel, 'Enter the score');
+    // The highest score there is, for the tables and pictures of everything that follows.
+    expect(JSON.stringify(lastTournament(world).events)).toContain('"score":{"a":9999,"b":7}');
     await world.advance(5000);
     await playerPanels('running', [live[0].players[0], live[3].players[0], all[62], all[65]]);
     walk.surface = 'running withdraw question';

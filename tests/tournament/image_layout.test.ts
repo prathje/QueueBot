@@ -127,6 +127,23 @@ describe('tournament image layout', () => {
     expect(cardsOf(layout)).toHaveLength(rounds.length * 4 + 1);
   });
 
+  it.each([5, 8, 16])('%i teams: scores of four digits fit, in the matches and in the table', (count) => {
+    let state = begun(count);
+    for (let round = 0; round < 20 && getPhase(state) === 'rounds'; round++) {
+      for (const encounter of Object.values(state.encounters)) {
+        if (!encounter.teamB || encounter.games[0]?.result) continue;
+        const score = { a: 9999, b: 1000 + round };
+        const input = { encounterId: encounter.id, gameNumber: 1, winner: 'A' as const, score };
+        state = run(state, reportGame(state, input, at(T0 + round * MINUTE)));
+      }
+      state = run(state, advance(state, at(T0 + round * MINUTE)));
+      const layout = single(state);
+      expect(() => checkLayout(layout)).not.toThrow();
+      expectComplete(state, layout);
+    }
+    expect(textsOf(single(state)).join(' ')).toMatch(/9999|[+]\d{4,}/);
+  });
+
   it('marks what is being played, a forfeit and a team that has left', () => {
     let state = begun(7);
     const [first, second] = openEncounters(state);

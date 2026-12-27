@@ -34,8 +34,8 @@ export interface RunSettings {
   shortTeamWaitMinutes: number;
   /** The players can enter the score of a game for this long after its result, while its channel is there. 0: not at all. */
   scoreEntryMinutes: number;
-  /** No score is higher than this, whoever enters it. */
-  maxGameScore: number;
+  /** No score is higher than this, whoever enters it. null: there is no maximum but MAX_SCORE. */
+  maxGameScore: number | null;
   /** The start is postponed when the players had less than this many minutes of check-in (the bot was down). */
   minCheckinMinutes: number;
   /** Players can form teams before the start; off: everybody is drafted. */
@@ -60,7 +60,7 @@ export const DEFAULT_RUN_SETTINGS: Readonly<RunSettings> = Object.freeze({
   maxMissedReadyUps: 2,
   shortTeamWaitMinutes: 5,
   scoreEntryMinutes: 2,
-  maxGameScore: 30,
+  maxGameScore: null,
   minCheckinMinutes: 10,
   premadeTeams: true,
   mapVoting: true,
@@ -74,8 +74,8 @@ export const DEFAULT_RUN_SETTINGS: Readonly<RunSettings> = Object.freeze({
 export const MAX_MAP_POOL = 15;
 export const MAX_COUNCIL_SEATS = 9;
 export const MAX_COUNCIL_MIN_VOTES = 50;
-/** What fits into the form. */
-export const MAX_MAX_SCORE = 999;
+/** Four digits: what the form takes and the tables and pictures have room for, also without a `maxGameScore`. */
+export const MAX_SCORE = 9999;
 
 /** The most minutes a setting can ask for: a day. */
 const MAX_MINUTES = 24 * 60;
@@ -102,10 +102,10 @@ export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunS
     const value = extra[key];
     return typeof value === 'boolean' ? value : DEFAULT_RUN_SETTINGS[key];
   };
-  const count = (
-    key: 'mapPoolSize' | 'minVotedMaps' | 'councilSeats' | 'councilMinVotes' | 'maxGameScore',
+  const count = <K extends 'mapPoolSize' | 'minVotedMaps' | 'councilSeats' | 'councilMinVotes' | 'maxGameScore'>(
+    key: K,
     most: number,
-  ): number => {
+  ): number | RunSettings[K] => {
     const value = extra[key];
     return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= most
       ? value
@@ -121,7 +121,7 @@ export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunS
         : DEFAULT_RUN_SETTINGS.maxMissedReadyUps,
     shortTeamWaitMinutes: minutes('shortTeamWaitMinutes'),
     scoreEntryMinutes: minutes('scoreEntryMinutes'),
-    maxGameScore: count('maxGameScore', MAX_MAX_SCORE),
+    maxGameScore: count('maxGameScore', MAX_SCORE),
     minCheckinMinutes: minutes('minCheckinMinutes'),
     premadeTeams: flag('premadeTeams'),
     mapVoting: flag('mapVoting'),
