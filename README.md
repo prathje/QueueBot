@@ -74,6 +74,7 @@ tournament: {
     lockDelayMinutes: 0, // between the close of the poll and the decision
     minTeams: 4, // fewer players for the best time: no tournament this week
     minRatedMatchesToVote: 0, // rated queue matches in this gamemode a player needs for their vote to count
+    matchCountPatienceMinutes: 60, // when they cannot be counted: wait this long, then every vote counts
     autoEnrolVoters: true, // who voted for the winning time is signed up
     checkInMinutes: 30,
     nameTemplate: '{mode} Weekly #{number}',
