@@ -3,3 +3,4 @@ export * from './world';
 export * from './discord';
 export * from './db';
 export * from './strict';
+export * from './images';

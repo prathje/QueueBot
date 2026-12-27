@@ -918,7 +918,7 @@ describe('check-in', () => {
     const { id } = activeTournament(world).record;
     const before = facts();
     const enrolments = JSON.stringify(activeTournament(world).meta.enrolments);
-    const closed = 'Check-in for **Test Cup** is closed: it is starting. Tell the council if something went wrong.';
+    const closed = '**Test Cup** is running; check-in is closed.';
     const signUpClosed = '**Test Cup** is running: the sign-up is closed.';
 
     // mallory forgot to check in and is out; p1 plays and would like not to have checked in.
@@ -1377,7 +1377,7 @@ describe('a store that fails or is slow around a result', () => {
 
   it('a withdrawal that is not stored is not confirmed; one whose answer is lost is found in the log and confirmed', async () => {
     const notStored =
-      '⚠️ That could not be saved, so nothing has changed. Please try again in a moment; if it keeps failing, tell an administrator.';
+      '⚠️ That may not have been saved. Please try again in a moment (doing it twice does no harm); if it keeps failing, tell an administrator.';
     const quitter = match.blue[0];
     world.tournamentStore.failNext('appendEvents');
     expectRefusal(await forge(quitter, dropId()), notStored);

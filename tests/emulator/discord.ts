@@ -21,6 +21,11 @@
  *  - Interactions: replying twice throws, editReply/followUp before a reply or defer throws, the first response must
  *    come within 3 seconds and the token expires after 15 minutes (of fake time).
  *  - A category holds at most 50 channels and a guild at most 500.
+ *  - Uploading files with an edit replaces the attachments of the message, except those listed in `attachments`; an
+ *    edit without either keeps them. Like discord.js, the edit appends the new files to the `attachments` array it
+ *    was given, so a payload object must not be used twice.
+ *  - The client's caches can be out of date: a message that was deleted, or a member who left, while the gateway
+ *    connection had a gap is still returned by a fetch without `force` (`{ missed: true }` when removing them).
  *
  * Known gaps: no rate limits, no latency (a call resolves within the same tick), no gateway events other than ready
  * and interactionCreate, no bot-permission or role-hierarchy checks (the bot may do anything), no
@@ -57,6 +62,10 @@ const DiscordjsTypeError = djs.DiscordjsTypeError as unknown as new (
 ) => Error;
 
 type Json = Record<string, any>;
+
+/** An error as discord.js throws it for a refused request, e.g. discordError(10008, 'Unknown Message'). */
+export const discordError = (code: number, message: string, status = 404): Error =>
+  apiError(code, message, status, 'PATCH', 'test');
 
 /** Returned by pause(): holds calls back until released. */
 export interface Gate {
@@ -103,15 +112,37 @@ export interface EmulatedFile {
   data: Buffer;
 }
 
+/** test-facing: one request of the bot that carried files. */
+export interface EmulatedUpload {
+  /** Fake time of the request. */
+  at: number;
+  how: 'send' | 'edit';
+  message: EmulatedMessage;
+  names: string[];
+  /** Bytes per file. */
+  sizes: number[];
+}
+
 interface Payload {
   content?: string;
   embeds?: Json[];
   components?: Json[];
   files?: EmulatedFile[];
+  /** Ids of the existing attachments that stay; undefined: the option was not given. */
+  keptAttachments?: string[];
   ephemeral: boolean;
 }
 
-const PAYLOAD_KEYS = new Set(['content', 'embeds', 'components', 'files', 'flags', 'ephemeral', 'allowedMentions']);
+const PAYLOAD_KEYS = new Set([
+  'content',
+  'embeds',
+  'components',
+  'files',
+  'attachments',
+  'flags',
+  'ephemeral',
+  'allowedMentions',
+]);
 
 function toJson(value: any): Json {
   return structuredClone(typeof value?.toJSON === 'function' ? value.toJSON() : value);
@@ -226,6 +257,16 @@ function normalisePayload(input: any, what: string): Payload {
       return { name: file?.name ?? 'file', data };
     });
     if (payload.files.length > 10) throw invalidFormBody(what, 'files: Must be 10 or fewer in length.');
+  }
+
+  if (raw.attachments !== undefined) {
+    const listed = raw.attachments as Json[];
+    payload.keptAttachments = listed.map((attachment) => String(attachment.id));
+    // MessagePayload.resolveBody() of discord.js does this to the array of the caller.
+    listed.push(...(payload.files ?? []).map((_file, index) => ({ id: String(index) })));
+    if (new Set(listed.map((attachment) => String(attachment.id))).size !== listed.length) {
+      throw invalidFormBody(what, 'attachments: ids must be unique (was a payload object used twice?)');
+    }
   }
 
   return payload;
@@ -414,6 +455,8 @@ export class EmulatedMessage extends Emulated {
   components: Json[] = [];
   /** test-facing: the attachments, with their content. */
   files: EmulatedFile[] = [];
+  /** Id of each entry of `files`: every upload gets new ones. */
+  private fileIds: string[] = [];
   readonly pinned = false;
   /** test-facing */
   deleted = false;
@@ -461,8 +504,8 @@ export class EmulatedMessage extends Emulated {
   get attachments(): djs.Collection<string, { id: string; name: string; size: number }> {
     return new Collection(
       this.files.map((file, index) => [
-        `${this.id}-${index}`,
-        { id: `${this.id}-${index}`, name: file.name, size: file.data.length },
+        this.fileIds[index],
+        { id: this.fileIds[index], name: file.name, size: file.data.length },
       ]),
     );
   }
@@ -471,7 +514,20 @@ export class EmulatedMessage extends Emulated {
     if (payload.content !== undefined) this.content = payload.content;
     if (payload.embeds !== undefined) this.embeds = payload.embeds.map((embed) => new (Embed as any)(embed));
     if (payload.components !== undefined) this.components = payload.components;
-    if (payload.files !== undefined) this.files = [...this.files, ...payload.files];
+    if (payload.files !== undefined || payload.keptAttachments !== undefined) {
+      const kept = new Set(payload.keptAttachments ?? []);
+      const old = this.files
+        .map((file, index) => ({ file, id: this.fileIds[index] }))
+        .filter((entry) => kept.has(entry.id));
+      const added = (payload.files ?? []).map((file) => ({ file, id: this.discord.newId() }));
+      this.files = [...old, ...added].map((entry) => entry.file);
+      this.fileIds = [...old, ...added].map((entry) => entry.id);
+    }
+  }
+
+  /** test-facing: the names of the attached files. */
+  get fileNames(): string[] {
+    return this.files.map((file) => file.name);
   }
 
   /** Called by the channel when it or the message goes away. */
@@ -486,8 +542,10 @@ export class EmulatedMessage extends Emulated {
   }
 
   async edit(input: any): Promise<EmulatedMessage> {
-    await this.discord.rest('message.edit');
-    return this.applyEdit(input);
+    await this.discord.rest('message.edit', this);
+    const edited = this.applyEdit(input);
+    this.discord.recordUpload('edit', this, (input as Json)?.files);
+    return edited;
   }
 
   /** Edit without the REST bookkeeping, for interaction responses (which are not REST calls of the bot's token). */
@@ -623,11 +681,16 @@ class MessageStore {
     return strict(
       {
         fetch: async (options?: any) => {
-          await this.discord.rest('messages.fetch');
+          await this.discord.rest('messages.fetch', this.channel);
           const what = `channels/${this.channel.id}/messages`;
+          const single = typeof options === 'string' ? { message: options } : options;
+          if (typeof single?.message === 'string') {
+            const stale = single.force ? undefined : this.discord.missedDeletions.get(single.message);
+            if (stale) return stale;
+          }
           if (this.channel.deleted) throw apiError(10003, 'Unknown Channel', 404, 'GET', what);
-          if (typeof options === 'string') {
-            const message = this.history.find((candidate) => candidate.id === options);
+          if (typeof single?.message === 'string') {
+            const message = this.history.find((candidate) => candidate.id === single.message);
             if (!message) throw apiError(10008, 'Unknown Message', 404, 'GET', what);
             return message;
           }
@@ -715,7 +778,7 @@ abstract class EmulatedGuildChannel extends Emulated {
       {
         cache,
         set: async (next: any[]) => {
-          await discord.rest('permissionOverwrites.set');
+          await discord.rest('permissionOverwrites.set', this);
           this.assertExists('PATCH');
           const resolved = next.map((overwrite) => discord.resolveOverwrite(overwrite));
           cache.clear();
@@ -796,8 +859,10 @@ export class EmulatedTextChannel extends EmulatedGuildChannel {
   }
 
   async send(payload: any): Promise<EmulatedMessage> {
-    await this.discord.rest('channel.send');
-    return this.store.post(payload);
+    await this.discord.rest('channel.send', this);
+    const message = this.store.post(payload);
+    this.discord.recordUpload('send', message, (payload as Json)?.files);
+    return message;
   }
 
   /** Posts without the REST bookkeeping: a public interaction response. */
@@ -940,7 +1005,7 @@ export class EmulatedGuild extends Emulated {
       {
         cache: channelCache,
         create: async (options: any) => {
-          await discord.rest('channels.create');
+          await discord.rest('channels.create', options);
           return this.createChannel(options);
         },
         fetch: async (channelId?: string) => {
@@ -957,9 +1022,12 @@ export class EmulatedGuild extends Emulated {
 
     this.members = strict(
       {
-        fetch: async (userId?: any) => {
-          await discord.rest('members.fetch');
+        fetch: async (options?: any) => {
+          const userId = typeof options === 'string' ? options : options?.user;
+          await discord.rest('members.fetch', { userId });
           if (typeof userId !== 'string') throw new NotEmulatedError('guild.members.fetch() without a user id');
+          const stale = options?.force ? undefined : discord.missedLeavers.get(userId);
+          if (stale) return stale;
           const member = this.memberList.get(userId);
           if (!member) throw apiError(10007, 'Unknown Member', 404, 'GET', `guilds/${id}/members/${userId}`);
           discord.session?.users.cache.set(member.user.id, member.user);
@@ -1072,6 +1140,8 @@ export abstract class EmulatedInteraction extends Emulated {
   followUps: EmulatedMessage[] = [];
   /** test-facing: how the interaction was acknowledged, null if it was not (the user sees "interaction failed"). */
   acknowledgedBy: 'reply' | 'deferReply' | 'update' | 'deferUpdate' | null = null;
+  /** test-facing: how long (fake time) the acknowledgement of this interaction takes to get through. */
+  ackDelayMs = 0;
   /** test-facing: what the interactionCreate listeners threw or rejected with. */
   listenerErrors: unknown[] = [];
 
@@ -1135,7 +1205,8 @@ export abstract class EmulatedInteraction extends Emulated {
 
   /** The first response: allowed once, and only within 3 seconds. */
   protected async acknowledge(how: NonNullable<EmulatedInteraction['acknowledgedBy']>): Promise<void> {
-    await this.discord.rest(`interaction.${how}`);
+    await this.discord.rest(`interaction.${how}`, this);
+    if (this.ackDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.ackDelayMs));
     if (this.deferred || this.replied) throw new DiscordjsError(DiscordjsErrorCodes.InteractionAlreadyReplied);
     // The request is in flight: a second response started meanwhile passes the check above, like in discord.js.
     await Promise.resolve();
@@ -1427,8 +1498,15 @@ export class EmulatedDiscord {
   session: EmulatedClient | null = null;
   /** Every REST-like call the bot made, in order: "channels.create", "channel.send", "message.edit", ... */
   calls: string[] = [];
+  /** Every request of the bot that carried files, in order. */
+  uploads: EmulatedUpload[] = [];
+  /** Deleted messages the client still has in its cache, by id, see deleteMessageManually. */
+  readonly missedDeletions = new Map<string, EmulatedMessage>();
+  /** Members who left without the client noticing, by user id, see removeMember. */
+  readonly missedLeavers = new Map<string, EmulatedMember>();
   private nextId = 100000000000000000n;
   private failures = new Map<string, Error[]>();
+  private refusals: Array<{ call: string; where: (target: any) => boolean; error: Error }> = [];
   private gates = new Map<string, { wait: Promise<void>; onReached: () => void }>();
   private readonly adminRole: EmulatedRole;
 
@@ -1455,14 +1533,21 @@ export class EmulatedDiscord {
     return user;
   }
 
-  /** The user leaves (or is kicked from) the guild. */
-  removeMember(userId: string): void {
+  /**
+   * The user leaves (or is kicked from) the guild. With `missed` the client did not hear of it (the bot has no
+   * GuildMembers intent): a fetch without `force` still returns the member.
+   */
+  removeMember(userId: string, options: { missed?: boolean } = {}): void {
+    const member = this.guild.memberList.get(userId);
+    if (options.missed && member) this.missedLeavers.set(userId, member);
     this.guild.memberList.delete(userId);
   }
 
   /** A new gateway session with empty caches. A previous session stops receiving events. */
   connect(): EmulatedClient {
     this.session = new EmulatedClient(this);
+    this.missedDeletions.clear();
+    this.missedLeavers.clear();
     return this.session;
   }
 
@@ -1476,6 +1561,23 @@ export class EmulatedDiscord {
   failNext(call: string, error: Error = new Error(`emulated Discord failure in ${call}`)): Error {
     this.failures.set(call, [...(this.failures.get(call) ?? []), error]);
     return error;
+  }
+
+  /**
+   * Makes every `call` fail whose target matches, until the returned function is called. The target is what the call
+   * is about: the channel (channel.send, permissionOverwrites.set, messages.fetch), the message (message.edit), the
+   * options (channels.create), `{ userId }` (members.fetch), the interaction (interaction.*).
+   */
+  refuse(
+    call: string,
+    where: (target: any) => boolean = () => true,
+    error: Error = new Error(`emulated Discord refuses ${call}`),
+  ): () => void {
+    const refusal = { call, where, error };
+    this.refusals.push(refusal);
+    return () => {
+      this.refusals = this.refusals.filter((candidate) => candidate !== refusal);
+    };
   }
 
   /** Makes every `call` from now on wait until the returned gate is released (a slow Discord API). */
@@ -1495,7 +1597,7 @@ export class EmulatedDiscord {
   }
 
   /** Bookkeeping for everything that is a REST request in real life. */
-  async rest(call: string): Promise<void> {
+  async rest(call: string, target?: unknown): Promise<void> {
     this.assertConnected();
     const gate = this.gates.get(call);
     if (gate) {
@@ -1506,6 +1608,20 @@ export class EmulatedDiscord {
     this.calls.push(call);
     const failure = this.failures.get(call)?.shift();
     if (failure) throw failure;
+    const refusal = this.refusals.find((candidate) => candidate.call === call && candidate.where(target));
+    if (refusal) throw refusal.error;
+  }
+
+  /** Bookkeeping of a request that went through; without files it is no upload. */
+  recordUpload(how: EmulatedUpload['how'], message: EmulatedMessage, files: unknown): void {
+    if (!Array.isArray(files) || files.length === 0) return;
+    this.uploads.push({
+      at: Date.now(),
+      how,
+      message,
+      names: message.files.slice(-files.length).map((file) => file.name),
+      sizes: message.files.slice(-files.length).map((file) => file.data.length),
+    });
   }
 
   private assertConnected(): void {
@@ -1524,8 +1640,12 @@ export class EmulatedDiscord {
     }
   }
 
-  /** Someone with the permission to do so deletes a message by hand (not the bot). */
-  deleteMessageManually(message: EmulatedMessage): void {
+  /**
+   * Someone with the permission to do so deletes a message by hand (not the bot). With `missed` it happened in a gap
+   * of the gateway connection: the client still has the message in its cache and a fetch without `force` returns it.
+   */
+  deleteMessageManually(message: EmulatedMessage, options: { missed?: boolean } = {}): void {
+    if (options.missed) this.missedDeletions.set(message.id, message);
     message.markDeleted();
   }
 

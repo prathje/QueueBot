@@ -84,7 +84,7 @@ describe('the tick', () => {
   let players: ScriptedPlayer[];
 
   beforeEach(async () => {
-    world = await World.start({ gamemodes: TWO_GAMEMODES });
+    world = await World.start({ tournamentImages: 'none', gamemodes: TWO_GAMEMODES });
     await createTournament(world, { name: 'Test Cup', team_size: 1, start: SOON_TEXT });
     players = world.players('alice', 'bob', 'carol', 'dave', 'erin');
   });
@@ -371,7 +371,7 @@ describe('the tick without a tournament', () => {
   const reads = (): number => world.tournamentStore.ops.filter((op) => op === 'findActiveByGamemode').length;
 
   beforeEach(async () => {
-    world = await World.start();
+    world = await World.start({ tournamentImages: 'none' });
   });
 
   afterEach(() => world.dispose());
@@ -433,7 +433,7 @@ describe('restart', () => {
     ['a crash', true],
   ])('%s', (_name, kill) => {
     beforeEach(async () => {
-      world = await World.start({ gamemodes: TWO_GAMEMODES });
+      world = await World.start({ tournamentImages: 'none', gamemodes: TWO_GAMEMODES });
     });
 
     it('without a tournament: nothing is created or posted', async () => {
@@ -581,7 +581,7 @@ describe('restart', () => {
 
   describe('what became due while the bot was down', () => {
     beforeEach(async () => {
-      world = await World.start({ gamemodes: TWO_GAMEMODES });
+      world = await World.start({ tournamentImages: 'none', gamemodes: TWO_GAMEMODES });
       await createTournament(world, { name: 'Test Cup', team_size: 1, start: SOON_TEXT });
       await enrol(world, world.players('alice', 'bob'));
     });
@@ -657,7 +657,7 @@ describe('restart', () => {
 
   describe('what was deleted while the bot was down', () => {
     beforeEach(async () => {
-      world = await World.start({ gamemodes: TWO_GAMEMODES });
+      world = await World.start({ tournamentImages: 'none', gamemodes: TWO_GAMEMODES });
       await createTournament(world, { name: 'Test Cup', start: SOON_TEXT });
       await enrol(world, world.players('alice', 'bob', 'carol'));
       await world.advance(MESSAGE_UPDATE_MS);
@@ -712,7 +712,7 @@ describe('restart', () => {
   });
 
   it('leaves no timers behind on shutdown, and the tournament is not cancelled by it', async () => {
-    world = await World.start();
+    world = await World.start({ tournamentImages: 'none' });
     await createTournament(world, { name: 'Test Cup', start: SOON_TEXT });
     await enrol(world, world.players('alice', 'bob'));
 
@@ -732,7 +732,7 @@ describe('restart', () => {
   });
 
   it('a click while the bot is down fails like any click on a dead bot, and works after the start', async () => {
-    world = await World.start();
+    world = await World.start({ tournamentImages: 'none' });
     await createTournament(world, { name: 'Test Cup', start: SOON_TEXT });
     const alice = world.player('alice');
     const message = statusMessage(world);
@@ -756,7 +756,7 @@ describe('cancelling', () => {
     admin.slash('tournament_cancel', { in: weeklyChannel(world), options: { reason } });
 
   beforeEach(async () => {
-    world = await World.start({ gamemodes: TWO_GAMEMODES });
+    world = await World.start({ tournamentImages: 'none', gamemodes: TWO_GAMEMODES });
     admin = world.admin();
     await createTournament(world, { name: 'Test Cup', start: SOON_TEXT });
     players = world.players('alice', 'bob', 'carol', 'dave');

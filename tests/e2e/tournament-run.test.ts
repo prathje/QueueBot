@@ -3,6 +3,7 @@
  * forfeits, withdrawals, completion. The restart matrix is in tournament-run-restart.test.ts, the attacks in
  * tournament-run-adversarial.test.ts.
  */
+import type { RegistrationEntry } from '../../src/tournament/image';
 import { PermissionFlagsBits } from 'discord.js';
 import type { TournamentState } from '../../src/tournament/types';
 import { EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
@@ -281,7 +282,10 @@ describe('a rated 2v2 tournament with 8 players', () => {
 
     const status = statusMessage(world);
     expect(status.embed?.description).toContain('▶️ Running');
-    expect(status.embed?.description).toContain('Round 1 of 3');
+    expect(status.embed?.description).toContain('**Now:** round 1 of 3.');
+    // The standings and the rounds are in the picture.
+    expect(status.fileNames).toEqual(['tournament.png']);
+    expect(status.embed?.description).not.toContain('```');
     expect(status.embed?.description).toContain('**Expected end:**');
     expect(status.buttons.map((button) => button.label)).toEqual(['My match', 'Withdraw', '🔄 Refresh']);
 
@@ -490,7 +494,14 @@ describe('check-in', () => {
     );
     await world.advance(MESSAGE_UPDATE_MS);
     expect(statusMessage(world).embed?.description).toContain('**Checked in:** 1 of 4');
-    expect(JSON.stringify(statusMessage(world).embed?.fields)).toContain(`<@${alice.id}> ✅`);
+    // Who it was is in the picture.
+    await world.advance(3000);
+    expect(world.images.registrations.at(-1)?.enrolled.map((entry) => (entry as RegistrationEntry).checkedIn)).toEqual([
+      true,
+      false,
+      false,
+      false,
+    ]);
     expect((await alice.click(statusMessage(world), 'Undo check-in')).content).toMatch(
       /^Your check-in for \*\*Test Cup\*\* is undone/,
     );

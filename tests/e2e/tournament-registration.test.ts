@@ -42,7 +42,7 @@ describe('creating a tournament', () => {
   let admin: ScriptedPlayer;
 
   beforeEach(async () => {
-    world = await World.start({ gamemodes: TWO_GAMEMODES });
+    world = await World.start({ tournamentImages: 'none', gamemodes: TWO_GAMEMODES });
     admin = world.admin();
   });
 
@@ -319,6 +319,7 @@ describe('creating a tournament', () => {
   it('reads the start in the time zone of the gamemode when it has one', async () => {
     await world.dispose();
     world = await World.start({
+      tournamentImages: 'none',
       gamemodes: duelWith({ timezone: 'America/New_York', checkinMinutes: 45, teamSize: 3 }),
     });
 
@@ -398,7 +399,7 @@ describe('creating a tournament', () => {
 
     it('uses the short name of the gamemode configuration when there is one', async () => {
       await world.dispose();
-      world = await World.start({ gamemodes: duelWith({ shortName: 'DUEL' }) });
+      world = await World.start({ tournamentImages: 'none', gamemodes: duelWith({ shortName: 'DUEL' }) });
 
       await service(world).create({ kind: 'weekly', startAt: START_AT, createdBy: 'system' });
 
@@ -412,7 +413,7 @@ describe('the tournament channels', () => {
   let alice: ScriptedPlayer;
 
   beforeEach(async () => {
-    world = await World.start({ gamemodes: TWO_GAMEMODES });
+    world = await World.start({ tournamentImages: 'none', gamemodes: TWO_GAMEMODES });
     alice = world.player('alice');
   });
 
@@ -614,7 +615,7 @@ describe('signing up', () => {
   let world: World;
 
   beforeEach(async () => {
-    world = await World.start({ gamemodes: TWO_GAMEMODES });
+    world = await World.start({ tournamentImages: 'none', gamemodes: TWO_GAMEMODES });
   });
 
   afterEach(() => world.dispose());
@@ -807,7 +808,10 @@ describe('signing up', () => {
 
     it('with a team limit, waitlists everybody beyond it in order and promotes one by one', async () => {
       await world.dispose();
-      world = await World.start({ gamemodes: duelWith({ teamSize: 1, settings: { base: { maxTeams: 4 } } }) });
+      world = await World.start({
+        tournamentImages: 'none',
+        gamemodes: duelWith({ teamSize: 1, settings: { base: { maxTeams: 4 } } }),
+      });
       await createTournament(world, { name: 'Duels' });
       const players = world.players('p1', 'p2', 'p3', 'p4', 'p5', 'p6');
 
@@ -907,7 +911,7 @@ describe('the status message', () => {
   let world: World;
 
   beforeEach(async () => {
-    world = await World.start();
+    world = await World.start({ tournamentImages: 'none' });
   });
 
   afterEach(() => world.dispose());
@@ -1041,7 +1045,10 @@ describe('the status message', () => {
 
   it('truncates a long waitlist the same way', async () => {
     await world.dispose();
-    world = await World.start({ gamemodes: duelWith({ teamSize: 1, settings: { base: { maxTeams: 4 } } }) });
+    world = await World.start({
+      tournamentImages: 'none',
+      gamemodes: duelWith({ teamSize: 1, settings: { base: { maxTeams: 4 } } }),
+    });
     await createTournament(world, { name: 'Small' });
     await enrol(world, world.players(...Array.from({ length: 80 }, (_, index) => `p${index + 1}`)));
     await world.advance(MESSAGE_UPDATE_MS);
@@ -1091,7 +1098,7 @@ describe('the announcement in the LFG channel', () => {
   let world: World;
 
   beforeEach(async () => {
-    world = await World.start({ gamemodes: TWO_GAMEMODES });
+    world = await World.start({ tournamentImages: 'none', gamemodes: TWO_GAMEMODES });
   });
 
   afterEach(() => world.dispose());

@@ -26,6 +26,7 @@ import { adminAlerts } from './services/admin_alerts';
 import { MAP_SELECTION_MODES, MapSelectionMode } from './services/map_selection';
 import { InMemoryTournamentStore, TournamentStore } from './tournament/storage';
 import { TournamentManager } from './tournament/service/manager';
+import type { TournamentImageRenderer } from './tournament/service/images';
 import { TOURNAMENT_COMMAND_NAMES } from './tournament/service/slash_commands';
 
 /** The part of a match id that the name of its channel shows (`match-<these characters>`). */
@@ -204,6 +205,8 @@ export interface QueueBotOptions {
    * bot without one keeps its tournaments in memory: they work, but do not survive that bot object.
    */
   tournamentStore?: TournamentStore;
+  /** Draws the pictures of the tournament messages. Defaults to node-canvas, or to text where that is missing. */
+  tournamentImages?: TournamentImageRenderer;
 }
 
 export class QueueBot {
@@ -215,6 +218,7 @@ export class QueueBot {
   /** Per gamemode: what its tournaments use from the queue side, and the live tournament matches. */
   private readonly tournamentBridges = new Map<string, TournamentBridge>();
   private tournamentStore: TournamentStore | null;
+  private readonly tournamentImages: TournamentImageRenderer | undefined;
   private globalMatchmakingMutex: Mutex = new Mutex();
   private readonly gamemodeConfigs: GamemodeConfig[];
   private readonly shouldDeployCommands: boolean;
@@ -233,6 +237,7 @@ export class QueueBot {
     this.shouldDeployCommands = options.deployCommands ?? true;
     this.guildId = options.guildId ?? config.discord.guildId;
     this.tournamentStore = options.tournamentStore ?? null;
+    this.tournamentImages = options.tournamentImages;
     this.initialized = new Promise<void>((resolve, reject) => {
       this.resolveInitialized = resolve;
       this.rejectInitialized = reject;
@@ -374,7 +379,12 @@ export class QueueBot {
         }
       }
 
-      const manager = new TournamentManager({ client: this.client, guild: this.guild!, store: this.tournamentStore });
+      const manager = new TournamentManager({
+        client: this.client,
+        guild: this.guild!,
+        store: this.tournamentStore,
+        images: this.tournamentImages,
+      });
       await manager.initialize(
         this.getGamemodes()
           .filter((gamemode) => gamemode.getCategory() !== null)

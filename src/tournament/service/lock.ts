@@ -9,7 +9,6 @@
  * otherwise it would still look like "inside the lock" later, when it legitimately asks for the lock again.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { Mutex } from '../../utils/mutex';
 
 export class LockReentryError extends Error {
   constructor(name: string) {
@@ -22,7 +21,11 @@ export class LockReentryError extends Error {
 }
 
 export class ServiceLock {
-  private readonly mutex = new Mutex();
+  /**
+   * Resolves when everybody who has asked so far is done. A chain and not utils/mutex, which is not fair: there a
+   * newcomer can get in before those who wait, and here the order of the clicks decides who gets a place.
+   */
+  private last: Promise<void> = Promise.resolve();
   private readonly holder = new AsyncLocalStorage<true>();
 
   constructor(private readonly name: string) {}
@@ -39,11 +42,16 @@ export class ServiceLock {
       console.error(error);
       throw error;
     }
-    await this.mutex.acquire();
+    const before = this.last;
+    let release!: () => void;
+    this.last = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await before;
     try {
       return await this.holder.run(true, callback);
     } finally {
-      this.mutex.release();
+      release();
     }
   }
 

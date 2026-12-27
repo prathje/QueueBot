@@ -54,6 +54,7 @@ import {
   Matcher,
   UserOptions,
 } from './discord';
+import { RecordingImages } from './images';
 import { NotEmulatedError } from './strict';
 
 type Doc = Record<string, any>;
@@ -96,6 +97,11 @@ export interface WorldOptions {
   quiet?: boolean;
   /** Sets RESULTS_WEBHOOK_URL; the posts end up in world.webhookPosts. Without it any use of fetch() throws. */
   resultsWebhookUrl?: string;
+  /**
+   * What draws the pictures of the tournament messages. Default: `world.images`, a fake that records what it is
+   * asked to draw. 'none': the bot cannot draw and shows text. 'real': node-canvas (where it is installed).
+   */
+  tournamentImages?: 'fake' | 'none' | 'real';
 }
 
 /** What a user sees after clicking a button or running a slash command. */
@@ -128,6 +134,8 @@ export interface ActOptions {
    * not see, running a command they have no permission for. (A crafted request can still do these.)
    */
   force?: boolean;
+  /** How long (fake time) the bot's acknowledgement takes to get through, see EmulatedInteraction.ackDelayMs. */
+  ackDelayMs?: number;
 }
 
 export interface SlashOptions extends ActOptions {
@@ -221,6 +229,7 @@ export class ScriptedPlayer {
       if (target.disabled) throw new Error(`${this.name} cannot click "${target.label}": the button is disabled`);
     }
     const interaction = new EmulatedButtonInteraction(this.world.discord, this.user, message, target.customId);
+    interaction.ackDelayMs = options.ackDelayMs ?? 0;
     return this.world.interact(interaction);
   }
 
@@ -274,6 +283,9 @@ export class World {
    * (`failNext`, `pause`). Every boot gets a new store object over `tournamentData`, without the injected failures.
    */
   tournamentStore = new InMemoryTournamentStore(this.tournamentData);
+  /** Stands in for the canvas and records what it was asked to draw, see WorldOptions.tournamentImages. */
+  readonly images = new RecordingImages();
+  private tournamentImages: NonNullable<WorldOptions['tournamentImages']> = 'fake';
   /** The running bot, null while it is down. */
   bot: QueueBot | null = null;
   /** What the bot wrote to the console, per level; each entry is one call, formatted as a string. */
@@ -313,6 +325,8 @@ export class World {
     }
 
     this.gamemodes = options.gamemodes === 'default' ? null : (options.gamemodes ?? TEST_GAMEMODES);
+    this.tournamentImages = options.tournamentImages ?? 'fake';
+    this.images.enabled = this.tournamentImages !== 'none';
     this.discord = new EmulatedDiscord();
     this.db = new InMemoryDb();
 
@@ -385,6 +399,7 @@ export class World {
       client,
       deployCommands: false,
       tournamentStore: this.tournamentStore,
+      ...(this.tournamentImages === 'real' ? {} : { tournamentImages: this.images }),
       ...(this.gamemodes ? { gamemodeConfigs: structuredClone(this.gamemodes) } : {}),
     });
     await this.drive(bot.start());

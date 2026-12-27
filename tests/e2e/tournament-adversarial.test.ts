@@ -44,7 +44,7 @@ describe('a malicious player', () => {
   let mallory: ScriptedPlayer;
 
   beforeEach(async () => {
-    world = await World.start({ gamemodes: TWO_GAMEMODES });
+    world = await World.start({ tournamentImages: 'none', gamemodes: TWO_GAMEMODES });
     mallory = world.player('mallory');
   });
 
@@ -207,6 +207,7 @@ describe('a malicious player', () => {
     it('with a team limit: the places go to the first, also when clicks and withdrawals are mixed', async () => {
       await world.dispose();
       world = await World.start({
+        tournamentImages: 'none',
         gamemodes: [{ ...TWO_GAMEMODES[0], tournament: { teamSize: 1, settings: { base: { maxTeams: 4 } } } }],
       });
       mallory = world.player('mallory');
@@ -230,6 +231,7 @@ describe('a malicious player', () => {
     it('cannot jump the waitlist by withdrawing and signing up again: that goes to the back', async () => {
       await world.dispose();
       world = await World.start({
+        tournamentImages: 'none',
         gamemodes: [{ ...TWO_GAMEMODES[0], tournament: { teamSize: 1, settings: { base: { maxTeams: 4 } } } }],
       });
       mallory = world.player('mallory');
@@ -252,6 +254,7 @@ describe('a malicious player', () => {
     it('cannot keep a place warm for a friend: the place a withdrawal frees goes to the head of the waitlist', async () => {
       await world.dispose();
       world = await World.start({
+        tournamentImages: 'none',
         gamemodes: [{ ...TWO_GAMEMODES[0], tournament: { teamSize: 1, settings: { base: { maxTeams: 4 } } } }],
       });
       mallory = world.player('mallory');
@@ -477,7 +480,7 @@ describe('a malicious player', () => {
       // A player who is in does not get out through the old button either: leaving a running tournament is `drop`.
       expect(await forged(world, p1, message, withdrawId)).toBe(closed);
       expect(await forged(world, mallory, message, `t:${id}:checkin`)).toBe(
-        'Check-in for **Test Cup** is closed: it is starting. Tell the council if something went wrong.',
+        '**Test Cup** is running; check-in is closed.',
       );
       expect(JSON.stringify(activeTournament(world))).toBe(before);
       expect(roster(world)).toEqual({ in: names(4), waiting: [] });
@@ -498,7 +501,7 @@ describe('a malicious player', () => {
 
       expect(inTime.content).toBe('✅ You are enrolled in **Test Cup**.');
       expect(lateSignUp).toContain('the sign-up is closed');
-      expect(lateCheckIn).toContain('Check-in for **Test Cup** is closed');
+      expect(lateCheckIn).toBe('**Test Cup** is running; check-in is closed.');
       expect(roster(world).in).toEqual([...names(4), 'mallory']);
       // On the list, but not in a team, and told so.
       expect(activeTournament(world).meta.phase).toBe('running');
@@ -705,10 +708,10 @@ describe('a store that fails or is slow', () => {
   let message: EmulatedMessage;
 
   const notStored =
-    '⚠️ That could not be saved, so nothing has changed. Please try again in a moment; if it keeps failing, tell an administrator.';
+    '⚠️ That may not have been saved. Please try again in a moment (doing it twice does no harm); if it keeps failing, tell an administrator.';
 
   beforeEach(async () => {
-    world = await World.start({ gamemodes: TWO_GAMEMODES });
+    world = await World.start({ tournamentImages: 'none', gamemodes: TWO_GAMEMODES });
     await createTournament(world, { name: 'Test Cup', team_size: 1 });
     alice = world.player('alice');
     message = statusMessage(world);
@@ -857,7 +860,7 @@ describe('a store that fails or is slow', () => {
     const failed = await createTournament(world, { name: 'Second Cup' });
 
     expect(failed.content).toBe(
-      '⚠️ The tournament could not be created (the storage failed). Nothing was announced; please try again.',
+      '⚠️ The tournament may not have been saved (the storage failed). Check with /tournament_info in a moment: if it is not there, please try again.',
     );
     expect(storedTournaments(world)).toHaveLength(1);
     expect(weeklyChannel(world).history).toHaveLength(posts);
@@ -873,7 +876,7 @@ describe('a store that fails or is slow', () => {
       .admin()
       .slash('tournament_cancel', { in: weeklyChannel(world), options: { reason: 'x' } });
 
-    expect(reply.content).toBe('⚠️ The tournament could not be cancelled (the storage failed). Please try again.');
+    expect(reply.content).toBe('⚠️ The cancellation of **Test Cup** may not have been saved (the storage failed). Check with /tournament_info in a moment: if it is not cancelled, please try again.');
     expect(activeTournament(world).meta.phase).toBe('registration');
     expect(weeklyChannel(world).history).toHaveLength(1);
     expect((await alice.click(message, 'Enrol')).content).toBe('✅ You are enrolled in **Test Cup**.');
@@ -934,7 +937,7 @@ describe('Discord failing', () => {
   let alice: ScriptedPlayer;
 
   beforeEach(async () => {
-    world = await World.start({ gamemodes: TWO_GAMEMODES });
+    world = await World.start({ tournamentImages: 'none', gamemodes: TWO_GAMEMODES });
     await createTournament(world, { name: 'Test Cup', team_size: 1 });
     alice = world.player('alice');
   });
@@ -1036,13 +1039,13 @@ describe('Discord failing', () => {
     });
   });
 
-  it('creating the channel again fails too: the tick fails with an alert and the next one tries again', async () => {
+  it('creating the channel again fails too: the administrators are told and the next tick tries again', async () => {
     world.discord.deleteChannelManually(weeklyChannel(world));
     world.discord.failNext('channels.create');
 
     await world.advance(TICK_MS);
     expect(world.textChannels('duel-weekly')).toHaveLength(0);
-    expect(world.logs.error.join('\n')).toContain('Tournament tick failed for gamemode duel');
+    expect(world.logs.error.join('\n')).toContain('could not repair the deleted channel duel-weekly');
 
     await world.advance(TICK_MS);
     expect(world.textChannels('duel-weekly')).toHaveLength(1);

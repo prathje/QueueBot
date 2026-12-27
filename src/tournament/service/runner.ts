@@ -19,6 +19,7 @@ import type { CategoryChannel, Guild, TextChannel } from 'discord.js';
 import { v4 as uuidv4 } from 'uuid';
 import type { MatchEndEvent, MatchExtraAccess, MatchStalledEvent } from '../../services/match_handler';
 import type { GamemodeConfig } from '../../types';
+import { alertAdmins } from '../../services/admin_alerts';
 import {
   advance,
   forfeitEncounter,
@@ -108,6 +109,8 @@ interface Stall {
 export interface StepResult {
   snapshot: RunnerSnapshot;
   state: TournamentState;
+  /** What went wrong without stopping the rest of the step (logged already); the next step tries again. */
+  failures: unknown[];
 }
 
 export type WithdrawalKind =
@@ -134,6 +137,8 @@ const AS_COUNCIL = (now: number, actor: string = 'system'): CommandContext => ({
 
 /** After this many failed attempts to store an outcome the administrators are told (it is still tried again). */
 const OUTCOME_ALERT_ATTEMPTS = 3;
+/** After this many failed attempts a round is not announced any more (everybody has the link by DM). */
+const ROUND_POST_ATTEMPTS = 5;
 /** How often the pairing is looked at again within one step (a forfeit can make the next round due at once). */
 const MAX_RECONCILE_ROUNDS = 4;
 
@@ -153,6 +158,10 @@ export class TournamentRunner {
   private readonly told = new Set<string>();
   /** Tournaments whose stored results were compared with the log in this process. */
   private readonly recovered = new Set<string>();
+  /** Rounds this process has reserved but not posted yet, with the failed attempts. By tournament and key. */
+  private readonly unposted = new Map<string, number>();
+  /** Rounds that are posted but whose message id is not stored yet: never posted a second time. */
+  private readonly unstored = new Map<string, string>();
   private stopped = false;
 
   constructor(private readonly host: RunnerHost) {}
@@ -200,11 +209,17 @@ export class TournamentRunner {
     await this.handleStalls(snapshot);
 
     let state: TournamentState | null = null;
+    const failures: unknown[] = [];
     for (let round = 0; round < MAX_RECONCILE_ROUNDS; round++) {
       const loaded = await loadLog(this.host.store, tournamentId);
       if (!loaded) throw new Error(`tournament ${tournamentId} does not exist`);
       state = loaded.state;
-      await this.host.ports.syncQueueBlock({ id: tournamentId, name: snapshot.record.name }, participantsOf(state));
+      try {
+        await this.host.ports.syncQueueBlock({ id: tournamentId, name: snapshot.record.name }, participantsOf(state));
+      } catch (error) {
+        console.error(`Tournament ${tournamentId}: could not keep the players out of the queues:`, error);
+        failures.push(error);
+      }
       const phase = getPhase(state);
       if (phase === 'completed' || phase === 'cancelled') {
         // Nothing is left to play (the finalists withdrew, say): a match that still runs ends without a result.
@@ -217,11 +232,11 @@ export class TournamentRunner {
         break;
       }
 
-      const reconciled = await this.reconcile(snapshot, state);
+      const reconciled = await this.reconcile(snapshot, state, failures);
       snapshot = reconciled.snapshot;
       if (!reconciled.logChanged) break;
     }
-    return { snapshot, state: state as TournamentState };
+    return { snapshot, state: state as TournamentState, failures };
   }
 
   /**
@@ -523,6 +538,7 @@ export class TournamentRunner {
   private async reconcile(
     input: RunnerSnapshot,
     state: TournamentState,
+    failures: unknown[],
   ): Promise<{ snapshot: RunnerSnapshot; logChanged: boolean }> {
     let snapshot = input;
     const tournamentId = snapshot.record.id;
@@ -564,7 +580,6 @@ export class TournamentRunner {
 
     // 3. Encounters without a match.
     let logChanged = false;
-    const created: LiveEntry[] = [];
     for (const { encounter, gameNumber } of active) {
       if (this.live.has(encounter.id)) continue;
       // A result that is not in the log yet: the game is not played again while it waits.
@@ -574,32 +589,28 @@ export class TournamentRunner {
       const teamB = this.playersOf(state, encounter.teamB as string);
       if (teamA.length === 0 || teamB.length === 0) continue;
 
-      const busyA = teamA.filter((id) => this.host.ports.isInMatch(id));
-      const busyB = teamB.filter((id) => this.host.ports.isInMatch(id));
-      if (busyA.length > 0 || busyB.length > 0) {
-        if (await this.waitForBusyPlayers(snapshot, state, encounter, gameNumber, teamA, teamB, busyA, busyB)) {
-          logChanged = true;
+      // Every encounter on its own: one that cannot be served does not keep the others from playing.
+      try {
+        const busyA = teamA.filter((id) => this.host.ports.isInMatch(id));
+        const busyB = teamB.filter((id) => this.host.ports.isInMatch(id));
+        if (busyA.length > 0 || busyB.length > 0) {
+          if (await this.waitForBusyPlayers(snapshot, state, encounter, gameNumber, teamA, teamB, busyA, busyB)) {
+            logChanged = true;
+          }
+          continue;
         }
-        continue;
-      }
-      this.waitingSince.delete(encounter.id);
+        this.waitingSince.delete(encounter.id);
 
-      const prepared = await this.host.ensureCategory(snapshot);
-      snapshot = prepared.snapshot;
-      const entry = await this.createMatch(
-        snapshot,
-        state,
-        encounter,
-        gameNumber,
-        teamA,
-        teamB,
-        prepared.category,
-        access,
-      );
-      if (entry) created.push(entry);
+        const prepared = await this.host.ensureCategory(snapshot);
+        snapshot = prepared.snapshot;
+        await this.createMatch(snapshot, state, encounter, gameNumber, teamA, teamB, prepared.category, access);
+      } catch (error) {
+        console.error(`Tournament ${tournamentId}: could not serve encounter ${encounter.id}:`, error);
+        failures.push(error);
+      }
     }
 
-    if (created.length > 0) snapshot = await this.announce(snapshot, state, created);
+    snapshot = await this.announce(snapshot, state, failures);
     return { snapshot, logChanged };
   }
 
@@ -730,6 +741,11 @@ export class TournamentRunner {
       handle: null,
       ended: false,
     };
+    // A match that cannot be set up ends and closes while it is rolled back. Asking for a step then would try again
+    // at once, for as long as Discord refuses: that has to wait for the next tick.
+    const kickWhenCreated = (): void => {
+      if (entry.handle) this.host.kick();
+    };
     const spec: TournamentMatchSpec = {
       matchId: entry.matchId,
       tournamentId,
@@ -754,7 +770,7 @@ export class TournamentRunner {
         entry.ended = true;
         if (this.stopped) return;
         this.outcomes.push({ entry, event, attempts: 0 });
-        this.host.kick();
+        kickWhenCreated();
       },
       onStalled: (event) => {
         if (this.stopped || entry.ended) return;
@@ -763,7 +779,7 @@ export class TournamentRunner {
       },
       onClose: () => {
         if (this.live.get(encounter.id) === entry) this.live.delete(encounter.id);
-        if (!this.stopped) this.host.kick();
+        if (!this.stopped) kickWhenCreated();
       },
     };
 
@@ -788,6 +804,7 @@ export class TournamentRunner {
       }
       return null;
     }
+    if (entry.ended) this.host.kick();
     this.told.delete(`create:${encounter.id}:${gameNumber}`);
     const channelId = entry.handle.getMatch().discordChannelId;
     if (channelId) {
@@ -826,41 +843,71 @@ export class TournamentRunner {
   }
 
   /**
-   * Announces, once each, the rounds that got their first matches in this step: the pairings with links to the
-   * match channels, byes, and the encounters that still wait for a player.
+   * Announces, once each, the rounds that have a match: the pairings with links to the match channels, byes, and
+   * the encounters that still wait for a player. Going by the matches that exist (not by those this very step
+   * created), a round whose announcement failed is announced by a later step.
    */
-  private async announce(input: RunnerSnapshot, state: TournamentState, created: LiveEntry[]): Promise<RunnerSnapshot> {
+  private async announce(input: RunnerSnapshot, state: TournamentState, failures: unknown[]): Promise<RunnerSnapshot> {
     let snapshot = input;
+    const tournamentId = snapshot.record.id;
     const channel = this.host.weeklyChannel(snapshot.meta);
     const keys = new Set<string>();
-    for (const entry of created) {
+    for (const entry of this.live.values()) {
       const encounter = state.encounters[entry.encounterId];
-      // Only the first game of an encounter opens a round; the next games of a best-of are not announced again.
-      if (!encounter || entry.gameNumber !== 1) continue;
-      keys.add(this.announcementKey(encounter));
+      if (encounter && entry.tournamentId === tournamentId) keys.add(this.announcementKey(encounter));
     }
     for (const key of keys) {
-      if (snapshot.meta.run?.announced[key] !== undefined) continue;
-      // Reserved first: an announcement is posted at most once, also when the bot dies right after posting it.
-      snapshot = await this.host.mutate(snapshot.record.id, (meta) =>
-        meta.run && meta.run.announced[key] === undefined
-          ? { ...meta, run: { ...meta.run, announced: { ...meta.run.announced, [key]: null } } }
-          : null,
-      );
-      if (!channel) continue;
+      const memoryKey = `${tournamentId}:${key}`;
       try {
-        const message = await channel.send({
-          content: this.roundAnnouncement(snapshot, state, key),
-          allowedMentions: { parse: [] },
-        });
-        snapshot = await this.host.mutate(snapshot.record.id, (meta) =>
-          meta.run ? { ...meta, run: { ...meta.run, announced: { ...meta.run.announced, [key]: message.id } } } : null,
+        if (!this.unstored.has(memoryKey)) {
+          const known = snapshot.meta.run?.announced[key];
+          // Reserved by an earlier process that may have posted it, or done.
+          if (known !== undefined && !this.unposted.has(memoryKey)) continue;
+          // Reserved first: an announcement is posted at most once, also when the bot dies right after posting it.
+          // Noted before the write, whose answer may get lost.
+          if (!this.unposted.has(memoryKey)) this.unposted.set(memoryKey, 0);
+          snapshot = await this.host.mutate(tournamentId, (meta) =>
+            meta.run && meta.run.announced[key] === undefined
+              ? { ...meta, run: { ...meta.run, announced: { ...meta.run.announced, [key]: null } } }
+              : null,
+          );
+          if (!channel) {
+            this.unposted.delete(memoryKey);
+            continue;
+          }
+          const messageId = await this.postRound(channel, this.roundAnnouncement(snapshot, state, key), memoryKey);
+          if (messageId === null) continue;
+          this.unposted.delete(memoryKey);
+          this.unstored.set(memoryKey, messageId);
+        }
+        const messageId = this.unstored.get(memoryKey) as string;
+        snapshot = await this.host.mutate(tournamentId, (meta) =>
+          meta.run ? { ...meta, run: { ...meta.run, announced: { ...meta.run.announced, [key]: messageId } } } : null,
         );
+        this.unstored.delete(memoryKey);
       } catch (error) {
-        console.error(`Could not announce ${key} of tournament ${snapshot.record.id}:`, error);
+        console.error(`Could not store the announcement of ${key} of tournament ${tournamentId}:`, error);
+        failures.push(error);
       }
     }
     return snapshot;
+  }
+
+  /** Posts a round. null when Discord refused: tried again with the next step, a few times. */
+  private async postRound(channel: TextChannel, content: string, memoryKey: string): Promise<string | null> {
+    try {
+      return (await channel.send({ content, allowedMentions: { parse: [] } })).id;
+    } catch (error) {
+      console.error(`Could not announce ${memoryKey}:`, error);
+      const attempts = (this.unposted.get(memoryKey) ?? 0) + 1;
+      if (attempts >= ROUND_POST_ATTEMPTS) {
+        this.unposted.delete(memoryKey);
+        alertAdmins(`TOURNAMENT ROUND NOT ANNOUNCED: ${memoryKey} in <#${channel.id}>`, error);
+      } else {
+        this.unposted.set(memoryKey, attempts);
+      }
+      return null;
+    }
   }
 
   private roundAnnouncement(snapshot: RunnerSnapshot, state: TournamentState, key: string): string {

@@ -23,9 +23,11 @@ import type { GamemodeConfig } from '../../types';
 import { inlineName } from '../format';
 import type { TournamentStore } from '../storage/types';
 import type { TournamentPorts } from './ports';
+import type { TournamentImageRenderer } from './images';
 import { BUTTON_PREFIX, settingsOf, TEXT } from './render';
 import { ButtonReply, Clock, systemClock, TournamentService } from './service';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, parseLocalDateTime } from './time';
+import { withTimeout } from './timeout';
 
 /** How often the due transitions are looked for. Deadlines are stored; the timer only decides how late they fire. */
 export const TICK_INTERVAL_MS = 30 * 1000;
@@ -44,7 +46,12 @@ export interface TournamentManagerOptions {
   tickIntervalMs?: number;
   /** The interval while no tournament is active, see IDLE_TICK_INTERVAL_MS. */
   idleTickIntervalMs?: number;
+  /** Draws the pictures of the status messages. Default: node-canvas, where it is installed. */
+  images?: TournamentImageRenderer;
 }
+
+/** The shutdown waits this long for clicks and commands that are being worked on. */
+export const SHUTDOWN_WAIT_MS = 10 * 1000;
 
 export interface TournamentGamemode {
   config: GamemodeConfig;
@@ -91,12 +98,16 @@ export class TournamentManager {
   private timer: NodeJS.Timeout | null = null;
   /** The tick that is running, so that a slow one is not overtaken by the next. */
   private ticking: Promise<void> | null = null;
+  private readonly images: TournamentImageRenderer | undefined;
+  /** Clicks and commands that are being worked on. */
+  private readonly inFlight = new Set<Promise<unknown>>();
 
   constructor(options: TournamentManagerOptions) {
     this.client = options.client;
     this.guild = options.guild;
     this.store = options.store;
     this.clock = options.clock ?? systemClock;
+    this.images = options.images;
     this.tickIntervalMs = options.tickIntervalMs ?? TICK_INTERVAL_MS;
     this.idleTickIntervalMs = Math.max(this.tickIntervalMs, options.idleTickIntervalMs ?? IDLE_TICK_INTERVAL_MS);
   }
@@ -117,6 +128,7 @@ export class TournamentManager {
         store: this.store,
         clock: this.clock,
         ports: gamemode.ports,
+        images: this.images,
         // A tournament appeared (created, or found in the store): back to the short interval.
         onActive: () => this.schedule(),
       });
@@ -134,7 +146,7 @@ export class TournamentManager {
 
     await this.tick();
 
-    this.listener = (interaction) => this.onInteraction(interaction);
+    this.listener = (interaction) => this.track(this.onInteraction(interaction));
     this.client.on('interactionCreate', this.listener);
     this.running = true;
     this.schedule();
@@ -167,7 +179,20 @@ export class TournamentManager {
     );
   }
 
-  /** Stops the timer and the listener. The tournaments stay as they are in the store. */
+  /** Lets the shutdown wait for this piece of work. */
+  private async track<T>(work: Promise<T>): Promise<T> {
+    this.inFlight.add(work);
+    try {
+      return await work;
+    } finally {
+      this.inFlight.delete(work);
+    }
+  }
+
+  /**
+   * Stops the timer and the listener, waits (not forever) for the clicks and commands that are being worked on, and
+   * stops the services. The tournaments stay as they are in the store.
+   */
   async shutdown(): Promise<void> {
     this.running = false;
     if (this.timer) {
@@ -178,7 +203,15 @@ export class TournamentManager {
       this.client.removeListener('interactionCreate', this.listener);
       this.listener = null;
     }
-    if (this.ticking) await this.ticking;
+    try {
+      await withTimeout(
+        Promise.allSettled([...this.inFlight, ...(this.ticking ? [this.ticking] : [])]),
+        SHUTDOWN_WAIT_MS,
+        'finishing the clicks and commands of the tournaments',
+      );
+    } catch (error) {
+      console.error('The tournament layer stops although something is still running:', error);
+    }
     for (const service of this.services.values()) await service.shutdown();
   }
 
@@ -227,18 +260,27 @@ export class TournamentManager {
 
   private async onInteraction(interaction: Interaction): Promise<void> {
     if (!interaction.isButton() || !isTournamentButton(interaction.customId)) return;
+    const parsed = parseButtonId(interaction.customId);
+    // The place in the order of the clicks is taken before anything is awaited, see TournamentService.arrive().
+    const service = this.getServices().find((candidate) => candidate.getActive()?.record.id === parsed?.tournamentId);
+    const place = service?.arrive() ?? null;
 
     // Acknowledge within Discord's three seconds before anything else; everything after it answers with editReply.
     try {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     } catch (error) {
       console.error('Failed to ack tournament interaction:', error);
+      place?.leave();
       return;
     }
 
     let reply: ButtonReply;
     try {
-      reply = await this.handleButton(interaction);
+      await place?.turn;
+      // Whatever needs the lock asks for it right here, before the call returns.
+      const answer = this.handleButton(interaction, parsed, service);
+      place?.leave();
+      reply = await answer;
     } catch (error) {
       console.error(`Error handling tournament button ${String(interaction.customId).slice(0, 100)}:`, error);
       reply = TEXT.failed;
@@ -254,12 +296,15 @@ export class TournamentManager {
     }
   }
 
-  private async handleButton(interaction: ButtonInteraction): Promise<ButtonReply> {
-    const parsed = parseButtonId(interaction.customId);
+  private async handleButton(
+    interaction: ButtonInteraction,
+    parsed: ParsedButtonId | null,
+    known: TournamentService | undefined,
+  ): Promise<ButtonReply> {
     if (!parsed) return TEXT.malformed;
     const { tournamentId, action, arg } = parsed;
 
-    let service = this.getServices().find((candidate) => candidate.getActive()?.record.id === tournamentId);
+    let service = known;
     if (!service) {
       // Not a tournament a service is working on: finished, cancelled, of a gamemode that is gone, or made up.
       const loaded = await this.store.load(tournamentId);
@@ -294,6 +339,10 @@ export class TournamentManager {
 
   /** Handles /tournament_create, /tournament_cancel and /tournament_info. The caller catches what this throws. */
   async handleCommand(interaction: ChatInputCommandInteraction): Promise<void> {
+    return this.track(this.runCommand(interaction));
+  }
+
+  private async runCommand(interaction: ChatInputCommandInteraction): Promise<void> {
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const answer = (content: string) => interaction.editReply({ content, allowedMentions: { parse: [] } });
 

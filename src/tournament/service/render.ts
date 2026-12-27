@@ -121,6 +121,28 @@ export function missingText(view: RosterView, settings: TournamentSettings): str
   return lines.join('\n');
 }
 
+/**
+ * What a player has to know about the places, in one line for the sign-up image: what is missing to play at all,
+ * else how many more unlock another team, else that everything is full. During check-in also who is there.
+ */
+export function registrationHint(view: RosterView, settings: TournamentSettings, checkin: boolean): string {
+  const { capacity, enrolled, waitlist } = view;
+  const parts: string[] = [];
+  if (checkin) {
+    const all = [...enrolled, ...waitlist];
+    parts.push(`${all.filter((enrolment) => enrolment.checkedInAt != null).length} of ${all.length} checked in`);
+  }
+  const next = capacity.playersToNextTeam;
+  if (!capacity.canStart) {
+    parts.push(`${plural(capacity.playersToMinimum, 'more player')} needed for ${plural(settings.minTeams, 'team')}`);
+  } else if (next === null) {
+    parts.push(`all ${plural(settings.maxTeams ?? capacity.teamCount, 'team')} are full, new sign-ups wait`);
+  } else {
+    parts.push(`${plural(next, 'more player')} ${next === 1 ? 'unlocks' : 'unlock'} another team`);
+  }
+  return parts.join(' · ');
+}
+
 function formatText(settings: TournamentSettings, finalSettings: TournamentSettings): string {
   const size = settings.teamSize === 1 ? '1v1' : `Teams of ${settings.teamSize}`;
   const bestOf =
@@ -164,11 +186,11 @@ const DESCRIPTION_BUDGET = 3900;
 const codeBlock = (lines: string): string => lines;
 
 /**
- * THE overview of a tournament that is being played: where it is, the standings, the rounds and the final, and the
- * schedule. Text for now (the formatter's tables, in code blocks). This is the one place to change when the
- * overview becomes an image (src/tournament/image): return the picture as `files` next to a shorter text.
+ * THE overview of a tournament that is being played, as text: where it is and the schedule, and (unless `withImages`)
+ * the standings, the rounds and the final as the formatter's tables in code blocks. With images the picture next to
+ * the text shows those (images.ts); this is also what stands there when no picture can be made.
  */
-export function renderOverview(state: TournamentState, now: number): { text: string } {
+export function renderOverview(state: TournamentState, now: number, withImages = false): { text: string } {
   const phase = getPhase(state);
   const lines: string[] = [];
   const schedule = phase === 'cancelled' ? null : getSchedule(state, now);
@@ -194,6 +216,8 @@ export function renderOverview(state: TournamentState, now: number): { text: str
     }
     if (state.paused) lines.push('⏸️ **Paused by the council.**');
   }
+
+  if (withImages) return { text: lines.join('\n') };
 
   const blocks: string[] = [];
   const standings = formatStandings(state, { maxLength: 1500 });
@@ -223,21 +247,38 @@ export function rankingLines(state: TournamentState): string[] {
   return ranking.map((entry) => `${medals[entry.rank - 1] ?? `${entry.rank}.`} ${players(entry.teamId)}`);
 }
 
+export interface StatusOptions {
+  /**
+   * The message has the pictures of images.ts: the lists and tables they show are left out of the text, which keeps
+   * what a picture cannot do (times in the reader's own zone, links, mentions, what to do next).
+   */
+  withImages?: boolean;
+}
+
 /** The status message of a tournament: one embed and, while players can act, one row of buttons. */
-export function renderStatus(record: TournamentRecord, meta: ServiceMeta, now: number, run?: RunView): StatusPayload {
+export function renderStatus(
+  record: TournamentRecord,
+  meta: ServiceMeta,
+  now: number,
+  run?: RunView,
+  options: StatusOptions = {},
+): StatusPayload {
+  const withImages = options.withImages ?? false;
   if (run && (meta.phase === 'running' || meta.phase === 'completed' || (meta.phase === 'cancelled' && meta.run))) {
-    return renderRunStatus(record, meta, now, run);
+    return renderRunStatus(record, meta, now, run, withImages);
   }
   const settings = settingsOf(record);
   const finalSettings = resolveSettings(settingsLevelsOf(record), { stage: 'final' });
   const view = rosterOf(record, meta);
   const { capacity } = view;
+  // The start time has come but the tournament has not started yet (the next tick does it).
+  const starting = (meta.phase === 'registration' || meta.phase === 'checkin') && !signUpOpen(meta, now);
 
   const description = [
     settings.rated ? '**Rated**' : '**Unrated** (a test: results do not count for the ratings)',
     `**Start:** ${discordTimeWithRelative(meta.startAt)}`,
     meta.phase === 'registration' ? `**Check-in opens:** ${discordTimeWithRelative(meta.checkinOpensAt)}` : null,
-    `**Phase:** ${PHASE_TEXT[meta.phase]}`,
+    `**Phase:** ${starting ? '⏳ Starting: sign-up and check-in are closed' : PHASE_TEXT[meta.phase]}`,
     meta.phase === 'checkin' ? checkinLine(record, meta) : null,
     meta.phase === 'cancelled' && meta.cancellation ? `**Reason:** ${inlineName(meta.cancellation.reason, 300)}` : null,
   ].filter((line): line is string => line !== null);
@@ -249,7 +290,14 @@ export function renderStatus(record: TournamentRecord, meta: ServiceMeta, now: n
     .addFields({ name: 'Format', value: formatText(settings, finalSettings) });
 
   const live = meta.phase === 'registration' || meta.phase === 'checkin';
-  if (live || meta.phase === 'cancelled') {
+  if (live && withImages) {
+    embed.addFields({
+      name: 'Players',
+      value:
+        `${capacity.playerCount} enrolled (${plural(capacity.teamCount, 'team')}) · ` +
+        `${view.waitlist.length} on the waitlist`,
+    });
+  } else if (live || meta.phase === 'cancelled') {
     embed.addFields(
       {
         name: `Enrolled (${plural(capacity.playerCount, 'player')}, ${plural(capacity.teamCount, 'team')})`,
@@ -271,13 +319,12 @@ export function renderStatus(record: TournamentRecord, meta: ServiceMeta, now: n
     );
   }
   if (live) {
-    embed.addFields(
-      { name: 'To run', value: missingText(view, settings) },
-      { name: 'Layout', value: layoutPreviewOf(record, capacity.teamCount) },
-    );
+    embed.addFields({ name: 'To run', value: missingText(view, settings) });
+    if (!withImages) embed.addFields({ name: 'Layout', value: layoutPreviewOf(record, capacity.teamCount) });
     embed.setFooter({
-      text:
-        meta.phase === 'checkin'
+      text: starting
+        ? 'The teams are being drafted. Whoever checked in gets a DM.'
+        : meta.phase === 'checkin'
           ? 'Check in to play: who has not checked in at the start is out. Late sign-ups go to the end of the list.'
           : 'Sign up alone; the teams are drafted at the start. You can withdraw until the start.',
     });
@@ -331,7 +378,13 @@ function checkinLine(record: TournamentRecord, meta: ServiceMeta): string {
 }
 
 /** The status message from the start of the play on: the overview and, while it runs, the players' buttons. */
-function renderRunStatus(record: TournamentRecord, meta: ServiceMeta, now: number, run: RunView): StatusPayload {
+function renderRunStatus(
+  record: TournamentRecord,
+  meta: ServiceMeta,
+  now: number,
+  run: RunView,
+  withImages: boolean,
+): StatusPayload {
   const settings = settingsOf(record);
   const finalSettings = resolveSettings(settingsLevelsOf(record), { stage: 'final' });
   const { state } = run;
@@ -343,7 +396,7 @@ function renderRunStatus(record: TournamentRecord, meta: ServiceMeta, now: numbe
 
   const embed = new EmbedBuilder()
     .setTitle(`🏆 ${record.name}`.slice(0, 256))
-    .setDescription([...head, renderOverview(state, now).text].join('\n').slice(0, 4096))
+    .setDescription([...head, renderOverview(state, now, withImages).text].join('\n').slice(0, 4096))
     .setColor(COLORS[meta.phase])
     .addFields({ name: 'Format', value: formatText(settings, finalSettings) });
 
@@ -535,10 +588,12 @@ export const TEXT = {
   malformed: 'This button does not belong to a tournament the bot knows.',
   unknownTournament: 'This tournament does not exist (any more).',
   unknownAction: 'The bot does not know this button. It may be from an older version of this message.',
+  /** The write was rejected and the store does not show it. It may still arrive, so nothing is claimed. */
   notStored:
-    '⚠️ That could not be saved, so nothing has changed. Please try again in a moment; if it keeps failing, tell an administrator.',
+    '⚠️ That may not have been saved. Please try again in a moment (doing it twice does no harm); if it keeps failing, tell an administrator.',
   failed: '⚠️ Something went wrong. Please try again in a moment.',
   refreshed: 'The message is up to date.',
+  refreshFailed: '⚠️ The message could not be updated right now. The bot tries again by itself within a minute.',
   barred: 'You were removed from this tournament by the council and cannot sign up again. Ask the council.',
   tooManySignUps: `You have signed up for this tournament ${MAX_SIGN_UPS} times already; that is the limit. Ask the council if you still want to play.`,
   notSignedUp: 'You are not signed up for this tournament.',
@@ -577,6 +632,7 @@ export const TEXT = {
     `Check-in for **${inlineName(name, 100)}** opens ${discordTimeWithRelative(opensAt)}.`,
   checkinClosed: (name: string): string =>
     `Check-in for **${inlineName(name, 100)}** is closed: it is starting. Tell the council if something went wrong.`,
+  checkinOver: (name: string): string => `**${inlineName(name, 100)}** is running; check-in is closed.`,
   checkinNeedsSignUp: 'You are not signed up for this tournament. Press Enrol first, then Check in.',
   notRunning: (name: string): string => `**${inlineName(name, 100)}** is not being played right now.`,
   notParticipant: 'You are not playing in this tournament.',

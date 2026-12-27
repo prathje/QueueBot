@@ -28,7 +28,6 @@ import { v4 as uuidv4 } from 'uuid';
 import { alertAdmins } from '../../services/admin_alerts';
 import type { MatchExtraAccess } from '../../services/match_handler';
 import type { GamemodeConfig } from '../../types';
-import { MessageUpdater } from '../../utils/message_updater';
 import { advance, cancelTournament, finaliseTeams, freezeLayout, recordNoShow } from '../commands';
 import { inlineName, plainName } from '../format';
 import { getFinalRanking, getPhase } from '../queries';
@@ -38,15 +37,28 @@ import type { TournamentKind, TournamentRecord, TournamentStore } from '../stora
 import type { SettingsPatch, TournamentConfig, TournamentEvent, TournamentState } from '../types';
 import {
   createMatchCategory,
+  ensurePermanentChannel,
   ensurePermanentChannels,
   fetchMember,
   isCouncilMember,
+  KnownChannelIds,
+  openToEveryone,
+  PermanentChannelKey,
   PermanentChannels,
   removeMatchCategory,
+  repairCouncilChannel,
   syncCouncilVoice,
 } from './channels';
 import { appendToLog, EventBatch, loadLog } from './core_log';
 import { activeEnrolments, applyEnrolment, EnrolmentResult, isActive, markNotified, pendingNotices } from './enrolment';
+import {
+  canvasImages,
+  ImageFile,
+  ImageSet,
+  overviewImages,
+  registrationImages,
+  TournamentImageRenderer,
+} from './images';
 import { ServiceLock } from './lock';
 import {
   DEFAULT_CHECKIN_MINUTES,
@@ -85,7 +97,9 @@ import {
 import type { TournamentPorts } from './ports';
 import { TournamentRunner, WithdrawalResult } from './runner';
 import { buildTeams, closeCheckIn, participantsOf } from './running';
+import { EditOutcome, isGone, renderImages, StatusMessage, StatusView, uploadOf } from './status_message';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, formatLocalDateTime, isValidTimeZone } from './time';
+import { forEachBounded, withTimeout } from './timeout';
 
 export interface Clock {
   /** Epoch milliseconds. */
@@ -114,6 +128,8 @@ export interface TournamentServiceOptions {
   onActive?: () => void;
   /** What running a tournament needs from the rest of the bot: matches, the queue block, ratings. */
   ports: TournamentPorts;
+  /** Draws the pictures of the status message. Default: node-canvas, where it is installed. */
+  images?: TournamentImageRenderer;
 }
 
 export interface CreateTournamentInput {
@@ -158,12 +174,55 @@ export interface ButtonContext {
 export const NOTICE_SETTLE_MS = 60 * 1000;
 /** How often a write is tried again when somebody else changed the meta in between. */
 const MAX_WRITE_ATTEMPTS = 6;
-/** After this many failed attempts an announcement is given up (and the administrators are told). */
-const MAX_ANNOUNCEMENT_ATTEMPTS = 5;
+/**
+ * After this many failed attempts something Discord keeps refusing (an announcement, the final edit of the status
+ * message, deleting the match category) is given up and the administrators are told: it must not keep a tournament
+ * from being closed, and with it the next one from being created.
+ */
+const MAX_ATTEMPTS = 5;
+/** A click waits at most this long for the acknowledgement of the clicks that arrived before it. */
+export const CLICK_TURN_MS = 2500;
+/** Looking up the display names of the players: this many at a time, and no longer than this in total. */
+const NAME_LOOKUPS = 8;
+const NAME_LOOKUP_MS = 5 * 1000;
+/** The shutdown waits this long for whoever holds the lock. */
+const SHUTDOWN_LOCK_MS = 30 * 1000;
 
 const UNKNOWN_CHANNEL = 10003;
-const UNKNOWN_MESSAGE = 10008;
 const errorCode = (error: unknown): unknown => (error as { code?: unknown } | null)?.code;
+
+/**
+ * Runs steps that do not depend on each other: one that fails is logged and does not stop the others. The caller
+ * throws the first failure at the end, so that the whole is tried again with the next tick.
+ */
+class Steps {
+  failure: unknown = null;
+  failed = false;
+
+  constructor(private readonly what: string) {}
+
+  /** Returns whether the step went through. */
+  async run(name: string, work: () => Promise<unknown>): Promise<boolean> {
+    try {
+      await work();
+      return true;
+    } catch (error) {
+      console.error(`${this.what}: step '${name}' failed:`, error);
+      this.note(error);
+      return false;
+    }
+  }
+
+  /** A failure that is logged already. */
+  note(error: unknown): void {
+    if (!this.failed) this.failure = error;
+    this.failed = true;
+  }
+
+  throwFailure(): void {
+    if (this.failed) throw this.failure;
+  }
+}
 
 class TournamentGoneError extends Error {
   constructor(id: string) {
@@ -214,17 +273,29 @@ export class TournamentService {
   private permanent: PermanentChannels | null = null;
   /** The active tournament as last read from or written to the store. A copy for rendering, never the truth. */
   private active: TournamentSnapshot | null = null;
-  private statusMessage: Message | null = null;
-  private updater: MessageUpdater | null = null;
-  /** What the status message was last set to, so that it is only edited when something changed. */
-  private lastRendered: string | null = null;
+  /** The status message in Discord: what it shows, and the edits. */
+  private readonly status: StatusMessage;
+  /** Ids of status messages that turned out not to exist any more (the client's cache may still have them). */
+  private readonly goneMessages = new Set<string>();
   /** A status message that is posted but not stored yet, see ensureStatusMessage. */
   private unsavedStatusMessage: { tournamentId: string; message: Message } | null = null;
   private readonly actions = new Map<string, ButtonAction>();
-  /** Failed attempts per announcement and channel, see MAX_ANNOUNCEMENT_ATTEMPTS. Only spares retries. */
-  private readonly announcementFailures = new Map<string, number>();
+  /** Failed attempts at things that are given up at some point, see MAX_ATTEMPTS. Only spares retries. */
+  private readonly attempts = new Map<string, number>();
+  /**
+   * Announcements that are posted but whose ids are not stored yet (the store failed), by tournament, kind and
+   * channel: they are stored with the next tick, not posted again.
+   */
+  private readonly postedIds = new Map<string, string | null>();
   /** Tournaments the administrators were already told about (a meta from a newer bot, a start that is due). */
   private readonly reported = new Set<string>();
+  private readonly images: TournamentImageRenderer;
+  /** The final pictures of a tournament that is over, drawn outside the lock; `drawn` is unset meanwhile. */
+  private finalImages: { tournamentId: string; drawn?: ImageFile[] | null } | null = null;
+  /** The display names the bot has seen last (from clicks and lookups). Only for texts and pictures. */
+  private readonly displayNames = new Map<string, string>();
+  /** Resolves when every click that has arrived so far has had its turn, see arrive(). */
+  private arrivals: Promise<unknown> = Promise.resolve();
   private stopped = false;
   /** The last tick threw: whether there is a tournament to watch is not known, so the next tick comes soon. */
   private tickFailed = false;
@@ -246,6 +317,11 @@ export class TournamentService {
     this.clock = options.clock ?? systemClock;
     this.onActive = options.onActive ?? null;
     this.lock = new ServiceLock(`tournaments of ${options.gamemode.id}`);
+    this.images = options.images ?? canvasImages;
+    this.status = new StatusMessage((messageId) => {
+      this.goneMessages.add(messageId);
+      this.lock.detached(() => this.kick());
+    });
 
     this.actions.set('enrol', { run: (context) => this.handleSignUp(context, 'enrol') });
     this.actions.set('withdraw', { run: (context) => this.handleSignUp(context, 'withdraw') });
@@ -314,7 +390,39 @@ export class TournamentService {
 
   /** Ensures the permanent channels. The manager runs tick() right after, which picks the stored tournament up. */
   async initialize(): Promise<void> {
-    this.permanent = await ensurePermanentChannels(this.client, this.guild, this.category, this.gamemode.id);
+    this.permanent = await ensurePermanentChannels(
+      this.client,
+      this.guild,
+      this.category,
+      this.gamemode.id,
+      await this.knownChannelIds(),
+      (what, error) => {
+        console.error(`Could not set ${what} (${this.gamemode.id}):`, error);
+        alertAdmins(`TOURNAMENT CHANNEL PERMISSIONS: could not set ${what} (gamemode ${this.gamemode.id})`, error);
+      },
+    );
+  }
+
+  /**
+   * The ids of the permanent channels as the newest tournament of the gamemode knew them, whatever became of it:
+   * every tournament stores them in its meta and is never deleted, so this survives a restart also while none is
+   * active. Before the very first tournament there are none, and the channels are found by name.
+   */
+  private async knownChannelIds(): Promise<KnownChannelIds> {
+    try {
+      const [last] = await this.store.listRecent(this.gamemode.id, 1);
+      const channels = (last?.meta.channels ?? {}) as Partial<Record<keyof TournamentChannelIds, unknown>>;
+      const id = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
+      return {
+        weekly: id(channels.weeklyChannelId),
+        council: id(channels.councilChannelId),
+        lounge: id(channels.loungeVoiceId),
+        councilVoice: id(channels.councilVoiceId),
+      };
+    } catch (error) {
+      console.error(`Could not read the known tournament channels of ${this.gamemode.id}, going by name:`, error);
+      return {};
+    }
   }
 
   /** The runner of this gamemode's tournament (the tests and the debug summary look at its matches). */
@@ -328,32 +436,38 @@ export class TournamentService {
    */
   async shutdown(): Promise<void> {
     try {
-      await this.lock.runExclusive(async () => {
-        const active = this.active?.meta.phase === 'running' ? this.active : null;
-        await this.runner.shutdown(active);
-      });
+      // Whoever holds the lock may hang (a request that never returns): the bot stops all the same.
+      await withTimeout(
+        this.lock.runExclusive(async () => {
+          const active = this.active?.meta.phase === 'running' ? this.active : null;
+          await this.runner.shutdown(active);
+        }),
+        SHUTDOWN_LOCK_MS,
+        `stopping the tournament of ${this.gamemode.id}`,
+      );
     } catch (error) {
       console.error(`Could not stop the tournament matches of ${this.gamemode.id}:`, error);
     }
     this.stopped = true;
-    if (this.updater) {
-      await this.updater.forceUpdate();
-      this.updater.destroy();
-      this.updater = null;
-    }
+    await this.status.shutdown();
   }
 
   // --- the council -------------------------------------------------------------------------------------------------
 
   /**
-   * Whether somebody belongs to the council of this gamemode right now: an administrator, or whoever can see the
-   * council text channel. Takes an interaction, a member or a user id.
+   * Whether somebody belongs to the council of this gamemode right now: an administrator, or whoever was given the
+   * council text channel (see isCouncilMember). Takes an interaction, a member or a user id. The member an
+   * interaction carries is what Discord says at that moment; for anything else Discord is asked, because the
+   * client's cache may still have a member who left or lost a role. Who cannot be looked up is not council.
    */
-  async isCouncil(who: { user: { id: string } } | GuildMember | string): Promise<boolean> {
+  async isCouncil(who: { user: { id: string }; member?: unknown } | GuildMember | string): Promise<boolean> {
+    const carried = typeof who === 'object' && 'member' in who ? (who.member as GuildMember | null) : null;
     const userId = typeof who === 'string' ? who : who.user.id;
-    const member = await fetchMember(this.guild, userId);
-    const channel = this.permanent ? this.guild.channels.cache.get(this.permanent.council.id) : null;
-    return isCouncilMember(channel, member);
+    const member =
+      carried && typeof carried === 'object' && 'permissions' in carried && 'roles' in carried && 'guild' in carried
+        ? carried
+        : await fetchMember(this.guild, userId, { force: true });
+    return isCouncilMember(this.councilChannel(), member);
   }
 
   // --- buttons -----------------------------------------------------------------------------------------------------
@@ -361,6 +475,26 @@ export class TournamentService {
   /** Adds (or replaces) what a button `t:<tournamentId>:<name>[:<arg>]` does. The seam for the later stages. */
   registerAction(name: string, action: ButtonAction): void {
     this.actions.set(name, action);
+  }
+
+  /**
+   * A click has arrived: takes its place in the order of the clicks. Called before anything is awaited, because
+   * acknowledging a click takes a request, and those overtake each other. `turn` resolves when all clicks that came
+   * before have had their turn (an acknowledgement that hangs holds the others up for CLICK_TURN_MS at most);
+   * `leave` is called once the click has asked for the lock, or is given up.
+   */
+  arrive(): { turn: Promise<unknown>; leave: () => void } {
+    const turn = this.arrivals;
+    let leave!: () => void;
+    const left = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, CLICK_TURN_MS);
+      leave = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    this.arrivals = Promise.all([turn, left]);
+    return { turn, leave };
   }
 
   /** Runs the action of a click that was already deferred and returns the answer. Never throws. */
@@ -379,13 +513,15 @@ export class TournamentService {
   private async handleSignUp(context: ButtonContext, type: 'enrol' | 'withdraw'): Promise<string> {
     const { interaction, tournamentId } = context;
     const playerId = interaction.user.id;
+    this.rememberName(interaction);
     let outcome: { refusal: string } | { result: EnrolmentResult; snapshot: TournamentSnapshot };
     try {
       // Nothing is awaited before the lock is asked for: the clicks are handled in the order they arrived, so an
       // Enrol followed at once by a Withdraw ends withdrawn.
       outcome = await this.lock.runExclusive(async () => {
-        // Somebody who is not (or no longer) in the guild cannot play. Withdrawing is always fine.
-        if (type === 'enrol' && !(await fetchMember(this.guild, playerId))) return { refusal: TEXT.notMember };
+        // Somebody who is not (or no longer) in the guild cannot play. Withdrawing is always fine. The click
+        // carries the member as Discord knows it: nothing has to be looked up while others wait for the lock.
+        if (type === 'enrol' && !interaction.member) return { refusal: TEXT.notMember };
         return this.signUp(tournamentId, type, playerId);
       });
     } catch (error) {
@@ -465,6 +601,7 @@ export class TournamentService {
   private async handleCheckIn(context: ButtonContext, checkIn: boolean): Promise<string> {
     const { interaction, tournamentId } = context;
     const playerId = interaction.user.id;
+    this.rememberName(interaction);
     let answer = TEXT.failed;
     try {
       await this.lock.runExclusive(async () => {
@@ -479,7 +616,7 @@ export class TournamentService {
             return null;
           }
           if (meta.phase !== 'checkin' || now >= meta.startAt) {
-            answer = TEXT.checkinClosed(record.name);
+            answer = meta.phase === 'running' ? TEXT.checkinOver(record.name) : TEXT.checkinClosed(record.name);
             return null;
           }
           const enrolment = meta.enrolments[playerId];
@@ -611,10 +748,20 @@ export class TournamentService {
   }
 
   private async handleRefresh(context: ButtonContext): Promise<string> {
-    const found = await this.refresh(context.tournamentId);
-    if (!found) return TEXT.unknownTournament;
-    if (found.record.status !== 'active') return TEXT.over(found.record.name, found.record.status);
-    return TEXT.refreshed;
+    // The second round is for a message that turned out to be gone: refresh() posts a new one.
+    for (let round = 0; round < 2; round++) {
+      const found = await this.refresh(context.tournamentId);
+      if (!found) return TEXT.unknownTournament;
+      if (found.record.status !== 'active') return TEXT.over(found.record.name, found.record.status);
+      if (this.status.messageId === null || this.status.messageId !== found.meta.statusMessageId) {
+        return TEXT.refreshFailed;
+      }
+      // Outside the lock: the edit takes as long as Discord takes.
+      const outcome = await this.status.refresh(this.viewOf(found));
+      if (outcome === 'done') return TEXT.refreshed;
+      if (outcome === 'failed') return TEXT.refreshFailed;
+    }
+    return TEXT.refreshFailed;
   }
 
   /**
@@ -683,9 +830,7 @@ export class TournamentService {
 
       const storageFailed = (error: unknown): ServiceResult<TournamentSnapshot> => {
         console.error(`Could not create a tournament for gamemode ${this.gamemode.id}:`, error);
-        return fail(
-          '⚠️ The tournament could not be created (the storage failed). Nothing was announced; please try again.',
-        );
+        return fail('⚠️ The tournament could not be created (the storage failed). Please try again.');
       };
       let existing: TournamentRecord | null;
       try {
@@ -750,7 +895,16 @@ export class TournamentService {
           phase: meta.phase,
         });
       } catch (error) {
-        return storageFailed(error);
+        // The write may have arrived although its answer did not.
+        console.error(`Could not create a tournament for gamemode ${this.gamemode.id}:`, error);
+        const arrived = await this.loadQuietly(id);
+        if (!arrived) {
+          return fail(
+            '⚠️ The tournament may not have been saved (the storage failed). Check with /tournament_info in a ' +
+              'moment: if it is not there, please try again.',
+          );
+        }
+        created = { ok: true, value: arrived.record };
       }
       if (!created.ok) {
         return fail(
@@ -783,7 +937,17 @@ export class TournamentService {
       let snapshot: TournamentSnapshot;
       try {
         record = await this.store.findActiveByGamemode(this.gamemode.id);
-        if (!record) return { ok: false, error: 'This gamemode has no active tournament.' };
+      } catch (error) {
+        console.error(`Could not cancel the tournament of gamemode ${this.gamemode.id}:`, error);
+        return {
+          ok: false,
+          error:
+            '⚠️ The tournament could not be cancelled (the storage failed), nothing has changed. Please try again.',
+        };
+      }
+      if (!record) return { ok: false, error: 'This gamemode has no active tournament.' };
+      const name = inlineName(record.name, 100);
+      try {
         // The decision is stored first. Everything after it is finishing work that the tick repeats until it is
         // done.
         snapshot = await this.mutate(record.id, (meta) => {
@@ -791,8 +955,21 @@ export class TournamentService {
           return { ...meta, phase: 'cancelled', cancellation: { at: now, by: input.by, reason } };
         });
       } catch (error) {
+        // The write may have arrived although its answer did not.
         console.error(`Could not cancel the tournament of gamemode ${this.gamemode.id}:`, error);
-        return { ok: false, error: '⚠️ The tournament could not be cancelled (the storage failed). Please try again.' };
+        const stored = await this.loadQuietly(record.id);
+        if (stored?.meta.phase !== 'cancelled') {
+          return {
+            ok: false,
+            error:
+              `⚠️ The cancellation of **${name}** may not have been saved (the storage failed). Check with ` +
+              '/tournament_info in a moment: if it is not cancelled, please try again.',
+          };
+        }
+        snapshot = this.remember(stored);
+      }
+      if (snapshot.meta.phase === 'completed') {
+        return { ok: false, error: `**${name}** is over already: it was played to the end and cannot be cancelled.` };
       }
       console.log(`Tournament cancelled: ${record.name} (${record.id}) by ${input.by}: ${reason}`);
       try {
@@ -812,42 +989,55 @@ export class TournamentService {
    * done already, so the tick can call this as often as it takes.
    */
   private async finishCancellation(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
+    const { id, name } = snapshot.record;
+    const steps = new Steps(`Cancellation of tournament ${id}`);
+    let current = snapshot;
     // A tournament that was being played: its matches end without a result and everybody is free again.
-    await this.runner.endAll(snapshot.record.id, 'The tournament was cancelled');
-    await this.ports.syncQueueBlock({ id: snapshot.record.id, name: snapshot.record.name }, []);
-    const played = snapshot.meta.run ? await loadLog(this.store, snapshot.record.id) : null;
-    if (played) this.runState = { tournamentId: snapshot.record.id, state: played.state };
+    await steps.run('matches', () => this.runner.endAll(id, 'The tournament was cancelled'));
+    await steps.run('queue block', () => this.ports.syncQueueBlock({ id, name }, []));
+    let played: TournamentState | null = null;
+    const known = await steps.run('log', async () => {
+      if (!snapshot.meta.run) return;
+      played = (await loadLog(this.store, id))?.state ?? null;
+      if (played) this.runState = { tournamentId: id, state: played };
+    });
 
-    let current = await this.ensureStatusMessage(snapshot);
-    await this.renderNow(current);
-    current = await this.postAnnouncements(current);
-    const announced = current.meta.announcements.cancelled;
-    if (announced?.weeklyMessageId === undefined || announced?.lfgMessageId === undefined) {
-      // Discord refused a post. The tournament is not closed before the cancellation is announced (or the posts
-      // are given up after a few attempts): once it is closed, no tick looks at it again.
-      throw new Error('the cancellation is not announced yet');
+    await steps.run('status message', () => this.finishStatusMessage(current, null));
+    await steps.run('announcements', async () => {
+      current = await this.postAnnouncements(current);
+      const announced = current.meta.announcements.cancelled;
+      if (announced?.weeklyMessageId === undefined || announced?.lfgMessageId === undefined) {
+        // Discord refused a post. The tournament is not closed before the cancellation is announced (or the posts
+        // are given up after a few attempts): once it is closed, no tick looks at it again.
+        throw new Error('the cancellation is not announced yet');
+      }
+    });
+    // Who is told depends on the log.
+    if (known) {
+      await steps.run('DMs', async () => {
+        if (!current.meta.cancellation || current.meta.cancellation.playersNotified) return;
+        // At most once: the flag is stored before the DMs go out.
+        const players = played
+          ? participantsOf(played)
+          : activeEnrolments(current.meta).map((enrolment) => enrolment.playerId);
+        current = await this.mutate(id, (meta) =>
+          meta.cancellation && !meta.cancellation.playersNotified
+            ? { ...meta, cancellation: { ...meta.cancellation, playersNotified: true } }
+            : null,
+        );
+        // In the background: nobody waits for the DMs while holding the lock.
+        this.dmLater(players, TEXT.cancelledDm(name, current.meta.cancellation?.reason ?? ''));
+      });
     }
-
-    if (current.meta.cancellation && !current.meta.cancellation.playersNotified) {
-      // At most once: the flag is stored before the DMs go out.
-      const players = played
-        ? participantsOf(played.state)
-        : activeEnrolments(current.meta).map((enrolment) => enrolment.playerId);
-      current = await this.mutate(current.record.id, (meta) =>
-        meta.cancellation && !meta.cancellation.playersNotified
-          ? { ...meta, cancellation: { ...meta.cancellation, playersNotified: true } }
-          : null,
-      );
-      const text = TEXT.cancelledDm(current.record.name, current.meta.cancellation?.reason ?? '');
-      // In the background: nobody waits for the DMs while holding the lock.
-      this.dmLater(players, text);
-    }
-
-    if (current.meta.channels.matchCategoryId) current = await this.removeMatchCategory(current);
+    await steps.run('match category', async () => {
+      current = await this.removeMatchCategory(current);
+    });
+    // Closed only when all of that is done: afterwards no tick looks at it again.
+    steps.throwFailure();
 
     // The core's own event, so the log says who cancelled and why; with it the status and the cached phase.
-    const loaded = await this.store.load(current.record.id);
-    if (!loaded) throw new TournamentGoneError(current.record.id);
+    const loaded = await this.store.load(id);
+    if (!loaded) throw new TournamentGoneError(id);
     if (loaded.record.status === 'active') {
       const now = this.clock.now();
       let events: TournamentEvent[] = [];
@@ -858,18 +1048,52 @@ export class TournamentService {
         { now, actor: cancellation?.by ?? 'system', role: 'council' },
       );
       if (command.ok) events = command.events;
-      const appended = await this.store.appendEvents(current.record.id, loaded.events.length, events, {
+      const appended = await this.store.appendEvents(id, loaded.events.length, events, {
         status: 'cancelled',
         phase: 'cancelled',
         updatedAt: now,
       });
-      if (!appended.ok) throw new Error(`could not close tournament ${current.record.id}: ${appended.error.code}`);
+      if (!appended.ok) throw new Error(`could not close tournament ${id}: ${appended.error.code}`);
     }
     this.detach();
     return {
       record: { ...current.record, status: 'cancelled', phase: 'cancelled' },
       meta: current.meta,
     };
+  }
+
+  /**
+   * Counts a failed attempt at something that must not hold a tournament up forever. Returns whether it is to be
+   * given up now; the administrators are told then.
+   */
+  private giveUp(key: string, alert: string, error?: unknown): boolean {
+    const attempts = (this.attempts.get(key) ?? 0) + 1;
+    this.attempts.set(key, attempts);
+    if (attempts < MAX_ATTEMPTS) return false;
+    alertAdmins(alert, error);
+    return true;
+  }
+
+  /**
+   * Writes the last state of a tournament on its status message. Rejects while that did not work: the tournament
+   * must not be closed with a message that says "registration is open". A message that is gone needs nothing (the
+   * announcement says it); one that Discord keeps refusing to edit is given up after a few attempts.
+   */
+  private async finishStatusMessage(snapshot: TournamentSnapshot, images: ImageFile[] | null): Promise<void> {
+    const { record } = snapshot;
+    const key = `final:${record.id}`;
+    if ((this.attempts.get(key) ?? 0) >= MAX_ATTEMPTS) return;
+    const found = await this.findStatusMessage(snapshot);
+    const outcome: EditOutcome = found === 'attached' ? await this.status.finish(this.viewOf(snapshot), images) : found;
+    if (outcome !== 'failed') {
+      // Not again when another step of the finishing work has to be repeated.
+      this.attempts.set(key, MAX_ATTEMPTS);
+      return;
+    }
+    const alert =
+      `TOURNAMENT STATUS MESSAGE NOT UPDATED: ${record.name} is ${snapshot.meta.phase}, but its message in ` +
+      `<#${snapshot.meta.channels.weeklyChannelId}> could not be edited. Delete it by hand.`;
+    if (!this.giveUp(key, alert)) throw new Error('the status message does not show the final state yet');
   }
 
   // --- the match category (stage 2 uses it) ------------------------------------------------------------------------
@@ -902,10 +1126,19 @@ export class TournamentService {
     return { category, snapshot: next };
   }
 
+  /**
+   * Removes the match category. Rejects while something in it cannot be deleted, a few times; then the
+   * administrators are told and the tournament is closed all the same.
+   */
   private async removeMatchCategory(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
     const categoryId = snapshot.meta.channels.matchCategoryId;
-    if (!categoryId) return snapshot;
-    if (!(await removeMatchCategory(this.guild, categoryId))) return snapshot;
+    const key = `category:${snapshot.record.id}`;
+    if (!categoryId || (this.attempts.get(key) ?? 0) >= MAX_ATTEMPTS) return snapshot;
+    if (!(await removeMatchCategory(this.guild, categoryId))) {
+      const alert = `TOURNAMENT MATCH CATEGORY NOT REMOVED: the channels of ${snapshot.record.name}, delete them by hand`;
+      if (this.giveUp(key, alert)) return snapshot;
+      throw new Error('the match category is not removed yet');
+    }
     return this.mutate(snapshot.record.id, (meta) =>
       meta.channels.matchCategoryId === categoryId
         ? { ...meta, channels: { ...meta.channels, matchCategoryId: null } }
@@ -975,30 +1208,26 @@ export class TournamentService {
       return;
     }
 
-    current = await this.syncChannelIds(current);
-    current = await this.advancePhase(current);
+    // Each of the following steps on its own: one that fails does not stop the others. The first failure is
+    // reported at the end (and the next tick tries again).
+    const steps = new Steps(`Tournament tick of ${this.gamemode.id}`);
+    const step = (name: string, run: () => Promise<TournamentSnapshot | void>): Promise<boolean> =>
+      steps.run(name, async () => {
+        current = (await run()) ?? current;
+      });
+    await step('channel ids', () => this.syncChannelIds(current));
+    // When the phase cannot be advanced the others go on with the phase as it is (they look at the clock too).
+    await step('phase', () => this.advancePhase(current));
     // Too few teams at the start.
-    if (current.meta.phase === 'cancelled') {
+    if ((current.meta.phase as string) === 'cancelled') {
       await this.finishCancellation(current);
       return;
     }
-    current = await this.ensureStatusMessage(current);
-
-    // Each of the following steps on its own: one that fails does not stop the others. The first failure is
-    // reported at the end (and the next tick tries again).
-    let failure: unknown = null;
-    const step = async (name: string, run: () => Promise<TournamentSnapshot | void>): Promise<void> => {
-      try {
-        current = (await run()) ?? current;
-      } catch (error) {
-        console.error(`Tournament tick of ${this.gamemode.id}: step '${name}' failed:`, error);
-        failure ??= error;
-      }
-    };
+    await step('status message', () => this.ensureStatusMessage(current));
     if (current.meta.phase === 'running') {
       // The teams are announced before the first round is.
       await step('announcements', () => this.postAnnouncements(current));
-      await step('play', () => this.play(current));
+      await step('play', () => this.play(current, (error) => steps.note(error)));
       if ((current.meta.phase as string) === 'completed') {
         await this.finishCompletion(current);
         return;
@@ -1009,7 +1238,7 @@ export class TournamentService {
     await step('check-in notice', () => this.notifyCheckInOpen(current));
     await step('notices', () => this.sendNotices(current));
     this.render();
-    if (failure !== null) throw failure;
+    steps.throwFailure();
   }
 
   /** DMs that are sent one after the other in the background: nobody (and no lock) waits for them. */
@@ -1049,8 +1278,12 @@ export class TournamentService {
    * One step of a running tournament (under the lock): the runner brings the matches in line with the log; when
    * the log says the tournament is over, that is stored as the phase `completed` (the finishing work follows).
    */
-  private async play(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
+  private async play(
+    snapshot: TournamentSnapshot,
+    onFailure: (error: unknown) => void = () => undefined,
+  ): Promise<TournamentSnapshot> {
     const result = await this.runner.step(snapshot);
+    result.failures.forEach(onFailure);
     this.runState = { tournamentId: snapshot.record.id, state: result.state };
     let current = this.remember(result.snapshot);
     if (getPhase(result.state) === 'completed') {
@@ -1073,59 +1306,96 @@ export class TournamentService {
    * players read the result of the final in its channel for a moment).
    */
   private async finishCompletion(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
-    const loaded = await loadLog(this.store, snapshot.record.id);
-    if (!loaded) throw new TournamentGoneError(snapshot.record.id);
+    const { id, name } = snapshot.record;
+    // Everything below depends on the log.
+    const loaded = await loadLog(this.store, id);
+    if (!loaded) throw new TournamentGoneError(id);
     const { state } = loaded;
-    this.runState = { tournamentId: snapshot.record.id, state };
-    await this.ports.syncQueueBlock({ id: snapshot.record.id, name: snapshot.record.name }, []);
+    this.runState = { tournamentId: id, state };
+    const steps = new Steps(`Completion of tournament ${id}`);
+    let current = snapshot;
+    await steps.run('queue block', () => this.ports.syncQueueBlock({ id, name }, []));
 
-    let current = await this.ensureStatusMessage(snapshot);
-    await this.renderNow(current);
-    current = await this.postAnnouncements(current);
-    const announced = current.meta.announcements.completed;
-    if (
-      announced?.weeklyMessageId === undefined ||
-      announced?.lfgMessageId === undefined ||
-      announced?.resultsMessageId === undefined
-    ) {
-      throw new Error('the final ranking is not announced yet');
+    // The final picture is drawn outside the lock; a kick brings us back here when it is ready.
+    const images = this.finalImagesOf(current);
+    if (images === 'pending') {
+      steps.throwFailure();
+      return current;
     }
 
-    if (current.meta.run?.completion && !current.meta.run.completion.playersNotified) {
+    await steps.run('status message', () => this.finishStatusMessage(current, images));
+    await steps.run('announcements', async () => {
+      current = await this.postAnnouncements(current, images);
+      const announced = current.meta.announcements.completed;
+      if (
+        announced?.weeklyMessageId === undefined ||
+        announced?.lfgMessageId === undefined ||
+        announced?.resultsMessageId === undefined
+      ) {
+        throw new Error('the final ranking is not announced yet');
+      }
+    });
+
+    await steps.run('DMs', async () => {
+      if (!current.meta.run?.completion || current.meta.run.completion.playersNotified) return;
       // At most once: the flag is stored before the DMs go out.
-      current = await this.mutate(current.record.id, (meta) =>
+      current = await this.mutate(id, (meta) =>
         meta.run?.completion && !meta.run.completion.playersNotified
           ? { ...meta, run: { ...meta.run, completion: { ...meta.run.completion, playersNotified: true } } }
           : null,
       );
       const ranking = getFinalRanking(state) ?? [];
       const weeklyChannelId = current.meta.channels.weeklyChannelId;
-      const name = current.record.name;
       this.dmLater(participantsOf(state), (playerId) => {
         const team = state.teams.find((candidate) => candidate.players.includes(playerId));
         const rank = team ? (ranking.find((entry) => entry.teamId === team.id)?.rank ?? null) : null;
         return TEXT.completedDm(name, rank, weeklyChannelId);
       });
-    }
+    });
 
     // Matches that still show their result close by themselves in a moment; their close asks for the next step.
-    if (this.runner.liveMatches().length > 0) return current;
-    await this.runner.endAll(current.record.id, 'The tournament is over');
-    if (current.meta.channels.matchCategoryId) current = await this.removeMatchCategory(current);
-    if (current.meta.channels.matchCategoryId) throw new Error('the match category is not removed yet');
+    const closing = this.runner.liveMatches().length > 0;
+    if (!closing) {
+      await steps.run('matches', () => this.runner.endAll(id, 'The tournament is over'));
+      await steps.run('match category', async () => {
+        current = await this.removeMatchCategory(current);
+      });
+    }
+    // Closed only when all of that is done: afterwards no tick looks at it again.
+    steps.throwFailure();
+    if (closing) return current;
 
-    const fresh = await this.store.load(current.record.id);
-    if (!fresh) throw new TournamentGoneError(current.record.id);
+    const fresh = await this.store.load(id);
+    if (!fresh) throw new TournamentGoneError(id);
     if (fresh.record.status === 'active') {
-      const closed = await this.store.appendEvents(current.record.id, fresh.events.length, [], {
+      const closed = await this.store.appendEvents(id, fresh.events.length, [], {
         status: 'completed',
         phase: 'completed',
         updatedAt: this.clock.now(),
       });
-      if (!closed.ok) throw new Error(`could not close tournament ${current.record.id}: ${closed.error.code}`);
+      if (!closed.ok) throw new Error(`could not close tournament ${id}: ${closed.error.code}`);
     }
     this.detach();
     return { record: { ...current.record, status: 'completed', phase: 'completed' }, meta: current.meta };
+  }
+
+  /** The pictures of the final state: null when there are none (text it is), 'pending' while they are drawn. */
+  private finalImagesOf(snapshot: TournamentSnapshot): ImageFile[] | null | 'pending' {
+    const tournamentId = snapshot.record.id;
+    if (this.finalImages?.tournamentId === tournamentId) {
+      return this.finalImages.drawn === undefined ? 'pending' : this.finalImages.drawn;
+    }
+    const set = this.imagesOf(snapshot);
+    if (!set) return null;
+    const entry: { tournamentId: string; drawn?: ImageFile[] | null } = { tournamentId };
+    this.finalImages = entry;
+    this.lock.detached(() => {
+      void renderImages(set).then((drawn) => {
+        entry.drawn = drawn;
+        this.kick();
+      });
+    });
+    return 'pending';
   }
 
   private councilChannel(): TextChannel | null {
@@ -1217,7 +1487,12 @@ export class TournamentService {
         });
       } catch (error) {
         console.error(`Could not move the start of the tournament of ${this.gamemode.id}:`, error);
-        return { ok: false, error: '⚠️ The start could not be moved (the storage failed). Please try again.' };
+        return {
+          ok: false,
+          error:
+            '⚠️ The start may not have been moved (the storage failed). Look at the tournament message or at ' +
+            '/tournament_info in a moment, and try again if it still shows the old time.',
+        };
       }
       if (found.refusal !== null) return { ok: false, error: found.refusal };
       console.log(`Tournament ${snapshot.record.id}: start moved to ${snapshot.meta.startAt} by ${input.by}`);
@@ -1237,22 +1512,61 @@ export class TournamentService {
     });
   }
 
-  /** Recreates a permanent channel somebody deleted and keeps the council voice channel in step with the text one. */
+  /**
+   * Looks after the permanent channels: recreates what somebody deleted, keeps the council channel private and the
+   * council voice channel in step with it. Every part on its own, and none of them stops the tick: check-in has to
+   * open also while a lounge cannot be recreated. Never throws; a problem is alerted once until it is solved.
+   */
   private async repairChannels(): Promise<void> {
-    if (!this.permanent) return;
-    const missing = Object.values(this.permanent).filter((channel) => !this.guild.channels.cache.has(channel.id));
-    if (missing.length > 0) {
-      const names = missing.map((channel) => channel.name).join(', ');
-      const councilGone = missing.some((channel) => channel.id === this.permanent?.council.id);
-      console.error(`Tournament channels of ${this.gamemode.id} are gone and are created again: ${names}`);
-      this.permanent = await ensurePermanentChannels(this.client, this.guild, this.category, this.gamemode.id);
-      alertAdmins(
-        `TOURNAMENT CHANNEL RECREATED: ${names} (gamemode ${this.gamemode.id}) was deleted and has been created ` +
-          `again.${councilGone ? ' The new council channel is empty: hand out the access to it again.' : ''}`,
-      );
-      return;
+    const { permanent } = this;
+    if (!permanent) return;
+    const attempt = async (what: string, work: () => Promise<void>): Promise<void> => {
+      const key = `channels:${what}`;
+      try {
+        await work();
+        this.reported.delete(key);
+      } catch (error) {
+        console.error(`Tournament channels of ${this.gamemode.id}: could not repair ${what}:`, error);
+        if (this.reported.has(key)) return;
+        this.reported.add(key);
+        alertAdmins(`TOURNAMENT CHANNEL PROBLEM: could not repair ${what} (gamemode ${this.gamemode.id})`, error);
+      }
+    };
+
+    const recreated: string[] = [];
+    let councilGone = false;
+    for (const key of ['weekly', 'council', 'lounge', 'councilVoice'] as PermanentChannelKey[]) {
+      const { name } = permanent[key];
+      if (this.guild.channels.cache.has(permanent[key].id)) continue;
+      await attempt(`the deleted channel ${name}`, async () => {
+        console.error(`Tournament channel ${name} of ${this.gamemode.id} is gone and is created again`);
+        const ensured = await ensurePermanentChannel(this.client, this.guild, this.category, this.gamemode.id, key);
+        (permanent as unknown as Record<PermanentChannelKey, unknown>)[key] = ensured.channel;
+        recreated.push(name);
+        if (key === 'council' && ensured.created) councilGone = true;
+      });
     }
-    await syncCouncilVoice(this.permanent.council, this.permanent.councilVoice, this.guild, this.client.user!.id);
+    if (recreated.length > 0) {
+      alertAdmins(
+        `TOURNAMENT CHANNEL RECREATED: ${recreated.join(', ')} (gamemode ${this.gamemode.id}) was deleted and has ` +
+          `been created again.${councilGone ? ' The new council channel is empty: hand out the access to it again.' : ''}`,
+      );
+    }
+
+    if (!this.guild.channels.cache.has(permanent.council.id)) return;
+    const botId = this.client.user!.id;
+    await attempt('the privacy of the council channel', async () => {
+      const open = openToEveryone(permanent.council, this.guild);
+      if (!(await repairCouncilChannel(permanent.council, this.guild, botId)) || !open) return;
+      alertAdmins(
+        `TOURNAMENT COUNCIL CHANNEL WAS OPEN TO EVERYONE: ${permanent.council.name} (gamemode ${this.gamemode.id}) is ` +
+          'private again. To add somebody to the council, give that member or role access to the channel.',
+      );
+    });
+    if (!this.guild.channels.cache.has(permanent.councilVoice.id)) return;
+    await attempt('the permissions of the council voice channel', async () => {
+      await syncCouncilVoice(permanent.council, permanent.councilVoice, this.guild, botId);
+    });
   }
 
   private channelIds(matchCategoryId: string | null): TournamentChannelIds {
@@ -1337,10 +1651,7 @@ export class TournamentService {
         );
       }
 
-      for (const playerId of [...outcome.admitted, ...outcome.standby]) {
-        const member = await fetchMember(this.guild, playerId);
-        names[playerId] = member?.displayName ?? member?.user.username ?? '';
-      }
+      Object.assign(names, await this.lookUpNames([...outcome.admitted, ...outcome.standby]));
       let ordinals = new Map<string, number>();
       if (settings.draftMethod === 'fair') {
         try {
@@ -1384,10 +1695,7 @@ export class TournamentService {
       );
       state = appended.state;
     } else {
-      for (const playerId of participantsOf(state)) {
-        const member = await fetchMember(this.guild, playerId);
-        names[playerId] = member?.displayName ?? member?.user.username ?? '';
-      }
+      Object.assign(names, await this.lookUpNames(participantsOf(state)));
     }
     this.runState = { tournamentId: record.id, state };
 
@@ -1418,6 +1726,29 @@ export class TournamentService {
     return started;
   }
 
+  private rememberName(interaction: ButtonInteraction): void {
+    const member = interaction.member;
+    const name = member && 'displayName' in member ? member.displayName : null;
+    if (typeof name === 'string') this.displayNames.set(interaction.user.id, name);
+  }
+
+  /**
+   * The display names of these players, '' for one that cannot be found. A few lookups at a time and only for a few
+   * seconds (the start holds the lock meanwhile); who was not reached by then has the name the bot saw last.
+   */
+  private async lookUpNames(playerIds: readonly string[]): Promise<Record<string, string>> {
+    await forEachBounded(
+      playerIds,
+      { limit: NAME_LOOKUPS, ms: NAME_LOOKUP_MS, what: 'looking up the names of the players' },
+      async (playerId) => {
+        const member = await fetchMember(this.guild, playerId);
+        const name = member?.displayName ?? member?.user.username;
+        if (name) this.displayNames.set(playerId, name);
+      },
+    );
+    return Object.fromEntries(playerIds.map((playerId) => [playerId, this.displayNames.get(playerId) ?? '']));
+  }
+
   /** Keeps `record.phase` (the store's cache, which lists read) equal to the phase in the meta. */
   private async syncCachedPhase(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
     const { record, meta } = snapshot;
@@ -1439,36 +1770,43 @@ export class TournamentService {
   }
 
   /**
-   * Attaches to the stored status message, or posts a new one (and stores its id) when there is none or it was
-   * deleted. When Discord cannot be reached the stored id is kept and the next tick tries again.
+   * Looks for the stored status message and works on it from then on. 'gone': there is none (never posted, or it or
+   * its channel was deleted). 'failed': Discord did not say; the stored id is kept and the next tick asks again.
    */
+  private async findStatusMessage(snapshot: TournamentSnapshot): Promise<'attached' | 'gone' | 'failed'> {
+    const { record, meta } = snapshot;
+    // Posted, but its id is not stored yet.
+    if (this.unsavedStatusMessage?.tournamentId === record.id && this.status.messageId !== null) return 'attached';
+    const channel = this.weeklyChannel(meta);
+    if (!channel || !meta.statusMessageId || this.goneMessages.has(meta.statusMessageId)) return 'gone';
+    try {
+      this.status.attach(await channel.messages.fetch(meta.statusMessageId));
+      return 'attached';
+    } catch (error) {
+      if (isGone(error)) return 'gone';
+      console.error(`Could not fetch the status message of tournament ${record.id}:`, error);
+      return this.status.messageId === meta.statusMessageId ? 'attached' : 'failed';
+    }
+  }
+
+  /** Attaches to the stored status message, or posts a new one (and stores its id) when there is none any more. */
   private async ensureStatusMessage(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
     const { record, meta } = snapshot;
     const channel = this.weeklyChannel(meta);
     if (!channel) return snapshot;
-
-    if (meta.statusMessageId) {
-      try {
-        const message = await channel.messages.fetch(meta.statusMessageId);
-        this.attach(message);
-        return snapshot;
-      } catch (error) {
-        if (errorCode(error) !== UNKNOWN_MESSAGE) {
-          console.error(`Could not fetch the status message of tournament ${record.id}:`, error);
-          return snapshot;
-        }
-        console.log(`The status message of tournament ${record.id} was deleted; posting a new one`);
-      }
-    }
-
     // A message that was posted but whose id could not be stored is not posted a second time.
     let message = this.unsavedStatusMessage?.tournamentId === record.id ? this.unsavedStatusMessage.message : null;
+    if (message && this.goneMessages.has(message.id)) message = null;
     if (!message) {
+      if ((await this.findStatusMessage(snapshot)) !== 'gone') return snapshot;
+      if (meta.statusMessageId) {
+        console.log(`The status message of tournament ${record.id} was deleted; posting a new one`);
+      }
+      // Text only: the pictures follow in a moment, drawn outside the lock.
       const payload = renderStatus(record, meta, this.clock.now(), this.runViewFor(snapshot));
-      message = await channel.send(payload);
+      message = await channel.send({ ...payload });
       this.unsavedStatusMessage = { tournamentId: record.id, message };
-      this.attach(message);
-      this.lastRendered = JSON.stringify(payload);
+      this.status.attach(message, payload);
     }
     const messageId = message.id;
     const stored = await this.mutate(record.id, (current) => ({ ...current, statusMessageId: messageId }));
@@ -1476,58 +1814,78 @@ export class TournamentService {
     return stored;
   }
 
-  private attach(message: Message): void {
-    if (this.statusMessage?.id === message.id && this.updater) return;
-    this.updater?.destroy();
-    this.statusMessage = message;
-    this.updater = new MessageUpdater(message);
-    this.lastRendered = null;
-  }
-
   private detach(): void {
-    this.updater?.destroy();
-    this.updater = null;
-    this.statusMessage = null;
-    this.lastRendered = null;
+    this.status.detach();
     this.active = null;
     this.runState = null;
+    this.finalImages = null;
+    this.unsavedStatusMessage = null;
+  }
+
+  /** What the status message of this tournament shows: the text (short or full) and the pictures. */
+  private viewOf(snapshot: TournamentSnapshot): StatusView {
+    const { record, meta } = snapshot;
+    const now = this.clock.now();
+    const run = this.runViewFor(snapshot);
+    return {
+      payload: (withImages) => renderStatus(record, meta, now, run, { withImages }),
+      images: this.imagesOf(snapshot),
+    };
+  }
+
+  /** The pictures of a tournament right now; null when there are none (cancelled, or the bot cannot draw). */
+  private imagesOf(snapshot: TournamentSnapshot): ImageSet | null {
+    const { record, meta } = snapshot;
+    const now = this.clock.now();
+    const renderer = this.images;
+    try {
+      if (!renderer.available()) return null;
+      if (meta.phase === 'registration' || meta.phase === 'checkin') {
+        return registrationImages({
+          record,
+          meta,
+          now,
+          renderer,
+          namesOf: async (playerIds) => {
+            const names = Object.entries(await this.lookUpNames(playerIds));
+            return new Map(names.filter(([, name]) => name !== ''));
+          },
+        });
+      }
+      const state = this.runState?.tournamentId === record.id ? this.runState.state : null;
+      if (!state || (meta.phase !== 'running' && meta.phase !== 'completed')) return null;
+      return overviewImages({ record, meta, state, now, renderer });
+    } catch (error) {
+      console.error(`Could not prepare the images of tournament ${record.id}:`, error);
+      return null;
+    }
   }
 
   /** Shows the tournament as last seen in its status message (debounced; nothing happens when nothing changed). */
   private render(): void {
-    if (!this.active || !this.updater || this.stopped) return;
-    if (this.statusMessage?.id !== this.active.meta.statusMessageId) return;
-    const payload = renderStatus(this.active.record, this.active.meta, this.clock.now(), this.runViewFor(this.active));
-    const signature = JSON.stringify(payload);
-    if (signature === this.lastRendered) return;
-    this.lastRendered = signature;
-    this.updater.update(payload);
-  }
-
-  /** Edits the status message right away (the final state of a tournament must not depend on a timer). */
-  private async renderNow(snapshot: TournamentSnapshot): Promise<void> {
-    if (!this.statusMessage || this.statusMessage.id !== snapshot.meta.statusMessageId) return;
-    this.updater?.destroy();
-    const payload = renderStatus(snapshot.record, snapshot.meta, this.clock.now(), this.runViewFor(snapshot));
-    try {
-      await this.statusMessage.edit(payload);
-      this.lastRendered = JSON.stringify(payload);
-    } catch (error) {
-      console.error(`Could not update the status message of tournament ${snapshot.record.id}:`, error);
-    }
+    const { active } = this;
+    if (!active || this.stopped || this.status.messageId === null) return;
+    if (this.status.messageId !== active.meta.statusMessageId) return;
+    // The edits and uploads happen later, in timers that must not look like "inside the lock".
+    this.lock.detached(() => this.status.update(this.viewOf(active)));
   }
 
   // --- announcements and DMs ---------------------------------------------------------------------------------------
 
   /**
    * Posts the announcements that are due and not posted yet, and stores the ids of the posts. A post that fails is
-   * tried again with the next tick (a few times); one whose channel does not exist is recorded as skipped.
+   * tried again with the next tick (a few times); one whose channel does not exist is recorded as skipped, and so is
+   * a call to sign up or to check in that is not true any more (the bot was down until after the start). A post
+   * whose id cannot be stored is remembered in memory and stored later, see `postedIds`.
    */
-  private async postAnnouncements(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
+  private async postAnnouncements(
+    snapshot: TournamentSnapshot,
+    images: ImageFile[] | null = null,
+  ): Promise<TournamentSnapshot> {
     const { record, meta } = snapshot;
-    const due: AnnouncementKind[] = [];
-    if (meta.phase === 'registration' || meta.phase === 'checkin') due.push('created');
-    if (meta.phase === 'checkin') due.push('checkin');
+    const due: AnnouncementKind[] = ['created', 'checkin'];
+    const open = signUpOpen(meta, this.clock.now());
+    if (open && meta.phase === 'registration') due.pop();
     if (meta.phase === 'cancelled') due.push('cancelled');
     const state = this.runState?.tournamentId === record.id ? this.runState.state : null;
     if (meta.phase === 'running' && state) due.push('started');
@@ -1539,29 +1897,32 @@ export class TournamentService {
       key: keyof AnnouncementState,
       channelId: string | null,
       content: () => string,
-      roleId: string | null = null,
+      extra: { roleId?: string; files?: ImageFile[] | null } = {},
     ): Promise<void> => {
       if (meta.announcements[kind]?.[key] !== undefined) return;
       const channel = channelId ? (this.guild.channels.cache.get(channelId) as TextChannel | undefined) : undefined;
+      const postKey = `${record.id}:${kind}:${key}`;
       const note = (value: string | null): void => {
         posted[kind] = { ...posted[kind], [key]: value };
+        this.postedIds.set(postKey, value);
       };
-      if (!channel) return note(null);
-      const failureKey = `${record.id}:${kind}:${key}`;
+      const known = this.postedIds.get(postKey);
+      if (known !== undefined) return note(known);
+      if (!channel || ((kind === 'created' || kind === 'checkin') && !open)) return note(null);
+      // A picture that Discord did not take is left out the next time.
+      const files = extra.files && !this.attempts.has(postKey) ? extra.files : null;
       try {
         const message = await channel.send({
           content: content(),
-          allowedMentions: roleId ? { roles: [roleId] } : { parse: [] },
+          allowedMentions: extra.roleId ? { roles: [extra.roleId] } : { parse: [] },
+          ...(files ? uploadOf(files) : {}),
         });
         note(message.id);
       } catch (error) {
-        const failures = (this.announcementFailures.get(failureKey) ?? 0) + 1;
-        this.announcementFailures.set(failureKey, failures);
         console.error(`Could not post the ${kind} announcement of tournament ${record.id} (${key}):`, error);
-        if (errorCode(error) === UNKNOWN_CHANNEL || failures >= MAX_ANNOUNCEMENT_ATTEMPTS) {
-          alertAdmins(`TOURNAMENT ANNOUNCEMENT NOT POSTED: ${kind} of ${record.name} in <#${channel.id}>`, error);
-          note(null);
-        }
+        const alert = `TOURNAMENT ANNOUNCEMENT NOT POSTED: ${kind} of ${record.name} in <#${channel.id}>`;
+        if (errorCode(error) === UNKNOWN_CHANNEL) this.attempts.set(postKey, MAX_ATTEMPTS);
+        if (this.giveUp(postKey, alert, error)) note(null);
       }
     };
 
@@ -1577,7 +1938,7 @@ export class TournamentService {
           'lfgMessageId',
           lfgChannelId,
           () => createdAnnouncement(record, meta, role?.id ?? null),
-          role?.id,
+          role ? { roleId: role.id } : {},
         );
       } else if (kind === 'checkin') {
         await post(kind, 'weeklyMessageId', weeklyChannelId, () => checkinAnnouncement(record, meta, 'weekly'));
@@ -1591,18 +1952,17 @@ export class TournamentService {
       } else if (kind === 'completed') {
         if (!state) continue;
         // No pings anywhere: the players get a DM.
-        await post(kind, 'weeklyMessageId', weeklyChannelId, () => completedAnnouncement(record, state));
-        await post(kind, 'resultsMessageId', this.ports.resultsChannel()?.id ?? null, () =>
-          completedAnnouncement(record, state),
-        );
-        await post(kind, 'lfgMessageId', lfgChannelId, () => completedAnnouncement(record, state));
+        const text = (): string => completedAnnouncement(record, state);
+        await post(kind, 'weeklyMessageId', weeklyChannelId, text, { files: images });
+        await post(kind, 'resultsMessageId', this.ports.resultsChannel()?.id ?? null, text, { files: images });
+        await post(kind, 'lfgMessageId', lfgChannelId, text, { files: images });
       } else {
         await post(kind, 'weeklyMessageId', weeklyChannelId, () => cancelledAnnouncement(record, meta));
         await post(kind, 'lfgMessageId', lfgChannelId, () => cancelledAnnouncement(record, meta));
       }
     }
     if (Object.keys(posted).length === 0) return snapshot;
-    return this.mutate(record.id, (current) => {
+    const stored = await this.mutate(record.id, (current) => {
       const announcements = { ...current.announcements };
       for (const kind of Object.keys(posted) as AnnouncementKind[]) {
         // What is stored already wins: it was posted.
@@ -1610,13 +1970,18 @@ export class TournamentService {
       }
       return { ...current, announcements };
     });
+    for (const [kind, state] of Object.entries(posted)) {
+      for (const key of Object.keys(state)) this.postedIds.delete(`${record.id}:${kind}:${key}`);
+    }
+    return stored;
   }
 
   /** Tells the players whom somebody else's sign-up or withdrawal moved, see NOTICE_SETTLE_MS. */
   private async sendNotices(snapshot: TournamentSnapshot): Promise<void> {
     const { record, meta } = snapshot;
-    if (meta.phase !== 'registration' && meta.phase !== 'checkin') return;
     const now = this.clock.now();
+    // Not after the start: "you are enrolled now" would come too late.
+    if (!signUpOpen(meta, now)) return;
     const rules = capacityRulesOf(record);
     const notices = pendingNotices(meta, rules, now, NOTICE_SETTLE_MS);
     if (notices.length === 0) return;
@@ -1632,17 +1997,19 @@ export class TournamentService {
       return { ...current, enrolments: roster.enrolments };
     });
     const view = rosterOf(marked.record, marked.meta);
+    const texts = new Map<string, string>();
     for (const notice of notices) {
       const enrolment = marked.meta.enrolments[notice.playerId];
       if (!enrolment || enrolment.notified !== notice.status) continue;
       if (notice.status === 'enrolled') {
-        await this.dm(notice.playerId, TEXT.promotedDm(record.name, meta.startAt));
+        texts.set(notice.playerId, TEXT.promotedDm(record.name, meta.startAt));
       } else if (wasEnrolled.has(notice.playerId)) {
-        await this.dm(notice.playerId, TEXT.demotedDm(record.name, notice.waitlistPosition, view));
+        texts.set(notice.playerId, TEXT.demotedDm(record.name, notice.waitlistPosition, view));
       } else {
-        await this.dm(notice.playerId, TEXT.waitlisted(record.name, notice.waitlistPosition, view));
+        texts.set(notice.playerId, TEXT.waitlisted(record.name, notice.waitlistPosition, view));
       }
     }
+    this.dmLater([...texts.keys()], (playerId) => texts.get(playerId) as string);
   }
 
   /** A DM, best effort: closed DMs or a user who is gone are only logged. Never throws. */
@@ -1667,6 +2034,17 @@ export class TournamentService {
       if (appeared) this.onActive?.();
     } else if (this.active?.record.id === snapshot.record.id) this.active = null;
     return snapshot;
+  }
+
+  /** What the store has of a tournament; null when it has nothing or cannot be read (which is only logged). */
+  private async loadQuietly(tournamentId: string): Promise<TournamentSnapshot | null> {
+    try {
+      const loaded = await this.store.load(tournamentId);
+      return loaded ? { record: loaded.record, meta: parseMeta(loaded.record.meta) } : null;
+    } catch (error) {
+      console.error(`Could not read tournament ${tournamentId}:`, error);
+      return null;
+    }
   }
 
   /**
@@ -1745,8 +2123,24 @@ export class TournamentService {
       const state = meta.announcements[kind];
       const show = (value: string | null | undefined): string =>
         value === undefined ? 'not yet' : (value ?? 'skipped');
-      return `weekly ${show(state?.weeklyMessageId)}, lfg ${show(state?.lfgMessageId)}`;
+      // In the weekly channel the status message is the announcement; the start is only posted there.
+      return [
+        ...(kind === 'created' ? [] : [`weekly ${show(state?.weeklyMessageId)}`]),
+        ...(kind === 'started' ? [] : [`lfg ${show(state?.lfgMessageId)}`]),
+        ...(kind === 'completed' ? [`results ${show(state?.resultsMessageId)}`] : []),
+      ].join(', ');
     };
+    const kinds: Array<[AnnouncementKind, string]> = [
+      ['created', 'created'],
+      ['checkin', 'check-in'],
+      ['started', 'started'],
+      ['completed', 'completed'],
+      ['cancelled', 'cancelled'],
+    ];
+    // The end of a tournament is only listed when it has one.
+    const relevant = kinds.filter(
+      ([kind]) => kind === 'created' || kind === 'checkin' || kind === meta.phase || meta.announcements[kind],
+    );
     const withdrawn = Object.values(meta.enrolments).filter((enrolment) => enrolment.status === 'withdrawn').length;
     const removed = Object.values(meta.enrolments).filter((enrolment) => enrolment.status === 'removed').length;
     return [
@@ -1765,7 +2159,12 @@ export class TournamentService {
         `lfg ${meta.channels.lfgChannelId ? `<#${meta.channels.lfgChannelId}>` : 'none'} · ` +
         `match category ${meta.channels.matchCategoryId ? `\`${meta.channels.matchCategoryId}\`` : 'none'}`,
       `status message: ${meta.statusMessageId ? `\`${meta.statusMessageId}\`` : 'not posted'}`,
-      `announcements: created (${announcement('created')}) · check-in (${announcement('checkin')})`,
+      ...(meta.cancellation
+        ? [
+            `cancelled: ${local(meta.cancellation.at)}, being finished · reason: ${plainName(meta.cancellation.reason, 200)}`,
+          ]
+        : []),
+      `announcements: ${relevant.map(([kind, label]) => `${label} (${announcement(kind)})`).join(' · ')}`,
     ].join('\n');
   }
 }
