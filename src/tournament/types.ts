@@ -330,6 +330,14 @@ export interface EventBase {
   /** Player id, council member id or 'system'. */
   actor: string;
   role: ActorRole;
+  /**
+   * The decision this event belongs to, when one decision needed several events (a player is replaced, and the no-show
+   * is recorded): the id of its leading event. Whoever takes the decision back reverts all of them. The core only
+   * carries it along.
+   */
+  group?: EventId;
+  /** What the council wants everybody to read about this decision; `reason` is for the council. Only carried along. */
+  publicNote?: string;
 }
 
 export interface PairedEncounter {

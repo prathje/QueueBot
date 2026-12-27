@@ -256,24 +256,34 @@ function scheduledStartOf(state: TournamentState, encounter: EncounterState): Ti
  * Nothing while paused or cancelled. Otherwise the open encounters whose round has started (`now` given: whose break is
  * over), in playing order, at most maxParallelEncounters of them and never two with the same team. Encounters
  * that already have a game come first, so lowering the limit does not swap a running encounter for a new one.
+ *
+ * `running`: the encounters the caller has a match for already. They come first and the limit does not end them.
+ * `evenIfPaused`: what would be running if the tournament were not paused.
  */
-export function activeEncounters(state: TournamentState, now?: Timestamp): ActiveEncounter[] {
-  if (state.paused || state.cancelled) return [];
+export function activeEncounters(
+  state: TournamentState,
+  now?: Timestamp,
+  options: { running?: ReadonlySet<EncounterId>; evenIfPaused?: boolean } = {},
+): ActiveEncounter[] {
+  if ((state.paused && !options.evenIfPaused) || state.cancelled) return [];
+  const isRunning = (encounter: EncounterState): boolean => options.running?.has(encounter.id) ?? false;
   // A final that has not started waits while the main stage is open again: it may have to be paired anew.
   const finalOnHold = finalUntouched(state) && mainStageOpen(state);
   const due = openEncounters(state).filter(
     (encounter) =>
       (now === undefined || scheduledStartOf(state, encounter) <= now) && !(finalOnHold && encounter.stage === 'final'),
   );
+  const waiting = due.filter((encounter) => !isRunning(encounter));
   const ordered = [
-    ...due.filter((encounter) => encounter.games.length > 0),
-    ...due.filter((encounter) => encounter.games.length === 0),
+    ...due.filter(isRunning),
+    ...waiting.filter((encounter) => encounter.games.length > 0),
+    ...waiting.filter((encounter) => encounter.games.length === 0),
   ];
   const limit = currentSettings(state).maxParallelEncounters ?? Number.POSITIVE_INFINITY;
   const busy = new Set<TeamId>();
   const selected: ActiveEncounter[] = [];
   for (const encounter of ordered) {
-    if (selected.length >= limit) break;
+    if (selected.length >= limit && !isRunning(encounter)) break;
     if (busy.has(encounter.teamA) || (encounter.teamB !== null && busy.has(encounter.teamB))) continue;
     busy.add(encounter.teamA);
     if (encounter.teamB !== null) busy.add(encounter.teamB);

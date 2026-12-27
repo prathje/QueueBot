@@ -38,6 +38,15 @@ export const REVERTIBLE_EVENT_TYPES: ReadonlyArray<EventType> = [
   'eventReverted',
 ];
 
+/**
+ * Whether an eventReverted may target this very event: the types above, and a result that the council set itself
+ * (a forced result: the start and the report of the game, both with the role 'council'). A result that was played and
+ * reported by the bot stays, see gameOverridden.
+ */
+export const isRevertible = (event: TournamentEvent): boolean =>
+  REVERTIBLE_EVENT_TYPES.includes(event.type) ||
+  ((event.type === 'gameReported' || event.type === 'gameStarted') && event.role === 'council');
+
 const fail = (code: ErrorCode, message: string): TournamentError => ({ code, message });
 
 type Draft = Omit<TournamentState, 'events'>;
@@ -438,7 +447,7 @@ function checkRevert(events: readonly TournamentEvent[], index: number): Tournam
   if (event.type !== 'eventReverted') return null;
   const targetIndex = events.findIndex((candidate) => candidate.id === event.targetId);
   if (targetIndex === -1 || targetIndex >= index) return fail('unknownEvent', `unknown event ${event.targetId}`);
-  if (!REVERTIBLE_EVENT_TYPES.includes(events[targetIndex].type)) {
+  if (!isRevertible(events[targetIndex])) {
     return fail('notRevertible', `a ${events[targetIndex].type} event cannot be reverted`);
   }
   return null;

@@ -8,9 +8,9 @@
  * retry after a lost reply, a second process and a repeated callback all end in the same log. The core's commands
  * are built for this (a report with a match id repeats as nothing).
  */
-import { replay, applyEvents } from '../reducer';
+import { applyEvents, isRevertible, replay } from '../reducer';
 import type { AppendCache, TournamentRecord, TournamentStore } from '../storage/types';
-import type { CommandResult, TournamentError, TournamentEvent, TournamentState } from '../types';
+import type { CommandResult, EventType, TournamentError, TournamentEvent, TournamentState } from '../types';
 
 /** How often an append is tried again when the log changed in between. */
 const MAX_APPEND_ATTEMPTS = 6;
@@ -47,6 +47,21 @@ export class EventBatch {
     this.events.push(...result.events);
     return result;
   }
+}
+
+/**
+ * Makes the revertible ones among these events (which are about to be appended) one decision, led by the first event
+ * of one of the given types: they are taken back together. Returns the id of the leading event, which is the id of the
+ * decision; null when there is none.
+ */
+export function bundle(events: TournamentEvent[], leading: readonly EventType[]): string | null {
+  const revertible = events.filter(isRevertible);
+  const leader = leading
+    .map((type) => revertible.find((event) => event.type === type))
+    .find((event) => event !== undefined);
+  if (!leader) return null;
+  if (revertible.length > 1) for (const event of revertible) event.group = leader.id;
+  return leader.id;
 }
 
 export interface LoadedLog {

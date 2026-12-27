@@ -15,7 +15,7 @@ import {
   settingsLevels,
   totalRounds,
 } from './queries';
-import { REVERTIBLE_EVENT_TYPES } from './reducer';
+import { isRevertible } from './reducer';
 import { createRng, mixSeed } from './rng';
 import { applySettingsPatch, validateSettingsPatch } from './settings';
 import {
@@ -121,7 +121,7 @@ function checkDraw(encounter: EncounterState, settings: TournamentSettings): Com
 }
 
 /** The settings a game of this encounter gets if it starts now: the current ones, with the encounter's bestOf. */
-function gameSettings(state: TournamentState, encounter: EncounterState): TournamentSettings {
+export function gameSettings(state: TournamentState, encounter: EncounterState): TournamentSettings {
   const current = currentSettings(state, { stage: encounter.stage, kind: encounter.kind });
   return { ...current, bestOf: encounter.settings.bestOf, teamSize: encounter.settings.teamSize };
 }
@@ -731,6 +731,9 @@ export function acknowledgeWarning(
  * 'rounds' phase again until it is, even after the final (see getPhase and getWarnings).
  *
  * A revert is an event itself and can be reverted, which brings the original event back.
+ *
+ * A result the council set itself (instead of the players' votes) can be taken back as long as no later game of the
+ * encounter was played: the game is then open again. Its start is reverted with it, so that another match can play it.
  */
 export function revertEvent(
   state: TournamentState,
@@ -740,13 +743,36 @@ export function revertEvent(
   if (!isCouncil(ctx)) return COUNCIL_ONLY;
   const target = state.events.find((event) => event.id === input.eventId);
   if (!target) return reject('unknownEvent', `unknown event ${input.eventId}`);
-  if (!REVERTIBLE_EVENT_TYPES.includes(target.type)) {
+  if (!isRevertible(target)) {
     return reject('notRevertible', `a ${target.type} event cannot be reverted`);
   }
   if (state.reverted.includes(target.id)) return reject('alreadyReverted', 'the event is already reverted');
+  if (target.type === 'gameReported' || target.type === 'gameStarted') {
+    const { encounterId, gameNumber } = target;
+    if ((state.encounters[encounterId]?.games.length ?? 0) > gameNumber) {
+      return reject('notRevertible', 'a later game of this encounter was played; change the result instead');
+    }
+    const pair = state.events.filter(
+      (event) =>
+        (event.type === 'gameReported' || event.type === 'gameStarted') &&
+        event.encounterId === encounterId &&
+        event.gameNumber === gameNumber &&
+        event.role === 'council' &&
+        event.at === target.at &&
+        event.id !== target.id &&
+        !state.reverted.includes(event.id),
+    );
+    return emit(
+      state,
+      ctx,
+      ...[target, ...pair].map(
+        (event): EventBody => ({ type: 'eventReverted', targetId: event.id, ...withReason(input.reason) }),
+      ),
+    );
+  }
   // Whatever chain of reverts this is, in the end it switches one event on or off. If that is the withdrawal of
   // a team the round robin schedule was made without, it could not change anything any more.
-  let base = target;
+  let base = target as TournamentEvent;
   while (base.type === 'eventReverted') {
     const targetId = base.targetId;
     const next = state.events.find((event) => event.id === targetId);
