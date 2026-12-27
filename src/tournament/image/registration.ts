@@ -4,7 +4,7 @@
  */
 import { block, sectionTitle } from './blocks';
 import { cleanName, LayoutContext } from './draw';
-import { bandBlock, maxHeightFor, paginate, scaleFor } from './layout';
+import { bandBlock, drawFooter, maxHeightFor, paginate, scaleFor } from './layout';
 import { CONTENT_WIDTH, label, LIGHT_THEME, mono, PAGE_PADDING, sans, Theme } from './theme';
 import type { ImageLayout, MeasureText } from './types';
 
@@ -19,7 +19,7 @@ export interface RegistrationImageData {
   title: string;
   /** The tag in the top right corner. Default "REGISTRATION OPEN". */
   status?: string;
-  /** Preformatted, e.g. "Starts today at 20:00". */
+  /** With the date and the time zone: use buildTimeLabels(), "Starts Sat 2 Jan, 20:00 CET · check-in opens ...". */
   startText?: string;
   /** Preformatted, e.g. formatLayoutPreview(): "8 teams -> Swiss, 4 rounds + final, about 1 h 50". */
   layoutPreview?: string;
@@ -27,7 +27,9 @@ export interface RegistrationImageData {
   enrolledTitle?: string;
   enrolled: Array<string | RegistrationEntry>;
   waitlist?: Array<string | RegistrationEntry>;
-  /** Small print at the bottom. */
+  /** At the right of the heading of the list, e.g. "2 more players unlock another team". */
+  hint?: string;
+  /** Small print at the bottom, from buildTimeLabels(): "Updated 19:12 CET". */
   footer?: string;
 }
 
@@ -59,17 +61,17 @@ export function buildRegistrationLayout(
     title: cleanName(data.title),
     tag: { text: cleanName(data.status ?? 'REGISTRATION OPEN'), kind: 'onInverse' },
     lines: [
-      ...(data.startText ? [{ text: cleanName(data.startText), strong: true }] : []),
+      ...(data.startText ? [{ text: cleanName(data.startText), strong: true, kind: 'time' as const }] : []),
       ...(data.layoutPreview ? [{ text: cleanName(data.layoutPreview) }] : []),
     ],
   });
   const width = (CONTENT_WIDTH - (COLUMNS - 1) * GAP) / COLUMNS;
 
   /** A numbered grid of names, filled row by row, at most `budget` high: what does not fit is counted. */
-  const grid = (title: string, entries: RegistrationEntry[], waiting: boolean, budget: number) =>
+  const grid = (title: string, entries: RegistrationEntry[], waiting: boolean, budget: number, hint?: string) =>
     block(context, (d) => {
       const { colors, radius } = d.theme;
-      const top = sectionTitle(d, `${title} · ${entries.length}`) + 4;
+      const top = sectionTitle(d, `${title} · ${entries.length}`, hint) + 4;
       if (entries.length === 0) {
         d.text('Nobody yet.', 0, top + 14, sans(22), colors.textMuted);
         return top + 28;
@@ -133,7 +135,13 @@ export function buildRegistrationLayout(
   const footerHeight = data.footer ? 40 : 0;
   const room = maxHeight - 2 * PAGE_PADDING - header.height - 34 - footerHeight - 10;
   const waitlistReserve = waitlist.length > 0 ? 34 + 42 + 2 * 52 : 0;
-  const enrolledBlock = grid(cleanName(data.enrolledTitle ?? 'ENROLLED'), enrolled, false, room - waitlistReserve);
+  const enrolledBlock = grid(
+    cleanName(data.enrolledTitle ?? 'ENROLLED'),
+    enrolled,
+    false,
+    room - waitlistReserve,
+    data.hint ? cleanName(data.hint).toUpperCase() : undefined,
+  );
   const blocks = [enrolledBlock];
   if (waitlist.length > 0) blocks.push(grid('WAITLIST', waitlist, true, room - enrolledBlock.height - 34));
   if (data.footer) {
@@ -142,10 +150,7 @@ export function buildRegistrationLayout(
       block(
         context,
         (d) => {
-          d.text(footer, CONTENT_WIDTH, 13, label(13), d.theme.colors.textMuted, {
-            align: 'right',
-            maxWidth: CONTENT_WIDTH,
-          });
+          drawFooter(d, footer, 13);
           return 26;
         },
         14,

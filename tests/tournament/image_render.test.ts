@@ -22,7 +22,7 @@ const withCanvas = tournamentImagesAvailable() ? describe : describe.skip;
 
 withCanvas('tournament image rendering (needs the native canvas module)', () => {
   const state = playRound(begun(8), T0 + MINUTE);
-  const options = { now: T0 + 2 * MINUTE, labels: { expectedEnd: '21:45' } };
+  const options = { now: T0 + 2 * MINUTE, labels: { expectedEnd: 'about 21:45 CET' } };
 
   it('renders a PNG with the dimensions of the layout', async () => {
     const images = await renderTournamentImage(state, options);

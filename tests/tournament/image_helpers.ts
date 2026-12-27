@@ -7,6 +7,7 @@ import {
   SettingsOverrides,
   TournamentState,
 } from '../../src/tournament';
+import { hasClock, hasUnzonedClock } from '../../src/tournament/image';
 import type { FontSpec, ImageLayout, LayoutNode, MeasureText, RectNode, TextNode } from '../../src/tournament/image';
 import { MINUTE, run, started, system, T0 } from './helpers';
 
@@ -103,6 +104,26 @@ export function checkLayout(layout: ImageLayout): void {
     }
   });
   if (problems.length > 0) throw new Error(`${problems.length} layout problems:\n${problems.slice(0, 12).join('\n')}`);
+}
+
+/**
+ * Every text with a "12:34" in it is either a clock time with its zone or the score of a game, by its `kind`; names
+ * (of teams, players and the tournament) are what people typed and are not looked at. Returns the time texts.
+ */
+export function checkTimes(layout: ImageLayout, title?: string): string[] {
+  const problems: string[] = [];
+  const times: string[] = [];
+  for (const node of layout.nodes.filter(isText)) {
+    if (node.kind === 'time') {
+      times.push(node.text);
+      if (!hasClock(node.text) || hasUnzonedClock(node.text)) problems.push(`time without its zone: "${node.text}"`);
+      if (node.text.endsWith('…')) problems.push(`time cut off: "${node.text}"`);
+    } else if (hasClock(node.text) && node.kind !== 'score' && node.role !== 'name' && node.text !== title) {
+      problems.push(`neither tagged as a time nor as a score: "${node.text}"`);
+    }
+  }
+  if (problems.length > 0) throw new Error(problems.join('\n'));
+  return times;
 }
 
 /** Reports every open encounter (team A wins 10:3 unless `winner` says otherwise) and pairs what follows. */

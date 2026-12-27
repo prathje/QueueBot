@@ -57,8 +57,15 @@ export interface RectNode extends NodeMeta {
   dash?: number[];
 }
 
+/**
+ * What a text with a "12:34" in it means: 'time' a clock time, which must carry its zone (time_labels.ts), 'score'
+ * the score of a game. Every such text has one of the two, except for names that people choose.
+ */
+export type TextKind = 'time' | 'score';
+
 export interface TextNode extends NodeMeta {
   type: 'text';
+  kind?: TextKind;
   /** Already cut to fit, with an ellipsis if something was cut. */
   text: string;
   /** Anchor: the left edge, the centre or the right edge of the text, by `align`. */
@@ -113,17 +120,22 @@ export interface ImageLayout {
   nodes: LayoutNode[];
 }
 
-/** Text the caller supplies, because the image cannot know the time zone and cannot count down. */
+/**
+ * Text the caller supplies, because the image cannot know the time zone and cannot count down. Build it with
+ * buildTimeLabels() (time_labels.ts), not by hand: an image is forwarded, so every time in it needs its zone.
+ */
 export interface ImageLabels {
-  /** When the tournament is expected to end, e.g. "21:45" or "about 21:45 CET". Shown while it is running. */
+  /** The date of the tournament, e.g. "Starts Sat 2 Jan, 20:00 CET". Shown until the first round is paired. */
+  start?: string;
+  /** When the tournament is expected to end, e.g. "about 21:45 CET". Shown while it is running. */
   expectedEnd?: string;
   /** Replaces the status in the top right corner ("ROUND 3 OF 4 · LIVE"). */
   status?: string;
   /** Replaces the line below the title ("Swiss · 4 rounds + final · 8 teams"). */
   summary?: string;
-  /** Small print at the bottom, e.g. "Updated 20:31". */
+  /** Small print at the bottom, e.g. "Updated 20:31 CET". */
   footer?: string;
-  /** Per round (1-based): its start as text, e.g. { 3: "20:45" }. Shown below the title of the round. */
+  /** Per round (1-based): its start as text, e.g. { 3: "~20:45 CET" }. Shown below the title of the round. */
   rounds?: Record<number, string>;
   /** The start of the final as text. */
   final?: string;

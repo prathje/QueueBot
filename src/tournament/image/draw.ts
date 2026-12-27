@@ -1,6 +1,6 @@
 import { plainName } from '../format';
 import { label, Theme } from './theme';
-import type { Align, FontSpec, LayoutNode, MeasureText, NodeMeta, RectNode } from './types';
+import type { Align, FontSpec, LayoutNode, MeasureText, NodeMeta, RectNode, TextKind } from './types';
 
 const ELLIPSIS = '…';
 
@@ -67,6 +67,7 @@ export interface TextOptions extends NodeMeta {
   align?: Align;
   /** The text is cut with an ellipsis to fit this width. */
   maxWidth?: number;
+  kind?: TextKind;
   strike?: boolean;
   underline?: boolean;
 }

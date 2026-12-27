@@ -8,6 +8,7 @@ import { Block, block } from './blocks';
 import { cardHeight, cardStyleFor, CardStyle, drawEncounter, drawSlotCard, slotCentres } from './cards';
 import type { LayoutContext } from './draw';
 import { bold, CONTENT_WIDTH, label, mono } from './theme';
+import type { TextKind } from './types';
 import type { EncounterModel } from './view_model';
 
 export interface TreeNodeModel {
@@ -28,6 +29,8 @@ export interface TreeRoundModel {
   status?: { text: string; tone: 'live' | 'normal' | 'muted' };
   /** Small print below the title: the scheduled start as the caller formats it, or when the round is paired. */
   note?: string;
+  /** 'time' when the note is a clock time. */
+  noteKind?: TextKind;
   nodes: TreeNodeModel[];
 }
 
@@ -203,7 +206,12 @@ export function treeBlocks(context: LayoutContext, tree: TreeModel): Block[] {
                   )) + 10;
           }
           d.text(round.title, x, headTop + 14, bold(22), colors.ink, { maxWidth: width - statusWidth });
-          if (round.note) d.text(round.note, x, headTop + 42, label(13), colors.textMuted, { maxWidth: width });
+          if (round.note) {
+            d.text(round.note, x, headTop + 42, label(13), colors.textMuted, {
+              maxWidth: width,
+              ...(round.noteKind ? { kind: round.noteKind } : {}),
+            });
+          }
 
           const style = cardStyleFor(width, final, dense);
           const height = cardHeight(style);
@@ -237,7 +245,10 @@ export function treeBlocks(context: LayoutContext, tree: TreeModel): Block[] {
               if (final && !mapsShown && b && a.maps.length > 0) {
                 // The box is too narrow for the scores of the games: they go below it.
                 const games = a.maps.map((score, game) => `${score}:${b.maps[game]}`).join('  ');
-                d.text(`GAMES  ${games}`, x + 2, y + height + 16, label(13), colors.textMuted, { maxWidth: width - 4 });
+                d.text(`GAMES  ${games}`, x + 2, y + height + 16, label(13), colors.textMuted, {
+                  maxWidth: width - 4,
+                  kind: 'score',
+                });
                 used += 28;
               }
             } else {

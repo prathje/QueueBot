@@ -332,16 +332,27 @@ describe('tournament image layout', () => {
     const state = begun(8);
     const options: Partial<LayoutOptions> = {
       labels: {
-        expectedEnd: '21:45',
-        footer: 'Updated 20:31',
-        rounds: { 1: '20:00', 2: 'about 20:20' },
-        final: '21:20',
+        start: 'Starts Sat 2 Jan, 20:00 CET',
+        expectedEnd: 'about 21:45 CET',
+        footer: 'Updated 20:31 CET',
+        rounds: { 1: '20:00 CET', 2: '~20:20 CET' },
+        final: '~21:20 CET',
       },
     };
     const texts = textsOf(single(state, options));
     expect(texts).toEqual(
-      expect.arrayContaining(['21:45', 'EXPECTED END', 'Updated 20:31', '20:00', 'about 20:20', '21:20']),
+      expect.arrayContaining([
+        'about 21:45 CET',
+        'EXPECTED END',
+        'Updated 20:31 CET',
+        '20:00 CET',
+        '~20:20 CET',
+        '~21:20 CET',
+      ]),
     );
+    // The date is for the time before the start; then the round and the expected end are what matters.
+    expect(texts).not.toContain('Starts Sat 2 Jan, 20:00 CET');
+    expect(textsOf(single(started(8), options))).toContain('Starts Sat 2 Jan, 20:00 CET');
     const spy = jest.spyOn(Date, 'now').mockImplementation(() => {
       throw new Error('the clock was read');
     });
@@ -457,7 +468,7 @@ describe('planned rounds of a round robin with withdrawn teams', () => {
 describe('planned tree', () => {
   it('draws the empty bracket from a plan: a box per encounter, a bye for an odd field, the final', () => {
     const [layout] = buildPlanLayout(
-      { title: 'Friday Cup', format: 'swiss', rounds: 4, teamCount: 9, labels: { rounds: { 1: '20:00' } } },
+      { title: 'Friday Cup', format: 'swiss', rounds: 4, teamCount: 9, labels: { rounds: { 1: '20:00 CET' } } },
       { measure: fakeMeasure },
     );
     expect(() => checkLayout(layout)).not.toThrow();
@@ -468,7 +479,7 @@ describe('planned tree', () => {
       expect.arrayContaining([
         'PLANNED',
         'Swiss · 4 rounds + final · 9 teams',
-        '20:00',
+        '20:00 CET',
         'paired after round 3',
         'BEST OF 3',
       ]),
@@ -625,11 +636,12 @@ describe('registration image layout', () => {
     const layout = buildRegistrationLayout(
       {
         title: 'Friday Cup',
-        startText: 'Starts at 20:00',
+        startText: 'Starts Sat 2 Jan, 20:00 CET',
+        hint: '2 more players unlock another team',
         layoutPreview: '8 teams -> Swiss, 4 rounds + final, about 1 h 50',
         enrolled: players.slice(0, 16),
         waitlist: players.slice(16),
-        footer: 'Updated 19:12',
+        footer: 'Updated 19:12 CET',
       },
       { measure: fakeMeasure },
     );
@@ -642,10 +654,11 @@ describe('registration image layout', () => {
     expect(texts).toEqual(
       expect.arrayContaining([
         'REGISTRATION OPEN',
-        'Starts at 20:00',
+        'Starts Sat 2 Jan, 20:00 CET',
+        '2 MORE PLAYERS UNLOCK ANOTHER TEAM',
         'ENROLLED · 16',
         'WAITLIST · 7',
-        'Updated 19:12',
+        'Updated 19:12 CET',
       ]),
     );
   });

@@ -28,6 +28,8 @@ export type StatusTone = 'live' | 'gold' | 'neutral' | 'warn' | 'danger';
 export interface HeaderModel {
   title: string;
   summary: string;
+  /** Preformatted by the caller: the date, until the first round is paired. */
+  start?: string;
   status: { text: string; tone: StatusTone };
   /** Preformatted by the caller; absent once nothing is left to play. */
   expectedEnd?: string;
@@ -365,12 +367,14 @@ function treeModel(input: {
               ? 'paired at the start'
               : `paired after round ${round.number - 1}`
             : undefined;
-        const note = labels.rounds?.[round.number] ?? pairing;
+        const time = labels.rounds?.[round.number];
+        const note = time ?? pairing;
         return {
           id: `round-${round.number}`,
           title: `Round ${round.number}`,
           ...(round.status !== 'upcoming' ? { status: TREE_STATUS[round.status] } : {}),
           ...(note ? { note: cleanName(note) } : {}),
+          ...(time ? { noteKind: 'time' as const } : {}),
           nodes: round.nodes,
         };
       }),
@@ -395,7 +399,7 @@ function treeModel(input: {
           id: 'final',
           title: 'Final',
           ...(status ? { status } : {}),
-          ...(labels.final ? { note: cleanName(labels.final) } : {}),
+          ...(labels.final ? { note: cleanName(labels.final), noteKind: 'time' as const } : {}),
           nodes: [
             encounter
               ? { id, encounter, champion: final.champion }
@@ -455,6 +459,7 @@ export function buildPlanViewModel(plan: TournamentPlanData): TournamentViewMode
     header: {
       title: cleanName(plan.title),
       summary: labels.summary ? cleanName(labels.summary) : summary,
+      ...(labels.start ? { start: cleanName(labels.start) } : {}),
       status: { text: cleanName(plan.status ?? labels.status ?? 'PLANNED'), tone: 'neutral' },
       ...(labels.expectedEnd ? { expectedEnd: cleanName(labels.expectedEnd) } : {}),
       ...(labels.footer ? { footer: cleanName(labels.footer) } : {}),
@@ -650,6 +655,7 @@ export function buildViewModel(state: TournamentState, options: ViewModelOptions
     header: {
       title: cleanName(state.config.name),
       summary: labels.summary ? cleanName(labels.summary) : summaryParts.join(' · '),
+      ...(labels.start && state.rounds.length === 0 && phase !== 'cancelled' ? { start: cleanName(labels.start) } : {}),
       status: labels.status
         ? { text: cleanName(labels.status), tone: headerStatus(state, rounds, final).tone }
         : headerStatus(state, rounds, final),

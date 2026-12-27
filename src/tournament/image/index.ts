@@ -11,6 +11,9 @@
  * the form (bold, inverted, dashed, struck through, tagged). The theme is a plain object (theme.ts); LIGHT_THEME
  * is the default, DARK_THEME the same design inverted, and `accent` can give "live" one colour.
  *
+ * Times: a picture is forwarded, so every clock time in it carries its zone. buildTimeLabels() (time_labels.ts)
+ * makes all of these texts from timestamps and a zone; do not format them by hand.
+ *
  * Limits: a PNG is 300 to 2400 pixels wide and has at most 12 million pixels (48 MB of canvas); a taller page is
  * scaled down, and what would then be too narrow to read is not rendered (null).
  *
@@ -51,6 +54,16 @@ export { treeBlocks } from './tree';
 export type { TreeEdgeModel, TreeModel, TreeNodeModel, TreeRoundModel, TreeStageModel } from './tree';
 export { buildRegistrationLayout } from './registration';
 export type { RegistrationEntry, RegistrationImageData, RegistrationOptions } from './registration';
+export {
+  buildTimeLabels,
+  formatClock,
+  formatDateTime,
+  hasClock,
+  hasUnzonedClock,
+  timesFromSchedule,
+  zoneAbbreviation,
+} from './time_labels';
+export type { StartTime, TimeLabelInput, TimeLabels } from './time_labels';
 export { cleanName, fitText } from './draw';
 export type { FontInfo } from './painter';
 

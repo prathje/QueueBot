@@ -5,7 +5,7 @@
  */
 import type { TournamentState } from '../types';
 import { Block, block, BLOCK_GAP, sectionTitle } from './blocks';
-import { LayoutContext, TagKind, translate } from './draw';
+import { Draw, LayoutContext, TagKind, translate } from './draw';
 import {
   bold,
   CONTENT_WIDTH,
@@ -22,8 +22,9 @@ import {
   sans,
   Theme,
 } from './theme';
+import { hasClock } from './time_labels';
 import { treeBlocks, TreeModel } from './tree';
-import type { FontSpec, ImageLayout, LayoutNode, LayoutOptions, MeasureText } from './types';
+import type { FontSpec, ImageLayout, LayoutNode, LayoutOptions, MeasureText, TextKind } from './types';
 import {
   buildPlanViewModel,
   buildViewModel,
@@ -46,8 +47,8 @@ const COLUMN_GAP = 20;
 export interface BandModel {
   title: string;
   tag: { text: string; kind: TagKind };
-  /** Lines below the title. `strong` lines are bold. */
-  lines: Array<{ text: string; strong?: boolean; rightLabel?: string; rightValue?: string }>;
+  /** Lines below the title. `strong` lines are bold. The value on the right is a time. */
+  lines: Array<{ text: string; kind?: TextKind; strong?: boolean; rightLabel?: string; rightValue?: string }>;
 }
 
 const BAND_LINE_HEIGHT = 36;
@@ -75,6 +76,7 @@ export function bandBlock(context: LayoutContext, band: BandModel): Block {
           const valueWidth = d.text(line.rightValue, right, y, bold(24), colors.onInverse, {
             align: 'right',
             maxWidth: CONTENT_WIDTH / 2 - labelWidth - 12,
+            kind: 'time',
           });
           right -= valueWidth + 12;
           if (labelText) d.text(labelText, right, y + 1, labelFont, colors.onInverseMuted, { align: 'right' });
@@ -88,6 +90,7 @@ export function bandBlock(context: LayoutContext, band: BandModel): Block {
           line.strong ? colors.onInverse : colors.onInverseMuted,
           {
             maxWidth: right,
+            ...(line.kind ? { kind: line.kind } : {}),
           },
         );
       });
@@ -111,6 +114,7 @@ export function headerBlock(context: LayoutContext, header: HeaderModel, page: n
     title: header.title,
     tag: { text: header.status.text, kind: TONE_TAG[header.status.tone] },
     lines: [
+      ...(header.start ? [{ text: header.start, strong: true, kind: 'time' as const }] : []),
       {
         text: summary,
         ...(header.expectedEnd ? { rightLabel: 'EXPECTED END', rightValue: header.expectedEnd } : {}),
@@ -219,6 +223,17 @@ function tableBlock(context: LayoutContext, table: TableModel): Block {
   });
 }
 
+const FOOTER_FONT = label(13);
+
+/** The small print at the bottom right, centred vertically on `y`. */
+export function drawFooter(d: Draw, footer: string, y: number): void {
+  d.text(footer, CONTENT_WIDTH, y, FOOTER_FONT, d.theme.colors.textMuted, {
+    align: 'right',
+    maxWidth: CONTENT_WIDTH,
+    ...(hasClock(footer) ? { kind: 'time' as const } : {}),
+  });
+}
+
 function legendBlock(context: LayoutContext, items: LegendItem[], footer: string | undefined): Block {
   return block(
     context,
@@ -244,13 +259,9 @@ function legendBlock(context: LayoutContext, items: LegendItem[], footer: string
         x += width + 36;
       }
       if (footer) {
-        const footerFont = label(13);
-        const footerWidth = Math.min(d.width(footer, footerFont), CONTENT_WIDTH);
+        const footerWidth = Math.min(d.width(footer, FOOTER_FONT), CONTENT_WIDTH);
         if (x > 0 && x + footerWidth > CONTENT_WIDTH) line++;
-        d.text(footer, CONTENT_WIDTH, line * lineHeight + lineHeight / 2, footerFont, colors.textMuted, {
-          align: 'right',
-          maxWidth: CONTENT_WIDTH,
-        });
+        drawFooter(d, footer, line * lineHeight + lineHeight / 2);
       }
       return (line + 1) * lineHeight;
     },
@@ -415,9 +426,11 @@ function crossBlock(
           {
             align: 'center',
             maxWidth: cellWidth - 8,
+            ...(small ? {} : { kind: 'score' as const }),
           },
         );
-        if (sub) d.text(sub, x + cellWidth / 2, centre + 14, subFont, colors.textMuted, { align: 'center' });
+        if (sub)
+          d.text(sub, x + cellWidth / 2, centre + 14, subFont, colors.textMuted, { align: 'center', kind: 'score' });
       });
     });
     return top + headHeight + count * (cellHeight + gap) - gap;
