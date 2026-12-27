@@ -136,6 +136,19 @@ describe('the lock', () => {
     expect(dmTexts(players[0])).toEqual([]);
   });
 
+  it('is 2v2, and nothing offers a vote on the team size', async () => {
+    await begin({}, { settings: {} });
+    expect(pollMessage(world).text).toContain('teams of 2');
+    await pickAll(world, [...players, ...world.players('gus', 'hal')], 1);
+    await passClose(world);
+    expect(statusMessage(world).text).toContain('Teams of 2');
+    const said = [...weeklyChannel(world).history, ...councilChannel(world).history].flatMap((message) => [
+      message.text,
+      ...message.buttons.map(({ label }) => label),
+    ]);
+    expect(said.filter((text) => /team size|vote.{0,30}(1v1|2v2|3v3)|size of the teams/i.test(text ?? ''))).toEqual([]);
+  });
+
   it('respects the capacity: later voters wait, and are told so', async () => {
     await begin({}, { teamSize: 1, settings: { base: { maxTeams: 4 } } });
     await pickAll(world, players, 1);

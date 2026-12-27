@@ -1,6 +1,7 @@
 /** Premade teams: the panel behind the Team button, invitations, the start, the council, and who tries to abuse it. */
 import { PermissionFlagsBits } from 'discord.js';
-import { InteractionResult, ScriptedPlayer, World } from '../emulator';
+import { ordinal } from 'openskill';
+import { InteractionResult, ScriptedPlayer, TEST_GAMEMODES, World } from '../emulator';
 import { appoint, decide, postWith, undo } from './council_helpers';
 import { MESSAGE_UPDATE_MS } from './helpers';
 import {
@@ -11,6 +12,7 @@ import {
   dmTexts,
   enrol,
   lastTournament,
+  MINUTE,
   passStart,
   roster,
   startNow,
@@ -22,8 +24,8 @@ import {
 let world: World;
 let players: ScriptedPlayer[];
 
-const begin = async (names: string[], options = {}): Promise<void> => {
-  world = await World.start();
+const begin = async (names: string[], options = {}, gamemodes = TEST_GAMEMODES): Promise<void> => {
+  world = await World.start({ gamemodes });
   players = world.players(...names);
   await createTournament(world, { name: 'Test Cup', team_size: 2, ...options });
   await enrol(world, players);
@@ -313,5 +315,85 @@ describe('invitations', () => {
       await ann.sendClick(statusMessage(world), `t:${activeTournament(world).record.id}:tr${arg}`);
     }
     expect(Object.keys(teams()[0].invites)).toEqual([bob.id]);
+  });
+});
+
+describe('strength and places', () => {
+  /** The newest rating of a player as the queue has stored it. */
+  const rate = (player: ScriptedPlayer, mu: number, sigma: number, { gamemode = 'duel', daysAgo = 0 } = {}) => {
+    const value = { mu, sigma };
+    const rows = [
+      {
+        player: player.id,
+        gamemode,
+        matchId: `${gamemode}-${player.id}`,
+        date: new Date(Date.now() - daysAgo * 24 * 60 * MINUTE),
+        before: value,
+        after: value,
+        ordinalBefore: ordinal(value),
+        ordinalAfter: ordinal(value),
+        ordinalDiff: 0,
+      },
+    ];
+    return world.drive((world as any).db.models.Rating.insertMany(rows));
+  };
+
+  it('all teams are seeded by the ratings the queue matchmaking uses now, premade and drafted alike', async () => {
+    await begin(['ann', 'bob', 'cat', 'dan', 'eve', 'fay', 'gus', 'hal']);
+    const [ann, bob, cat, dan, eve, fay, gus, hal] = players;
+    await pairUp(ann, bob, 'Strong');
+    await pairUp(cat, dan, 'Weak');
+    await rate(ann, 40, 2);
+    await rate(bob, 38, 2);
+    await rate(cat, 12, 3);
+    await rate(dan, 11, 3);
+    // Away for half a year: what counts is the rating after the decay, as in the queue.
+    await rate(eve, 30, 2, { daysAgo: 180 });
+    await rate(fay, 28, 2);
+    await rate(gus, 26, 2);
+    // Good in another gamemode, new in this one: a newcomer.
+    await rate(hal, 45, 1, { gamemode: 'arena' });
+    await startNow(world);
+    await checkIn(world, players);
+    await passStart(world);
+
+    // The same class, made for the same gamemode, as the one that builds the teams of a queue match.
+    const queue = (world.bot!.getTournamentBridge('duel') as any).options.ratingService;
+    const current = new Map<string, number>();
+    for (const { id } of players) current.set(id, ordinal(await world.drive(queue.getPlayerRating(id))));
+    expect(current.get(hal.id)).toBeCloseTo(0);
+    expect(current.get(eve.id)).toBeLessThan(ordinal({ mu: 30, sigma: 2 }));
+    const { teams: started } = coreState(lastTournament(world));
+    expect(started).toHaveLength(4);
+    for (const team of started) {
+      expect(team.rating).toBeCloseTo(team.players.reduce((sum, id) => sum + current.get(id)!, 0));
+    }
+    const bySeed = [...started].sort((a, b) => a.seed - b.seed);
+    expect(bySeed.map(({ rating }) => rating)).toEqual(started.map(({ rating }) => rating).sort((a, b) => b! - a!));
+    expect(bySeed[0].name).toBe('Strong');
+    expect(bySeed[3].name).toBe('Weak');
+  });
+
+  it('who finds no place in a team is on standby, in the order of the sign-ups, with or without a team of one', async () => {
+    const names = ['ann', 'bob', 'cat', 'dan', 'eve', 'fay', 'gus', 'hal', 'ida', 'jon', 'kim'];
+    await begin(names, {}, [{ ...TEST_GAMEMODES[0], tournament: { settings: { base: { maxTeams: 4 } } } }]);
+    // The last two are a team: they stay together, so two others are left over.
+    await pairUp(players[9], players[10], 'Late Pair');
+    await make(players[8], 'Alone');
+    await startNow(world);
+    // The order of the check-ins does not matter.
+    await checkIn(world, [...players].reverse());
+    await passStart(world);
+    const state = coreState(lastTournament(world));
+    const playing = new Set(state.teams.flatMap((team) => team.players));
+    const left = players.filter(({ id }) => !playing.has(id)).map(({ id }) => id);
+    expect(state.teams).toHaveLength(4);
+    expect(left).toHaveLength(3);
+    expect(state.standby).toEqual(left);
+    for (const [index, id] of left.entries()) {
+      expect(dmTexts(world.playerById(id)).some((text) => text.includes(`**standby** (place ${index + 1})`))).toBe(
+        true,
+      );
+    }
   });
 });
