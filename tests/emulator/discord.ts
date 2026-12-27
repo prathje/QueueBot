@@ -24,12 +24,20 @@
  *  - Uploading files with an edit replaces the attachments of the message, except those listed in `attachments`; an
  *    edit without either keeps them. Like discord.js, the edit appends the new files to the `attachments` array it
  *    was given, so a payload object must not be used twice.
+ *  - Select menus and modals: Discord's limits are checked, a modal can only be the first response to a click or a
+ *    command (and not to another modal), and what the user picked or typed is checked against what was shown.
+ *  - Voice: who is in which voice channel (`discord.joinVoice` / `leaveVoice`), `voiceState.setChannel()`, the
+ *    voiceStateUpdate events of the gateway, and that deleting a voice channel disconnects who is in it. Moving needs
+ *    the bot to have Move Members and Connect in the target channel (the only place where the permissions of the bot
+ *    are checked); like in Discord it does NOT need the moved user to have access to the target channel.
+ *  - The audit log, for channel overwrites changed by hand with `{ by }`.
  *  - The client's caches can be out of date: a message that was deleted, or a member who left, while the gateway
  *    connection had a gap is still returned by a fetch without `force` (`{ missed: true }` when removing them).
  *
- * Known gaps: no rate limits, no latency (a call resolves within the same tick), no gateway events other than ready
- * and interactionCreate, no bot-permission or role-hierarchy checks (the bot may do anything), no
- * threads, reactions, pins, modals, select menus, autocomplete, voice state, webhooks or message content from users.
+ * Known gaps: no rate limits, no latency (a call resolves within the same tick), no gateway events other than ready,
+ * interactionCreate and voiceStateUpdate, no bot-permission checks apart from moving members and reading the audit log,
+ * no role hierarchy, no threads, reactions, pins, select menus other than those with string options, autocomplete, mute
+ * and deaf states, webhooks or message content from users.
  */
 import { EventEmitter } from 'events';
 import * as djs from 'discord.js';
@@ -37,6 +45,7 @@ import { NotEmulatedError, strict } from './strict';
 
 const {
   ApplicationCommandOptionType,
+  AuditLogEvent,
   ButtonStyle,
   ChannelType,
   Collection,
@@ -46,6 +55,7 @@ const {
   Embed,
   InteractionType,
   MessageFlags,
+  MessageFlagsBitField,
   OverwriteType,
   PermissionFlagsBits,
   PermissionsBitField,
@@ -181,6 +191,93 @@ function validateEmbed(embed: Json, what: string): void {
   }
 }
 
+function assertLength(what: string, field: string, value: unknown, min: number, max: number): void {
+  const length = typeof value === 'string' ? value.length : 0;
+  if (length < min || length > max)
+    throw invalidFormBody(what, `${field}: Must be between ${min} and ${max} in length.`);
+}
+
+function validateSelect(select: Json, what: string): void {
+  assertLength(what, 'components[].components[].custom_id', select.custom_id, 1, 100);
+  assertLength(what, 'components[].components[].placeholder', select.placeholder, 0, 150);
+  const options: Json[] = select.options ?? [];
+  if (options.length < 1 || options.length > 25) {
+    throw invalidFormBody(what, 'components[].components[].options: Must be between 1 and 25 in length.');
+  }
+  const min = select.min_values ?? 1;
+  const max = select.max_values ?? 1;
+  if (min < 0 || max < 1 || min > max || max > options.length) {
+    throw invalidFormBody(what, 'components[].components[]: min_values and max_values do not fit the options');
+  }
+  for (const option of options) {
+    assertLength(what, 'components[].components[].options[].label', option.label, 1, 100);
+    assertLength(what, 'components[].components[].options[].value', option.value, 1, 100);
+    assertLength(what, 'components[].components[].options[].description', option.description, 0, 100);
+  }
+  if (new Set(options.map((option) => option.value)).size !== options.length) {
+    throw invalidFormBody(
+      what,
+      'components[].components[].options[].value: The specified option value is already used',
+    );
+  }
+  if (options.filter((option) => option.default).length > max) {
+    throw invalidFormBody(what, 'components[].components[].options: more defaults than max_values');
+  }
+}
+
+/** test-facing: a modal as the user sees it. */
+export interface EmulatedModal {
+  customId: string;
+  title: string;
+  inputs: Array<{
+    customId: string;
+    label: string;
+    value: string;
+    placeholder: string;
+    required: boolean;
+    minLength: number;
+    maxLength: number;
+  }>;
+}
+
+function normaliseModal(input: any): EmulatedModal {
+  const what = 'interaction.showModal';
+  const modal = toJson(input);
+  assertLength(what, 'data.custom_id', modal.custom_id, 1, 100);
+  assertLength(what, 'data.title', modal.title, 1, 45);
+  const rows: Json[] = modal.components ?? [];
+  if (rows.length < 1 || rows.length > 5) throw invalidFormBody(what, 'data.components: Must be between 1 and 5.');
+  const inputs = rows.map((row) => {
+    if (row.type !== ComponentType.ActionRow) throw new NotEmulatedError(`modal component type ${row.type}`);
+    const children: Json[] = row.components ?? [];
+    if (children.length !== 1) throw invalidFormBody(what, 'data.components[].components: Must be 1 in length.');
+    const [field] = children;
+    if (field.type !== ComponentType.TextInput) throw new NotEmulatedError(`modal component type ${field.type}`);
+    assertLength(what, 'data.components[].components[].custom_id', field.custom_id, 1, 100);
+    assertLength(what, 'data.components[].components[].label', field.label, 1, 45);
+    assertLength(what, 'data.components[].components[].placeholder', field.placeholder, 0, 100);
+    const maxLength = field.max_length ?? 4000;
+    const minLength = field.min_length ?? 0;
+    if (maxLength < 1 || maxLength > 4000 || minLength > maxLength) {
+      throw invalidFormBody(what, 'data.components[].components[]: min_length and max_length are out of range');
+    }
+    assertLength(what, 'data.components[].components[].value', field.value, 0, maxLength);
+    return {
+      customId: field.custom_id as string,
+      label: field.label as string,
+      value: (field.value ?? '') as string,
+      placeholder: (field.placeholder ?? '') as string,
+      required: field.required !== false,
+      minLength,
+      maxLength,
+    };
+  });
+  if (new Set(inputs.map((field) => field.customId)).size !== inputs.length) {
+    throw invalidFormBody(what, 'data.components[].components[].custom_id: Component custom id cannot be duplicated');
+  }
+  return { customId: modal.custom_id, title: modal.title, inputs };
+}
+
 /** Turns what the bot passes to send/edit/reply into plain data, rejecting what Discord would reject. */
 function normalisePayload(input: any, what: string): Payload {
   const raw: Json = typeof input === 'string' ? { content: input } : (input ?? {});
@@ -226,6 +323,18 @@ function normalisePayload(input: any, what: string): Payload {
         throw invalidFormBody(what, `components[].components: Must be between 1 and ${LIMITS.componentsPerRow}.`);
       }
       for (const component of children) {
+        if (component.type === ComponentType.StringSelect) {
+          if (children.length !== 1) throw invalidFormBody(what, 'components[]: A select menu needs a row of its own');
+          validateSelect(component, what);
+          if (customIds.has(component.custom_id)) {
+            throw invalidFormBody(
+              what,
+              'components[].components[].custom_id: Component custom id cannot be duplicated',
+            );
+          }
+          customIds.add(component.custom_id);
+          continue;
+        }
         if (component.type !== ComponentType.Button) throw new NotEmulatedError(`component type ${component.type}`);
         if (component.style === ButtonStyle.Link || component.style === ButtonStyle.Premium) {
           throw new NotEmulatedError('link and premium buttons');
@@ -411,6 +520,11 @@ export class EmulatedMember extends Emulated {
     return this.user.id;
   }
 
+  /** Never null, as in discord.js: somebody who is not in a voice channel has a state without a channel. */
+  get voice(): EmulatedVoiceState {
+    return this.guild.voiceStates.cache.get(this.id) ?? new EmulatedVoiceState(this.guild, this.id, null);
+  }
+
   get displayName(): string {
     return this.nickname ?? this.user.displayName;
   }
@@ -433,7 +547,51 @@ export class EmulatedMember extends Emulated {
   }
 }
 
+/** Where a user is in voice. A snapshot: a change of the channel makes a new object. */
+export class EmulatedVoiceState extends Emulated {
+  constructor(
+    readonly guild: EmulatedGuild,
+    readonly id: string,
+    readonly channelId: string | null,
+  ) {
+    super(djs.VoiceState, 'VoiceState', [
+      'serverDeaf',
+      'serverMute',
+      'selfDeaf',
+      'selfMute',
+      'selfVideo',
+      'sessionId',
+      'streaming',
+      'requestToSpeakTimestamp',
+    ]);
+  }
+
+  get member(): EmulatedMember | null {
+    return this.guild.memberList.get(this.id) ?? null;
+  }
+
+  get channel(): EmulatedChannel | null {
+    return this.channelId ? (this.guild.channels.cache.get(this.channelId) ?? null) : null;
+  }
+
+  async setChannel(channel: { id: string } | string | null, _reason?: string): Promise<EmulatedMember | null> {
+    await this.guild.moveInVoice(this.id, typeof channel === 'string' ? channel : (channel?.id ?? null));
+    return this.member;
+  }
+}
+
 // --- messages ----------------------------------------------------------------------------------------------------
+
+/** test-facing */
+export interface EmulatedSelect {
+  customId: string;
+  placeholder: string;
+  options: Array<{ label: string; value: string; description: string; default: boolean }>;
+  min: number;
+  max: number;
+  disabled: boolean;
+  row: number;
+}
 
 export interface EmulatedButton {
   customId: string;
@@ -488,9 +646,12 @@ export class EmulatedMessage extends Emulated {
       'interaction',
       'interactionMetadata',
       'activity',
-      'flags',
     ]);
     this.apply(payload);
+  }
+
+  get flags(): Readonly<djs.MessageFlagsBitField> {
+    return new MessageFlagsBitField(this.ephemeral ? MessageFlags.Ephemeral : 0).freeze();
   }
 
   get channelId(): string {
@@ -577,14 +738,54 @@ export class EmulatedMessage extends Emulated {
   /** Every button of the message, row by row. */
   get buttons(): EmulatedButton[] {
     return this.components.flatMap((row, rowIndex) =>
-      (row.components as Json[]).map((component) => ({
-        customId: component.custom_id,
-        label: component.label ?? '',
-        style: component.style,
-        disabled: component.disabled === true,
-        row: rowIndex,
-      })),
+      (row.components as Json[])
+        .filter((component) => component.type === ComponentType.Button)
+        .map((component) => ({
+          customId: component.custom_id,
+          label: component.label ?? '',
+          style: component.style,
+          disabled: component.disabled === true,
+          row: rowIndex,
+        })),
     );
+  }
+
+  /** Every select menu of the message. */
+  get selects(): EmulatedSelect[] {
+    return this.components.flatMap((row, rowIndex) =>
+      (row.components as Json[])
+        .filter((component) => component.type === ComponentType.StringSelect)
+        .map((component) => ({
+          customId: component.custom_id,
+          placeholder: component.placeholder ?? '',
+          options: (component.options as Json[]).map((option) => ({
+            label: option.label,
+            value: option.value,
+            description: option.description ?? '',
+            default: option.default === true,
+          })),
+          min: component.min_values ?? 1,
+          max: component.max_values ?? 1,
+          disabled: component.disabled === true,
+          row: rowIndex,
+        })),
+    );
+  }
+
+  /** The one select menu, or the one whose custom id or placeholder matches. Throws if there is not exactly one. */
+  select(matcher?: Matcher): EmulatedSelect {
+    const matches = this.selects.filter(({ customId, placeholder }) =>
+      matcher === undefined
+        ? true
+        : typeof matcher === 'string'
+          ? customId === matcher || placeholder.toLowerCase().includes(matcher.toLowerCase())
+          : matcher.test(customId) || matcher.test(placeholder),
+    );
+    if (matches.length !== 1) {
+      const available = this.selects.map((s) => `"${s.placeholder}" (${s.customId})`).join(', ') || 'none';
+      throw new Error(`Expected one select menu ${matcher ?? ''}, found ${matches.length}. Select menus: ${available}`);
+    }
+    return matches[0];
   }
 
   /**
@@ -770,7 +971,6 @@ abstract class EmulatedGuildChannel extends Emulated {
       'lastMessageId',
       'lastPinTimestamp',
       'threads',
-      'members',
     ]);
     this.parentId = parentId;
     const cache = new Collection<string, Overwrite>(overwrites.map((overwrite) => [overwrite.id, overwrite]));
@@ -823,6 +1023,7 @@ abstract class EmulatedGuildChannel extends Emulated {
     this.assertExists('DELETE');
     this.deleted = true;
     this.guild.channels.cache.delete(this.id);
+    this.guild.disconnectVoice(this.id);
     if (this instanceof EmulatedCategory) {
       // Deleting a category does not delete its channels; they become top-level channels.
       for (const child of this.guild.channels.cache.values()) {
@@ -908,6 +1109,15 @@ export class EmulatedVoiceChannel extends EmulatedGuildChannel {
     super(djs.VoiceChannel, 'VoiceChannel', discord, guild, id, name, parentId, overwrites);
   }
 
+  /** Who is in the voice channel, by user id. */
+  get members(): djs.Collection<string, EmulatedMember> {
+    const members = new Collection<string, EmulatedMember>();
+    for (const state of this.guild.voiceStates.cache.values()) {
+      if (state.channelId === this.id && state.member) members.set(state.id, state.member);
+    }
+    return members;
+  }
+
   /** test-facing: whether the user may see and join the voice channel. */
   connectableBy(user: { id: string } | string): boolean {
     const permissions = this.discord.permissionsFor(typeof user === 'string' ? user : user.id, this);
@@ -952,7 +1162,29 @@ export class EmulatedGuild extends Emulated {
     everyone: EmulatedRole;
     create(options: any): Promise<EmulatedRole>;
   };
-  readonly members: { fetch(id?: any): Promise<EmulatedMember> };
+  readonly members: { fetch(id?: any): Promise<EmulatedMember>; readonly me: EmulatedMember | null };
+  /** Only users who are in a voice channel have an entry. */
+  readonly voiceStates: { cache: djs.Collection<string, EmulatedVoiceState> } = strict(
+    { cache: new Collection<string, EmulatedVoiceState>() },
+    djs.VoiceStateManager,
+    'VoiceStateManager',
+  );
+  /** test-facing: every change of a user's voice channel, oldest first. */
+  readonly voiceMoves: Array<{
+    userId: string;
+    from: string | null;
+    to: string | null;
+    by: 'user' | 'bot' | 'deletion';
+  }> = [];
+  /** test-facing: the audit log, oldest first (only what setOverwriteManually puts there). */
+  readonly auditLog: Array<{
+    id: string;
+    action: number;
+    executorId: string | null;
+    targetId: string;
+    extra: { id: string };
+    createdTimestamp: number;
+  }> = [];
   /** test-facing: the members by user id. */
   readonly memberList = new Map<string, EmulatedMember>();
 
@@ -976,7 +1208,6 @@ export class EmulatedGuild extends Emulated {
       'presences',
       'scheduledEvents',
       'stageInstances',
-      'voiceStates',
       'autoModerationRules',
     ]);
 
@@ -1033,6 +1264,9 @@ export class EmulatedGuild extends Emulated {
           discord.session?.users.cache.set(member.user.id, member.user);
           return member;
         },
+        get me() {
+          return discord.guild.memberList.get(discord.botUser.id) ?? null;
+        },
       },
       djs.GuildMemberManager,
       'GuildMemberManager',
@@ -1044,6 +1278,65 @@ export class EmulatedGuild extends Emulated {
     const role = new EmulatedRole(this, this.discord.newId(), name, mentionable, bits);
     this.roles.cache.set(role.id, role);
     return role;
+  }
+
+  /** Puts a user into a voice channel (null: out of voice) and tells the bot. */
+  setVoiceChannel(userId: string, channelId: string | null, by: 'user' | 'bot' | 'deletion'): void {
+    const before = this.voiceStates.cache.get(userId) ?? new EmulatedVoiceState(this, userId, null);
+    if (before.channelId === channelId) return;
+    const after = new EmulatedVoiceState(this, userId, channelId);
+    if (channelId === null) this.voiceStates.cache.delete(userId);
+    else this.voiceStates.cache.set(userId, after);
+    this.voiceMoves.push({ userId, from: before.channelId, to: channelId, by });
+    // The gateway event comes later than the answer to the request that caused it.
+    const session = this.discord.session;
+    queueMicrotask(() => {
+      if (session?.isReady()) session.emit('voiceStateUpdate', before, after);
+    });
+  }
+
+  /** The voice channel is gone: everybody in it is disconnected. */
+  disconnectVoice(channelId: string): void {
+    for (const state of [...this.voiceStates.cache.values()]) {
+      if (state.channelId === channelId) this.setVoiceChannel(state.id, null, 'deletion');
+    }
+  }
+
+  /** The bot moves a member, see VoiceState.setChannel(). */
+  async moveInVoice(userId: string, channelId: string | null): Promise<void> {
+    await this.discord.rest('voice.setChannel', { userId, channelId });
+    const what = `guilds/${this.id}/members/${userId}`;
+    if (!this.memberList.has(userId)) throw apiError(10007, 'Unknown Member', 404, 'PATCH', what);
+    const current = this.voiceStates.cache.get(userId);
+    if (!current) throw apiError(40032, 'Target user is not connected to voice.', 400, 'PATCH', what);
+    const target = channelId === null ? null : this.channels.cache.get(channelId);
+    if (channelId !== null && target?.type !== ChannelType.GuildVoice) {
+      throw apiError(10003, 'Unknown Channel', 404, 'PATCH', what);
+    }
+    const needed = [PermissionFlagsBits.MoveMembers, PermissionFlagsBits.Connect];
+    if (target && !this.discord.permissionsFor(this.discord.botUser.id, target).has(needed)) {
+      throw apiError(50013, 'Missing Permissions', 403, 'PATCH', what);
+    }
+    this.setVoiceChannel(userId, channelId, 'bot');
+  }
+
+  /** The entries of one type, newest first. */
+  async fetchAuditLogs(
+    options: { type?: number; limit?: number } = {},
+  ): Promise<{ entries: djs.Collection<string, any> }> {
+    await this.discord.rest('auditLogs.fetch', options);
+    if (!this.members.me?.permissions.has(PermissionFlagsBits.ViewAuditLog)) {
+      throw apiError(50013, 'Missing Permissions', 403, 'GET', `guilds/${this.id}/audit-logs`);
+    }
+    const found = this.auditLog.filter((entry) => options.type === undefined || entry.action === options.type);
+    return {
+      entries: new Collection(
+        [...found]
+          .reverse()
+          .slice(0, options.limit ?? 50)
+          .map((e) => [e.id, e]),
+      ),
+    };
   }
 
   private createChannel(options: any): EmulatedChannel {
@@ -1139,7 +1432,9 @@ export abstract class EmulatedInteraction extends Emulated {
   /** test-facing: follow-up messages, oldest first. */
   followUps: EmulatedMessage[] = [];
   /** test-facing: how the interaction was acknowledged, null if it was not (the user sees "interaction failed"). */
-  acknowledgedBy: 'reply' | 'deferReply' | 'update' | 'deferUpdate' | null = null;
+  acknowledgedBy: 'reply' | 'deferReply' | 'update' | 'deferUpdate' | 'showModal' | null = null;
+  /** test-facing: the modal the user was shown, if any. */
+  modal: EmulatedModal | null = null;
   /** test-facing: how long (fake time) the acknowledgement of this interaction takes to get through. */
   ackDelayMs = 0;
   /** test-facing: what the interactionCreate listeners threw or rejected with. */
@@ -1228,6 +1523,34 @@ export abstract class EmulatedInteraction extends Emulated {
     }
   }
 
+  /** The message whose component was used, or that the modal was opened from. */
+  protected get sourceMessage(): EmulatedMessage | null {
+    return null;
+  }
+
+  /** Acknowledges by editing the message the component is on. */
+  protected async updateSource(input: any): Promise<{ id: string }> {
+    const payload = normalisePayload(input, 'interaction.update');
+    await this.acknowledge('update');
+    this.sourceMessage?.applyEdit(payload);
+    this.replied = true;
+    return { id: this.id };
+  }
+
+  protected async deferSourceUpdate(): Promise<{ id: string }> {
+    await this.acknowledge('deferUpdate');
+    this.deferred = true;
+    return { id: this.id };
+  }
+
+  /** Only as the first response, and not to a modal. */
+  protected async openModal(input: any): Promise<void> {
+    const modal = normaliseModal(input);
+    await this.acknowledge('showModal');
+    this.modal = modal;
+    this.replied = true;
+  }
+
   /** An ephemeral response is a message in no channel; a public one is posted to the channel. */
   private createResponse(payload: Payload, ephemeral: boolean): EmulatedMessage {
     if (!ephemeral) return this.channel.post(payload);
@@ -1261,8 +1584,10 @@ export abstract class EmulatedInteraction extends Emulated {
     const payload = normalisePayload(input, 'interaction.editReply');
     if (this.response) {
       this.response.applyEdit(payload);
-    } else if (this.acknowledgedBy === 'deferUpdate') {
-      throw new NotEmulatedError('editReply after deferUpdate');
+    } else if (this.acknowledgedBy === 'deferUpdate' && this.sourceMessage) {
+      // The "reply" is the message the component is on.
+      this.sourceMessage.applyEdit(payload);
+      this.response = this.sourceMessage;
     } else {
       this.response = this.createResponse(payload, this.ephemeral === true);
     }
@@ -1308,19 +1633,105 @@ export class EmulatedButtonInteraction extends EmulatedInteraction {
     ]);
   }
 
+  protected get sourceMessage(): EmulatedMessage {
+    return this.message;
+  }
+
   /** Acknowledges by editing the message the button is on. */
   async update(input: any): Promise<{ id: string }> {
-    const payload = normalisePayload(input, 'interaction.update');
-    await this.acknowledge('update');
-    this.message.applyEdit(payload);
-    this.replied = true;
-    return { id: this.id };
+    return this.updateSource(input);
   }
 
   async deferUpdate(): Promise<{ id: string }> {
-    await this.acknowledge('deferUpdate');
-    this.deferred = true;
-    return { id: this.id };
+    return this.deferSourceUpdate();
+  }
+
+  async showModal(modal: any): Promise<void> {
+    await this.openModal(modal);
+  }
+}
+
+export class EmulatedSelectInteraction extends EmulatedInteraction {
+  readonly type = InteractionType.MessageComponent;
+  readonly componentType = ComponentType.StringSelect;
+
+  constructor(
+    discord: EmulatedDiscord,
+    user: EmulatedUser,
+    readonly message: EmulatedMessage,
+    readonly customId: string,
+    readonly values: string[],
+  ) {
+    super(
+      djs.StringSelectMenuInteraction,
+      'StringSelectMenuInteraction',
+      discord,
+      user,
+      message.channel as EmulatedTextChannel,
+      ['isStringSelectMenu', 'isAnySelectMenu', 'isSelectMenu', 'isMessageComponent'],
+    );
+  }
+
+  protected get sourceMessage(): EmulatedMessage {
+    return this.message;
+  }
+
+  async update(input: any): Promise<{ id: string }> {
+    return this.updateSource(input);
+  }
+
+  async deferUpdate(): Promise<{ id: string }> {
+    return this.deferSourceUpdate();
+  }
+
+  async showModal(modal: any): Promise<void> {
+    await this.openModal(modal);
+  }
+}
+
+export class EmulatedModalSubmitInteraction extends EmulatedInteraction {
+  readonly type = InteractionType.ModalSubmit;
+  readonly fields: { getTextInputValue(customId: string): string };
+
+  constructor(
+    discord: EmulatedDiscord,
+    user: EmulatedUser,
+    channel: EmulatedTextChannel,
+    readonly customId: string,
+    values: Record<string, string>,
+    /** The message of the component that opened the modal; null after a command. */
+    readonly message: EmulatedMessage | null,
+  ) {
+    super(djs.ModalSubmitInteraction, 'ModalSubmitInteraction', discord, user, channel, ['isModalSubmit']);
+    this.fields = strict(
+      {
+        getTextInputValue: (id: string) => {
+          if (!(id in values)) {
+            throw new DiscordjsTypeError(DiscordjsErrorCodes.ModalSubmitInteractionFieldNotFound, id);
+          }
+          return values[id];
+        },
+      },
+      djs.ModalSubmitFields,
+      'ModalSubmitFields',
+      ['components', 'fields'],
+    );
+  }
+
+  protected get sourceMessage(): EmulatedMessage | null {
+    return this.message;
+  }
+
+  isFromMessage(): boolean {
+    return this.message !== null;
+  }
+
+  async update(input: any): Promise<{ id: string }> {
+    return this.updateSource(input);
+  }
+
+  async deferUpdate(): Promise<{ id: string }> {
+    return this.deferSourceUpdate();
   }
 }
 
@@ -1392,6 +1803,10 @@ export class EmulatedCommandInteraction extends EmulatedInteraction {
       djs.CommandInteractionOptionResolver,
       'CommandInteractionOptionResolver',
     );
+  }
+
+  async showModal(modal: any): Promise<void> {
+    await this.openModal(modal);
   }
 }
 
@@ -1540,7 +1955,22 @@ export class EmulatedDiscord {
   removeMember(userId: string, options: { missed?: boolean } = {}): void {
     const member = this.guild.memberList.get(userId);
     if (options.missed && member) this.missedLeavers.set(userId, member);
+    this.guild.setVoiceChannel(userId, null, 'user');
     this.guild.memberList.delete(userId);
+  }
+
+  /**
+   * The user joins a voice channel (or switches to it). Throws where the Discord client would not let them; the
+   * permissions are checked for this, unlike when the bot moves somebody.
+   */
+  joinVoice(userId: string, channel: EmulatedVoiceChannel): void {
+    if (channel.deleted) throw new Error(`The voice channel ${channel.name} does not exist any more`);
+    if (!channel.connectableBy(userId)) throw new Error(`The user may not join the voice channel ${channel.name}`);
+    this.guild.setVoiceChannel(userId, channel.id, 'user');
+  }
+
+  leaveVoice(userId: string): void {
+    this.guild.setVoiceChannel(userId, null, 'user');
   }
 
   /** A new gateway session with empty caches. A previous session stops receiving events. */
@@ -1635,6 +2065,7 @@ export class EmulatedDiscord {
   deleteChannelManually(channel: EmulatedChannel): void {
     channel.deleted = true;
     this.guild.channels.cache.delete(channel.id);
+    this.guild.disconnectVoice(channel.id);
     for (const child of this.guild.channels.cache.values()) {
       if (child.parentId === channel.id) child.parentId = null;
     }
@@ -1651,13 +2082,22 @@ export class EmulatedDiscord {
 
   /**
    * Someone with the permission to do so (an administrator, in the channel settings of the Discord client) gives
-   * a user or a role an overwrite on a channel, replacing the one they had there. Not a call of the bot.
+   * a user or a role an overwrite on a channel, replacing the one they had there. Not a call of the bot. `by`: who
+   * did it, for the audit log.
    */
   setOverwriteManually(
     channel: EmulatedChannel,
     target: EmulatedUser | EmulatedRole | { id: string },
     permissions: { allow?: bigint | bigint[]; deny?: bigint | bigint[] },
+    options: { by?: { id: string } } = {},
   ): void {
+    const known = channel.permissionOverwrites.cache.has(target.id);
+    this.logOverwrite(
+      known ? AuditLogEvent.ChannelOverwriteUpdate : AuditLogEvent.ChannelOverwriteCreate,
+      channel,
+      target,
+      options.by,
+    );
     const type = this.guild.roles.cache.has(target.id) ? OverwriteType.Role : OverwriteType.Member;
     channel.permissionOverwrites.cache.set(target.id, {
       id: target.id,
@@ -1668,8 +2108,25 @@ export class EmulatedDiscord {
   }
 
   /** Someone with the permission to do so removes the overwrite a user or a role has on a channel. */
-  removeOverwriteManually(channel: EmulatedChannel, target: EmulatedUser | EmulatedRole | { id: string }): void {
+  removeOverwriteManually(
+    channel: EmulatedChannel,
+    target: EmulatedUser | EmulatedRole | { id: string },
+    options: { by?: { id: string } } = {},
+  ): void {
     channel.permissionOverwrites.cache.delete(target.id);
+    this.logOverwrite(AuditLogEvent.ChannelOverwriteDelete, channel, target, options.by);
+  }
+
+  private logOverwrite(action: number, channel: { id: string }, target: { id: string }, by?: { id: string }): void {
+    if (!by) return;
+    this.guild.auditLog.push({
+      id: this.newId(),
+      action,
+      executorId: by.id,
+      targetId: channel.id,
+      extra: { id: target.id },
+      createdTimestamp: Date.now(),
+    });
   }
 
   /** Like discord.js: a bare id has to be a role or a user in the client's cache. */

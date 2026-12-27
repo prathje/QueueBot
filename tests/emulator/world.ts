@@ -48,6 +48,9 @@ import {
   EmulatedInteraction,
   EmulatedMember,
   EmulatedMessage,
+  EmulatedModal,
+  EmulatedModalSubmitInteraction,
+  EmulatedSelectInteraction,
   EmulatedTextChannel,
   EmulatedUser,
   EmulatedVoiceChannel,
@@ -124,6 +127,8 @@ export interface InteractionResult {
   /** The files attached to the response. */
   files: EmulatedFile[];
   followUps: EmulatedMessage[];
+  /** The modal that was opened, if any. Fill it in with ScriptedPlayer.submit(). */
+  modal: EmulatedModal | null;
   /** What the bot's interactionCreate listeners threw. In production these are unhandled promise rejections. */
   errors: unknown[];
 }
@@ -253,6 +258,123 @@ export class ScriptedPlayer {
       throw new Error(`No message in #${channel.name} has a button ${button}. Buttons there: ${available}`);
     }
     return message;
+  }
+
+  /**
+   * Picks options of a select menu, by value or by (part of) the label, and waits for the bot. `menu` may be left out
+   * if the message has only one.
+   */
+  async select(
+    message: EmulatedMessage,
+    picks: Matcher | Matcher[],
+    options: ActOptions & { menu?: Matcher } = {},
+  ): Promise<InteractionResult> {
+    return this.world.assertHandled(await this.trySelect(message, picks, options), `${this.name} selecting ${picks}`);
+  }
+
+  async trySelect(
+    message: EmulatedMessage,
+    picks: Matcher | Matcher[],
+    options: ActOptions & { menu?: Matcher } = {},
+  ): Promise<InteractionResult> {
+    const menu = message.select(options.menu);
+    const values = (Array.isArray(picks) ? picks : [picks]).map((pick) => {
+      const found =
+        typeof pick === 'string'
+          ? (menu.options.find((option) => option.value === pick) ??
+            menu.options.find((option) => option.label === pick) ??
+            menu.options.find((option) => option.label.toLowerCase().includes(pick.toLowerCase())))
+          : menu.options.find((option) => pick.test(option.label) || pick.test(option.value));
+      if (!found) {
+        const available = menu.options.map((option) => `"${option.label}" (${option.value})`).join(', ');
+        throw new Error(`No option ${pick} in the select menu. Options: ${available}`);
+      }
+      return found.value;
+    });
+    if (!options.force) {
+      if (message.deleted || message.channel.deleted) throw new Error(`${this.name}: the message no longer exists`);
+      if (menu.disabled) throw new Error(`${this.name} cannot use the select menu: it is disabled`);
+      if (values.length < menu.min || values.length > menu.max) {
+        throw new Error(`${this.name} has to pick ${menu.min} to ${menu.max} options, not ${values.length}`);
+      }
+    }
+    return this.sendSelect(message, menu.customId, values, options);
+  }
+
+  /** A crafted request: any values for any custom id. */
+  async sendSelect(
+    message: EmulatedMessage,
+    customId: string,
+    values: string[],
+    options: ActOptions = {},
+  ): Promise<InteractionResult> {
+    const interaction = new EmulatedSelectInteraction(this.world.discord, this.user, message, customId, values);
+    interaction.ackDelayMs = options.ackDelayMs ?? 0;
+    return this.world.interact(interaction);
+  }
+
+  /** A crafted request: a click on a button with any custom id. */
+  async sendClick(message: EmulatedMessage, customId: string, options: ActOptions = {}): Promise<InteractionResult> {
+    const interaction = new EmulatedButtonInteraction(this.world.discord, this.user, message, customId);
+    interaction.ackDelayMs = options.ackDelayMs ?? 0;
+    return this.world.interact(interaction);
+  }
+
+  /**
+   * Fills in the modal that `opened` showed and submits it. The fields are named by their custom id; those that are
+   * left out keep the value they were shown with. Throws where the Discord client would not send it.
+   */
+  async submit(opened: InteractionResult, values: Record<string, string> = {}): Promise<InteractionResult> {
+    return this.world.assertHandled(await this.trySubmit(opened, values), `${this.name} submitting a modal`);
+  }
+
+  async trySubmit(opened: InteractionResult, values: Record<string, string> = {}): Promise<InteractionResult> {
+    const { modal, interaction } = opened;
+    if (!modal) throw new Error(`${this.name} was not shown a modal, but: ${opened.text || 'nothing'}`);
+    const unknown = Object.keys(values).filter((name) => !modal.inputs.some((input) => input.customId === name));
+    if (unknown.length > 0) {
+      const known = modal.inputs.map((input) => input.customId).join(', ');
+      throw new Error(`The modal has no field ${unknown.join(', ')}. Fields: ${known}`);
+    }
+    const filled: Record<string, string> = {};
+    for (const input of modal.inputs) {
+      const value = values[input.customId] ?? input.value;
+      if (input.required && value === '') throw new Error(`The field ${input.customId} has to be filled in`);
+      if (value !== '' && (value.length < input.minLength || value.length > input.maxLength)) {
+        throw new Error(`The field ${input.customId} takes ${input.minLength} to ${input.maxLength} characters`);
+      }
+      filled[input.customId] = value;
+    }
+    const message = 'message' in interaction ? (interaction.message as EmulatedMessage) : null;
+    return this.sendModal(interaction.channel, modal.customId, filled, message);
+  }
+
+  /** A crafted request: a submitted modal with any custom id and fields. */
+  async sendModal(
+    channel: EmulatedTextChannel,
+    customId: string,
+    values: Record<string, string>,
+    message: EmulatedMessage | null = null,
+  ): Promise<InteractionResult> {
+    return this.world.interact(
+      new EmulatedModalSubmitInteraction(this.world.discord, this.user, channel, customId, values, message),
+    );
+  }
+
+  /** The voice channel the player is in, if any. */
+  get voiceChannel(): EmulatedVoiceChannel | null {
+    return (this.world.discord.guild.voiceStates.cache.get(this.id)?.channel as EmulatedVoiceChannel) ?? null;
+  }
+
+  /** Joins a voice channel (or switches to it) and lets the bot react. Throws if the player may not join it. */
+  async joinVoice(channel: EmulatedVoiceChannel): Promise<void> {
+    this.world.discord.joinVoice(this.id, channel);
+    await this.world.settle();
+  }
+
+  async leaveVoice(): Promise<void> {
+    this.world.discord.leaveVoice(this.id);
+    await this.world.settle();
   }
 
   /** Runs a slash command; throws if the bot did not respond properly (see click). */
@@ -627,6 +749,7 @@ export class World {
       text: message?.text ?? '',
       files: message?.files ?? [],
       followUps: interaction.followUps,
+      modal: interaction.modal,
       errors: interaction.listenerErrors,
     };
   }

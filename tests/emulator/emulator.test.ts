@@ -9,8 +9,12 @@ import {
   ChannelType,
   EmbedBuilder,
   MessageFlags,
+  ModalBuilder,
   PermissionFlagsBits,
   SlashCommandBuilder,
+  StringSelectMenuBuilder,
+  TextInputBuilder,
+  TextInputStyle,
 } from 'discord.js';
 import {
   EmulatedButtonInteraction,
@@ -18,6 +22,8 @@ import {
   EmulatedClient,
   EmulatedCommandInteraction,
   EmulatedDiscord,
+  EmulatedModalSubmitInteraction,
+  EmulatedSelectInteraction,
   EmulatedTextChannel,
   EmulatedVoiceChannel,
   InMemoryDb,
@@ -444,6 +450,77 @@ describe('emulated Discord', () => {
     });
   });
 
+  describe('voice', () => {
+    let lounge: EmulatedVoiceChannel;
+    let room: EmulatedVoiceChannel;
+    let seen: Array<[string | null, string | null]>;
+
+    beforeEach(async () => {
+      lounge = await discord.guild.channels.create({ name: 'Lounge', type: ChannelType.GuildVoice });
+      room = await discord.guild.channels.create({
+        name: 'Room',
+        type: ChannelType.GuildVoice,
+        permissionOverwrites: [{ id: discord.guild.id, deny: [PermissionFlagsBits.Connect] }],
+      });
+      seen = [];
+      client.on('voiceStateUpdate', (before: any, after: any) => seen.push([before.channelId, after.channelId]));
+    });
+
+    it('knows who is where, and moves members, also into a channel they could not join', async () => {
+      const alice = discord.addUser('alice');
+      expect(() => discord.joinVoice(alice.id, room)).toThrow('may not join');
+      discord.joinVoice(alice.id, lounge);
+      expect([...lounge.members.keys()]).toEqual([alice.id]);
+      expect(discord.guild.memberList.get(alice.id)?.voice.channelId).toBe(lounge.id);
+
+      await discord.guild.voiceStates.cache.get(alice.id)?.setChannel(room);
+      expect(lounge.members.size).toBe(0);
+      expect([...room.members.keys()]).toEqual([alice.id]);
+      discord.leaveVoice(alice.id);
+      await Promise.resolve();
+      expect(seen).toEqual([
+        [null, lounge.id],
+        [lounge.id, room.id],
+        [room.id, null],
+      ]);
+      expect(discord.guild.memberList.get(alice.id)?.voice.channelId).toBeNull();
+    });
+
+    it('refuses to move somebody who is not in voice, into a channel that is gone, or without the permission', async () => {
+      const alice = discord.addUser('alice');
+      const voice = () => discord.guild.memberList.get(alice.id)!.voice;
+      await expect(voice().setChannel(room)).rejects.toMatchObject({ code: 40032 });
+      discord.joinVoice(alice.id, lounge);
+      discord.deleteChannelManually(room);
+      await expect(voice().setChannel(room)).rejects.toMatchObject({ code: 10003 });
+      discord.guild.members.me!.roles.cache.clear();
+      await expect(voice().setChannel(lounge)).rejects.toMatchObject({ code: 50013 });
+    });
+
+    it('disconnects everybody when the voice channel is deleted', async () => {
+      const alice = discord.addUser('alice');
+      discord.joinVoice(alice.id, lounge);
+      await lounge.delete();
+      expect(discord.guild.voiceStates.cache.size).toBe(0);
+      expect(discord.guild.voiceMoves.map((move) => move.by)).toEqual(['user', 'deletion']);
+    });
+  });
+
+  it('keeps an audit log of overwrites changed by hand', async () => {
+    const channel = await textChannel();
+    const [admin, bob] = [discord.addUser('boss', { admin: true }), discord.addUser('bob')];
+    discord.setOverwriteManually(channel, bob, { allow: PermissionFlagsBits.ViewChannel }, { by: admin });
+    discord.removeOverwriteManually(channel, bob, { by: admin });
+
+    const { entries } = await discord.guild.fetchAuditLogs({ limit: 5 });
+    expect(entries.map((entry) => [entry.executorId, entry.targetId, entry.extra.id])).toEqual([
+      [admin.id, channel.id, bob.id],
+      [admin.id, channel.id, bob.id],
+    ]);
+    discord.guild.members.me!.roles.cache.clear();
+    await expect(discord.guild.fetchAuditLogs()).rejects.toMatchObject({ code: 50013 });
+  });
+
   describe('interactions', () => {
     let channel: EmulatedTextChannel;
     const ephemeral = { flags: MessageFlags.Ephemeral } as const;
@@ -494,6 +571,75 @@ describe('emulated Discord', () => {
     it('still accepts the deprecated `ephemeral: true`', async () => {
       const interaction = await click((received) => received.reply({ content: 'x', ephemeral: true }));
       expect(interaction.ephemeral).toBe(true);
+    });
+
+    const modal = () =>
+      new ModalBuilder()
+        .setCustomId('form')
+        .setTitle('Form')
+        .addComponents(
+          new ActionRowBuilder<TextInputBuilder>().addComponents(
+            new TextInputBuilder().setCustomId('why').setLabel('Why').setStyle(TextInputStyle.Short),
+          ),
+        );
+
+    it('shows a modal as the first response only, and hands over what was typed', async () => {
+      const opened = await click((interaction) => interaction.showModal(modal()));
+      expect(opened.modal).toMatchObject({ customId: 'form', inputs: [{ customId: 'why', required: true }] });
+
+      client.removeAllListeners('interactionCreate');
+      const late = await click(async (interaction) => {
+        await interaction.deferReply(ephemeral);
+        await interaction.showModal(modal());
+      });
+      expect(String(late.listenerErrors[0])).toContain('already been sent or deferred');
+
+      client.removeAllListeners('interactionCreate');
+      client.on('interactionCreate', async (interaction: any) => {
+        await interaction.deferUpdate();
+        await interaction.editReply({ content: interaction.fields.getTextInputValue('why'), components: [] });
+      });
+      const message = opened.message;
+      const submit = new EmulatedModalSubmitInteraction(discord, opened.user, channel, 'form', { why: 'so' }, message);
+      await discord.dispatch(submit);
+      expect(submit.listenerErrors).toEqual([]);
+      expect(submit.isModalSubmit()).toBe(true);
+      // editReply() after deferUpdate() edits the message the component is on.
+      expect(message.content).toBe('so');
+      expect(message.buttons).toEqual([]);
+    });
+
+    it('checks select menus like Discord and delivers the picked values', async () => {
+      const menu = (options: number) =>
+        new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+          new StringSelectMenuBuilder()
+            .setCustomId('pick')
+            .setPlaceholder('Pick one')
+            .addOptions(Array.from({ length: options }, (_, i) => ({ label: `Option ${i}`, value: `o${i}` }))),
+        );
+      const none = { type: 1, components: [{ type: 3, custom_id: 'pick', options: [] }] };
+      await expect(channel.send({ content: 'x', components: [none] })).rejects.toThrow('between 1 and 25');
+      const twice = {
+        type: 1,
+        components: [{ type: 3, custom_id: 'p', options: Array(2).fill({ label: 'a', value: 'a' }) }],
+      };
+      await expect(channel.send({ content: 'x', components: [twice] })).rejects.toThrow('already used');
+
+      const message = await channel.send({ content: 'x', components: [menu(3)] });
+      expect(message.buttons).toEqual([]);
+      expect(message.select('pick').options.map((option) => option.label)).toEqual([
+        'Option 0',
+        'Option 1',
+        'Option 2',
+      ]);
+      const received: string[] = [];
+      client.on('interactionCreate', async (interaction: any) => {
+        if (interaction.isStringSelectMenu()) received.push(...interaction.values);
+        await interaction.update({ content: 'picked', components: [] });
+      });
+      await discord.dispatch(new EmulatedSelectInteraction(discord, discord.addUser('al'), message, 'pick', ['o1']));
+      expect(received).toEqual(['o1']);
+      expect(message.content).toBe('picked');
     });
 
     it('throws when replying twice', async () => {
