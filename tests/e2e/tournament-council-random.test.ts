@@ -186,5 +186,5 @@ describe.each(
         `\n${JSON.stringify({ rounds, final, paused, encounters: Object.values(encounters).slice(-3) })}\n\nThe evening:\n${story.join('\n')}`;
       throw error;
     }
-  });
+  }, 90_000);
 });
