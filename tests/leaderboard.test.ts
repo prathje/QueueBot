@@ -252,10 +252,10 @@ describe('Leaderboard', () => {
       await expect(leaderboard.getUserRank('nobody')).resolves.toBeNull();
     });
 
-    test('is null when the leaderboard cannot be read', async () => {
+    test('rejects when the leaderboard cannot be read: that is not "no matches"', async () => {
       ratingService.getLeaderboard.mockRejectedValue(new Error('database down'));
 
-      await expect(leaderboard.getUserRank('a')).resolves.toBeNull();
+      await expect(leaderboard.getUserRank('a')).rejects.toThrow('database down');
     });
   });
 
@@ -368,10 +368,10 @@ describe('Leaderboard', () => {
         ]);
       });
 
-      test('looks the user up beyond the visible top 30', async () => {
+      test('looks the user up among everybody, not only the visible top 30 or the first 1000', async () => {
         await press('show_rank_ctf');
 
-        expect(ratingService.getLeaderboard).toHaveBeenLastCalledWith(1000);
+        expect(ratingService.getLeaderboard).toHaveBeenLastCalledWith(2 ** 31 - 1);
       });
 
       test('tells an unranked user so, privately and without an embed', async () => {

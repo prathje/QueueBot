@@ -11,6 +11,7 @@ import {
   ButtonBuilder,
   ButtonStyle,
   ButtonInteraction,
+  Message,
   MessageFlags,
   OverwriteType,
 } from 'discord.js';
@@ -21,7 +22,9 @@ import {
   RATING_DISPLAY_DECIMALS,
 } from './rating';
 import { renderRatingHistoryChart } from './rating_chart';
-import { MessageUpdater } from '../utils/message_updater';
+import { MessageUpdater, repostIn } from '../utils/message_updater';
+import { claimInteraction } from '../utils/interactions';
+import { plural } from '../utils/text';
 import { IRating, RatingValue } from '../types';
 import { ordinal } from 'openskill';
 
@@ -73,7 +76,14 @@ function formatTierPlayers(
   return result;
 }
 
+/** A limit for getLeaderboard that is none (the most that a 32-bit number holds). */
+const EVERYBODY = 2 ** 31 - 1;
+
 export class Leaderboard {
+  /** Whose history is being drawn right now. */
+  private readonly drawing = new Set<string>();
+  /** The first message is on its way. */
+  private posting = false;
   private client: Client;
   private guild: Guild;
   private ratingService: RatingService;
@@ -195,21 +205,30 @@ export class Leaderboard {
       const messages = await this.leaderboardChannel.messages.fetch({ limit: 10 });
 
       // Look for an existing leaderboard message from this bot
-      const existingMessage = messages.find(
-        (msg) =>
-          msg.author.id === this.client.user?.id &&
-          msg.embeds.length > 0 &&
-          msg.embeds[0].title?.includes(`${this.gamemodeDisplayName} Leaderboard`),
-      );
+      const existingMessage = messages.find((message) => this.isLeaderboardMessage(message));
 
       if (existingMessage) {
         // Reuse existing message
-        this.messageUpdater = new MessageUpdater(existingMessage, 750);
+        this.messageUpdater = this.updaterFor(existingMessage);
         console.log(`Found existing leaderboard message for ${this.gamemodeDisplayName}`);
       }
     } catch (error) {
       console.error(`Error checking for existing leaderboard message in ${this.gamemodeDisplayName}:`, error);
     }
+  }
+
+  private isLeaderboardMessage(message: Message): boolean {
+    return (
+      message.author.id === this.client.user?.id &&
+      message.embeds.length > 0 &&
+      (message.embeds[0].title?.includes(`${this.gamemodeDisplayName} Leaderboard`) ?? false)
+    );
+  }
+
+  private updaterFor(message: Message): MessageUpdater {
+    return new MessageUpdater(message, 750, (options) =>
+      repostIn(this.leaderboardChannel!, options, (candidate) => this.isLeaderboardMessage(candidate)),
+    );
   }
 
   private buildLeaderboardEmbed(
@@ -293,6 +312,7 @@ export class Leaderboard {
         handler = () => this.handleShowTierlist(interaction);
       }
       if (!handler) return;
+      claimInteraction(interaction);
 
       // Every handler reads the ratings (and the history one renders charts) before it answers, so the click is
       // acknowledged first: Discord only waits 3 seconds for that. Handlers use editReply.
@@ -350,8 +370,14 @@ export class Leaderboard {
   }
 
   private async handleShowHistory(interaction: ButtonInteraction): Promise<void> {
+    const userId = interaction.user.id;
+    // Drawing the charts keeps the whole bot busy: one at a time per player.
+    if (this.drawing.has(userId)) {
+      await this.answerError(interaction, 'Your history is on its way already.');
+      return;
+    }
+    this.drawing.add(userId);
     try {
-      const userId = interaction.user.id;
       const history = await this.ratingService.getPlayerRatingHistory(userId, 10);
 
       if (!history || history.length === 0) {
@@ -403,6 +429,8 @@ export class Leaderboard {
     } catch (error) {
       console.error('Error handling show history interaction:', error);
       await this.answerError(interaction, 'Sorry, there was an error retrieving your history. Please try again later.');
+    } finally {
+      this.drawing.delete(userId);
     }
   }
 
@@ -503,12 +531,14 @@ export class Leaderboard {
       if (this.messageUpdater) {
         // Use MessageUpdater to throttle updates
         this.messageUpdater.update({ embeds: [embed], components: [button] });
-      } else {
-        // Send the initial message
-        if (this.leaderboardChannel) {
+      } else if (this.leaderboardChannel && !this.posting) {
+        // Send the initial message; another update that comes while it is on its way must not post a second one.
+        this.posting = true;
+        try {
           const message = await this.leaderboardChannel.send({ embeds: [embed], components: [button] });
-          // Create MessageUpdater for this message
-          this.messageUpdater = new MessageUpdater(message, 750);
+          this.messageUpdater = this.updaterFor(message);
+        } finally {
+          this.posting = false;
         }
       }
     } catch (error) {
@@ -516,25 +546,13 @@ export class Leaderboard {
     }
   }
 
+  /** The place of a player among everybody, null when they have not played. Rejects when the ratings cannot be read. */
   async getUserRank(userId: string): Promise<{ rank: number; entry: any } | null> {
-    try {
-      // Get full leaderboard to find user's position
-      const leaderboard = await this.ratingService.getLeaderboard(1000); // Get more entries to find user, TODO: This is not nice!
+    // Everybody, however many there are: whoever is far down has a rank as well.
+    const leaderboard = await this.ratingService.getLeaderboard(EVERYBODY);
 
-      const userIndex = leaderboard.findIndex((entry) => entry.player === userId);
-
-      if (userIndex === -1) {
-        return null; // User not found on leaderboard
-      }
-
-      return {
-        rank: userIndex + 1,
-        entry: leaderboard[userIndex],
-      };
-    } catch (error) {
-      console.error(`Error getting user rank for ${userId}:`, error);
-      return null;
-    }
+    const userIndex = leaderboard.findIndex((entry) => entry.player === userId);
+    return userIndex === -1 ? null : { rank: userIndex + 1, entry: leaderboard[userIndex] };
   }
 
   createUserRankEmbed(userId: string, rank: number, entry: any): EmbedBuilder {
@@ -560,7 +578,9 @@ export class Leaderboard {
     const embed = new EmbedBuilder()
       .setTitle(`Your Rating History in ${this.gamemodeDisplayName}`)
       .setColor(0x00ff00)
-      .setDescription(`<@${userId}>, here are your last ${history.length} matches:`)
+      .setDescription(`<@${userId}>, ${
+        history.length === 1 ? 'here is your last match' : `here are your last ${plural(history.length, 'match')}`
+      }:`)
       .setTimestamp();
 
     // Show the player's current decayed rating at the top so they can see where
