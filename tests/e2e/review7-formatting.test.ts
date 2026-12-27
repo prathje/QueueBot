@@ -60,12 +60,10 @@ test('F1 the council can tell the map selections apart in the settings menu', as
 test('F2 a very long reason of /match_force_result still reaches the players', async () => {
   world = await World.start();
   const match = await startMatch(world, 'duel-1v1', ['a', 'b']);
-  const reply = await world
-    .admin()
-    .slash('match_force_result', {
-      in: world.channel('duel-1v1'),
-      options: { match: match.id, team: 'red', reason: 'because '.repeat(260) },
-    });
+  const reply = await world.admin().slash('match_force_result', {
+    in: world.channel('duel-1v1'),
+    options: { match: match.id, team: 'red', reason: 'because '.repeat(260) },
+  });
   const told = match.channel.history.some((m) => /result set by/i.test(m.content));
   say('F2', { reply: reply.text, told, errors: world.logs.error.map((e) => e.split('\n').slice(0, 2).join(' ')) });
   expect({ told }).toEqual({ told: true });
@@ -227,12 +225,10 @@ test('F10 the export and history texts with a single match', async () => {
 test('F11 /match_force_result escapes the reason like the tournament does', async () => {
   world = await World.start();
   const match = await startMatch(world, 'duel-1v1', ['a', 'b']);
-  await world
-    .admin()
-    .slash('match_force_result', {
-      in: world.channel('duel-1v1'),
-      options: { match: match.id, team: 'red', reason: '```oops' },
-    });
+  await world.admin().slash('match_force_result', {
+    in: world.channel('duel-1v1'),
+    options: { match: match.id, team: 'red', reason: '```oops' },
+  });
   const said = match.channel.history.find((m) => /result set by/i.test(m.content))!.content;
   say('F11', said);
   expect((said.match(/```/g) ?? []).length % 2).toBe(0);
