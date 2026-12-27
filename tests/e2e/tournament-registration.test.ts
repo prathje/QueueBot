@@ -106,6 +106,7 @@ describe('creating a tournament', () => {
       startAt: START_AT,
       checkinOpensAt: CHECKIN_AT,
       checkinMinutes: 15,
+      plannedCheckinMinutes: 15,
       graceMinutes: 5,
       timezone: 'Europe/Berlin',
       createdBy: admin.id,
