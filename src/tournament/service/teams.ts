@@ -157,6 +157,29 @@ export function teamNameFrom(typed: string): string | null {
   if (!/[\p{L}\p{N}]/u.test(name) || Array.from(name).length > MAX_TEAM_NAME) return null;
   return name;
 }
+/** The names of the teams, and of those the council dissolved: nobody makes such a team again under its name. */
+function namesInUse(meta: ServiceMeta): string[] {
+  const dissolved = (meta.council?.actions ?? []).flatMap(({ type, effect, undoneBy }) =>
+    type === 'effect' && !undoneBy && effect?.kind === 'teamDissolved' ? [effect.team.name] : [],
+  );
+  return [...Object.values(teamsOf(meta).teams).map((team) => team.name), ...dissolved].map(sameName);
+}
+
+/** The name with a number behind it if another team has it by now ("Night Shift (2)"). */
+function freeName(meta: ServiceMeta, team: PremadeTeam): string {
+  const taken = Object.values(teamsOf(meta).teams)
+    .filter((other) => other.id !== team.id)
+    .map((other) => sameName(other.name));
+  let { name } = team;
+  for (let n = 2; taken.includes(sameName(name)); n++) {
+    const suffix = ` (${n})`;
+    name = `${Array.from(team.name)
+      .slice(0, MAX_TEAM_NAME - suffix.length)
+      .join('')
+      .trimEnd()}${suffix}`;
+  }
+  return name;
+}
 const sameName = (name: string): string => name.normalize('NFKC').toLowerCase().replace(/\s/g, '');
 
 export function createTeam(meta: ServiceMeta, playerId: string, typed: string, at: number): TeamResult {
@@ -167,7 +190,7 @@ export function createTeam(meta: ServiceMeta, playerId: string, typed: string, a
   if (record.made >= MAX_TEAMS_MADE) return refuse('tooManyTeams');
   const name = teamNameFrom(typed);
   if (!name) return refuse('badName');
-  if (Object.values(current.teams).some((team) => sameName(team.name) === sameName(name))) return refuse('nameTaken');
+  if (namesInUse(meta).includes(sameName(name))) return refuse('nameTaken');
   const team: PremadeTeam = { id: `p${current.nextTeam}`, name, captain: playerId, createdAt: at, invites: {} };
   let next = withRecord(meta, playerId, { ...record, made: record.made + 1 });
   next = withTeam({ ...next, premade: { ...teamsOf(next), nextTeam: current.nextTeam + 1 } }, team);
@@ -279,8 +302,8 @@ export function dissolveTeam(meta: ServiceMeta, teamId: string): ServiceMeta | n
 }
 
 /**
- * Puts a team back as it was: those of its members who are signed up and in no other team, as far as there is room.
- * Null when nobody is left to be in it.
+ * Puts a team back as it was (with another name if that is taken by now): those of its members who are signed up and in
+ * no other team, as far as there is room. Null when nobody is left to be in it.
  */
 export function restoreTeam(
   meta: ServiceMeta,
@@ -288,7 +311,7 @@ export function restoreTeam(
   members: readonly string[],
   teamSize: number,
 ): ServiceMeta | null {
-  let next = teamById(meta, team.id) ? meta : withTeam(meta, team);
+  let next = teamById(meta, team.id) ? meta : withTeam(meta, { ...team, name: freeName(meta, team) });
   let back = 0;
   for (const playerId of members) {
     const enrolment = has(next.enrolments, playerId) ? next.enrolments[playerId] : undefined;

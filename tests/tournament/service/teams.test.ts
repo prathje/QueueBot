@@ -269,3 +269,17 @@ describe('when check-in closes', () => {
     expect(teams.flatMap((team) => team.players).sort()).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
   });
 });
+
+it('a team that comes back gets another name when its own is taken by now, within the limit', () => {
+  const named = (first: string, second: string): string[] => {
+    let meta = ok(createTeam(enrolled('a', 'b'), 'a', first, 1));
+    const team = teamOfPlayer(meta, 'a')!;
+    meta = ok(createTeam(dissolveTeam(meta, team.id)!, 'b', second, 2));
+    return allTeams(restoreTeam(meta, team, ['a'], 2)!)
+      .map(({ name }) => name)
+      .sort();
+  };
+  expect(named('Night Shift', 'night  shift')).toEqual(['Night Shift (2)', 'night shift']);
+  const long = 'x'.repeat(32);
+  expect(named(long, long)).toEqual([`${'x'.repeat(28)} (2)`, long]);
+});
