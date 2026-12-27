@@ -275,6 +275,62 @@ describe('rating replay', () => {
     });
   });
 
+  describe('unrated results (rated: false)', () => {
+    /** The history with every third result marked as unrated. */
+    const mixed = (seed: number) =>
+      generateHistory(45, { seed }).map((result, i) => (i % 3 === 1 ? { ...result, rated: false } : result));
+    const ratedOf = (history: IMatchResult[]) => history.filter((result) => result.rated !== false);
+
+    test('live processing writes no rating for one', async () => {
+      const [first, second] = generateHistory(2, { seed: 23 });
+      await playLive(service, [first]);
+      const before = ratingRows();
+      const unrated = { ...second, rated: false };
+      fakeDb.addMatchResult(unrated);
+
+      await service.processMatchResult(unrated);
+
+      expect(before.length).toBeGreaterThan(0);
+      expect(ratingRows()).toEqual(before);
+    });
+
+    test('live play and a replay both give exactly the ratings of the history without them', async () => {
+      const history = mixed(29);
+      const expected = await liveRows(ratedOf(history));
+      expect(expected.length).toBeGreaterThan(0);
+
+      await playLive(service, history);
+      expect(ratingRows()).toEqual(expected);
+
+      await service.recomputeRatings();
+      expect(ratingRows()).toEqual(expected);
+    });
+
+    test('a replay removes the ratings of a result that was marked as unrated afterwards', async () => {
+      const history = generateHistory(20, { seed: 31 });
+      const expected = await liveRows(history.filter((_, i) => i !== 3));
+      await playLive(service, history);
+
+      fakeDb.matchResults[3].rated = false;
+      await service.recomputeRatings();
+
+      expect(ratingRows()).toEqual(expected);
+    });
+
+    test('rated: true and rated: null count like a result without the field', async () => {
+      const history = generateHistory(20, { seed: 37 });
+      const expected = await liveRows(history);
+      expect(history.every((result) => !('rated' in result))).toBe(true);
+      const explicit = history.map((result, i) => ({ ...result, rated: i % 2 === 0 ? true : null }));
+
+      await playLive(service, explicit);
+      expect(ratingRows()).toEqual(expected);
+
+      await service.recomputeRatings();
+      expect(ratingRows()).toEqual(expected);
+    });
+  });
+
   describe('idempotency', () => {
     const result = makeMatchResult({
       matchId: 'once',

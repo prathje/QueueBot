@@ -377,6 +377,48 @@ describe('RatingService read paths', () => {
     });
   });
 
+  describe('unrated results (rated: false)', () => {
+    /** Stored and processed like any result, but unrated: "b" wins twice, "newcomer" has nothing else. */
+    const playUnrated = async () => {
+      for (const [i, loser] of ['a', 'newcomer'].entries()) {
+        const result = makeMatchResult({
+          matchId: `unrated-${i}`,
+          completedAt: hoursAgo(1),
+          winningTeam: 1,
+          team1: ['b'],
+          team2: [loser],
+        });
+        fakeDb.addMatchResult({ ...result, rated: false });
+        await service.processMatchResult({ ...result, rated: false });
+      }
+    };
+
+    test('change neither the tier list, nor the win counts, nor the leaderboard', async () => {
+      await play(['a'], ['b'], 1, hoursAgo(3));
+      await play(['b'], ['c'], 1, hoursAgo(2));
+      const read = async () => ({
+        tierlist: await service.getTierlistEntries(),
+        wins: Object.fromEntries(await service.getPlayerWinCounts()),
+        winsOfB: Object.fromEntries(await service.getPlayerWinCounts(['b'])),
+        leaderboard: await service.getLeaderboard(),
+      });
+      const before = await read();
+      expect(before.wins).toEqual({ a: 1, b: 1 });
+
+      await playUnrated();
+
+      expect(fakeDb.matchResults).toHaveLength(4);
+      expect(await read()).toEqual(before);
+    });
+
+    test('alone give an empty tier list and no wins', async () => {
+      await playUnrated();
+
+      expect(await service.getTierlistEntries()).toEqual([]);
+      expect((await service.getPlayerWinCounts()).size).toBe(0);
+    });
+  });
+
   describe('rating history', () => {
     beforeEach(async () => {
       for (let i = 12; i >= 1; i--) {

@@ -43,6 +43,10 @@ function matchesFilter(doc: Doc, filter: Doc): boolean {
         if (operator === '$gte') {
           return (comparable(value) as number) >= (comparable(operand) as number);
         }
+        if (operator === '$ne') {
+          // Like MongoDB: a missing field is not equal to anything but null.
+          return Array.isArray(value) ? !value.includes(operand) : comparable(value ?? null) !== comparable(operand);
+        }
         throw new Error(`rating_fakes: unsupported filter operator ${operator}`);
       });
     }

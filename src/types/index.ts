@@ -178,6 +178,11 @@ export interface IMatchResult {
   tournamentId?: string | null;
   encounterId?: string | null;
   gameNumber?: number | null;
+  /**
+   * false: the result does not count for the ratings, the win counts and the tier list (a game of an unrated
+   * tournament). Absent or true: an ordinary rated result; no queue result has this field.
+   */
+  rated?: boolean | null;
   /** Corrections made to this result after the fact, oldest first. Absent/empty if it was never corrected. */
   edits?: IMatchResultEdit[];
   /** The map ban or vote that decided `map`. Absent for a match whose map was picked at random. */

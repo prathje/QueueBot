@@ -9,6 +9,13 @@ const RATING_DEFAULT = rating();
 // Order in which match results are replayed: chronological, with the document
 // id (creation order) as a stable tie-break for equal completion timestamps.
 const REPLAY_ORDER = { completedAt: 1, _id: 1 } as const;
+
+/**
+ * Filter for the results that count for ratings, win counts and the tier list: everything but the games of an
+ * unrated tournament, which are stored with `rated: false`. A result without the field (every queue result, every
+ * result stored before the field existed) is rated.
+ */
+const RATED_ONLY = { rated: { $ne: false } } as const;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 // Display-only transform. Storage and matchmaking use raw OpenSkill values;
@@ -208,6 +215,10 @@ export class RatingService {
 
   /** processMatchResult without the lock, for callers that already hold it. */
   private async processMatchResultUnlocked(matchResult: IMatchResult): Promise<void> {
+    if (matchResult.rated === false) {
+      console.log(`Match ${matchResult.matchId} is unrated: no rating change in gamemode ${this.gamemodeId}`);
+      return;
+    }
     if (await Rating.exists({ matchId: matchResult.matchId })) {
       console.warn(
         `Ratings for match ${matchResult.matchId} in gamemode ${this.gamemodeId} already exist, skipping duplicate processing`,
@@ -373,7 +384,9 @@ export class RatingService {
   async getTierlistEntries(): Promise<
     Array<{ player: string; ordinal: number; sigma: number; matches: number; wins: number }>
   > {
-    const matches = await MatchResult.find({ gamemodeId: this.gamemodeId }).sort(REPLAY_ORDER).lean();
+    const matches = await MatchResult.find({ gamemodeId: this.gamemodeId, ...RATED_ONLY })
+      .sort(REPLAY_ORDER)
+      .lean();
     if (matches.length === 0) return [];
 
     const ratings = new Map<string, RatingValue>();
@@ -427,7 +440,7 @@ export class RatingService {
    * Pass a set of player IDs to scope the query (e.g. just the leaderboard).
    */
   async getPlayerWinCounts(playerIds?: string[]): Promise<Map<string, number>> {
-    const matchStage: Record<string, unknown> = { gamemodeId: this.gamemodeId };
+    const matchStage: Record<string, unknown> = { gamemodeId: this.gamemodeId, ...RATED_ONLY };
     if (playerIds && playerIds.length > 0) {
       matchStage.players = { $in: playerIds };
     }
@@ -622,7 +635,9 @@ export class RatingService {
   private async recomputeRatingsUnlocked(): Promise<void> {
     // Chronological order; `_id` (creation order) settles equal timestamps so
     // the replay is deterministic and matches the order live processing used.
-    const results: IMatchResult[] = await MatchResult.find({ gamemodeId: this.gamemodeId }).sort(REPLAY_ORDER).lean();
+    const results: IMatchResult[] = await MatchResult.find({ gamemodeId: this.gamemodeId, ...RATED_ONLY })
+      .sort(REPLAY_ORDER)
+      .lean();
 
     console.log(`Found ${results.length} historical match results to reprocess for gamemode ${this.gamemodeId}`);
 

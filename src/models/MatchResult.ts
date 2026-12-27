@@ -24,6 +24,8 @@ const MatchResultSchema = new Schema<IMatchResultDocument>({
   tournamentId: { type: String, required: false },
   encounterId: { type: String, required: false },
   gameNumber: { type: Number, required: false, min: 1 },
+  // Only ever stored as `false` (a game of an unrated tournament): absent means rated, which is every queue result.
+  rated: { type: Boolean, required: false },
   // Audit trail of corrections to this result. Schema only so far, nothing writes it yet.
   edits: {
     type: [
