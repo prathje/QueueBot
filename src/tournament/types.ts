@@ -197,6 +197,10 @@ export interface GameResult {
   reportedAt: Timestamp;
   /** Id of the gameOverridden event the current result comes from, if it was corrected. */
   overriddenBy?: EventId;
+  /** Who entered the score, when a player did. The council's own word has none. */
+  scoreBy?: { playerId: PlayerId; side: Side };
+  /** The teams entered different scores: there is none unless the council sets it. */
+  scoreDisputed?: true;
 }
 
 export interface GameState {
@@ -381,6 +385,12 @@ export type EventBody =
       score?: GameScore;
       reason?: string;
     }
+  /**
+   * A player entered the score of a game whose winner is known (the actor; `side` is their team). null: another one
+   * than the other team did, so there is none. Not a decision of the council, and nothing it takes back by an undo:
+   * it sets or removes the score with gameOverridden.
+   */
+  | { type: 'scoreEntered'; encounterId: EncounterId; gameNumber: number; side: Side; score: GameScore | null }
   | { type: 'encounterForfeited'; encounterId: EncounterId; by: Side | 'both'; reason?: string }
   /** `shortOf`: only because this player left the team. It means nothing should it turn out that they were not in it. */
   | { type: 'teamWithdrawn'; teamId: TeamId; shortOf?: PlayerId; reason?: string }
@@ -454,6 +464,7 @@ export type ErrorCode =
   | 'winnerRequired'
   | 'drawNotAllowed'
   | 'scoreContradictsWinner'
+  | 'scoreSettled'
   | 'alreadyWithdrawn'
   | 'notWithdrawn'
   | 'notInSchedule'

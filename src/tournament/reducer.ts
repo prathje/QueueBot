@@ -369,6 +369,17 @@ function reduce(draft: Draft, event: TournamentEvent, replaying?: Replaying): To
       return null;
     }
 
+    case 'scoreEntered': {
+      const game = draft.encounters[event.encounterId]?.games[event.gameNumber - 1];
+      // It belongs to a result: when that is taken back, or the council decides it otherwise, it is gone with it.
+      if (!game?.result || game.result.overriddenBy || game.result.scoreDisputed) return null;
+      const { score: _score, scoreBy: _by, ...result } = game.result;
+      game.result = event.score
+        ? { ...result, score: { ...event.score }, scoreBy: { playerId: event.actor, side: event.side } }
+        : { ...result, scoreDisputed: true };
+      return null;
+    }
+
     case 'encounterForfeited': {
       const encounter = draft.encounters[event.encounterId];
       if (!encounter) return fail('unknownEncounter', `unknown encounter ${event.encounterId}`);

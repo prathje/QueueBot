@@ -6,6 +6,7 @@
 import { ScriptedPlayer, World } from '../emulator';
 import { banUntilDecided, mapSelectionGamemodes, MESSAGE_UPDATE_MS } from './helpers';
 import {
+  RESULT_STAYS_MS,
   activeTournament,
   checkIn,
   CLOSE_MS,
@@ -248,7 +249,7 @@ describe.each([
     const encounter = coreState(activeTournament(world)).encounters[final!.encounterId];
     expect(encounter.games.map((game) => [game.matchId, game.result?.winner])).toEqual([[final!.id, 'B']]);
     await playMatch(world, again, 'blue');
-    await world.advance(CLOSE_MS + TICK_MS);
+    await world.advance(RESULT_STAYS_MS + TICK_MS);
     const done = lastTournament(world);
     expect(done.record.status).toBe('completed');
     expect(coreState(done).encounters[final!.encounterId].games.map((game) => game.result?.winner)).toEqual(['B', 'B']);

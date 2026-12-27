@@ -2,7 +2,14 @@
  * What the tournament layer says in Discord: the status message of a tournament, the announcements, the answers
  * to clicks and the DMs. Pure: everything is a function of the stored tournament and a time.
  */
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, StringSelectMenuBuilder } from 'discord.js';
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  EmbedBuilder,
+  embedLength,
+  StringSelectMenuBuilder,
+} from 'discord.js';
 import { encounterOutcome } from '../encounter';
 import { formatDuration, formatFinal, formatLayoutPreview, formatRounds, formatStandings, inlineName } from '../format';
 import { planLayout } from '../planning';
@@ -18,7 +25,14 @@ import {
 import { getSchedule } from '../schedule';
 import { resolveSettings } from '../settings';
 import type { TournamentRecord } from '../storage/types';
-import type { SettingsLevels, SettingsOverrides, TournamentSettings, TournamentState } from '../types';
+import type {
+  EncounterState,
+  SettingsLevels,
+  SettingsOverrides,
+  Side,
+  TournamentSettings,
+  TournamentState,
+} from '../types';
 import { publicLines } from './council_render';
 import { CapacityRules, Enrolment, MAX_SIGN_UPS, RosterView, viewRoster } from './enrolment';
 import { BUTTON_PREFIX, buttonId } from './ids';
@@ -33,6 +47,9 @@ export { BUTTON_PREFIX, buttonId };
 
 /** Discord: at most 1024 characters per embed field. The lists stay well below, the rest is "+N more". */
 const LIST_BUDGET = 900;
+/** Discord: at most 6000 characters and 25 fields in one embed; the other fields need some of both. */
+const EMBED_BUDGET = 5700;
+const MAX_ENCOUNTER_FIELDS = 14;
 
 export const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
 const mention = (playerId: string): string => `<@${playerId}>`;
@@ -244,13 +261,77 @@ export function renderOverview(state: TournamentState, now: number, withImages =
   blocks.push(codeBlock(standings[0]));
   if (state.final) blocks.push(codeBlock(formatFinal(state, { maxLength: 700 })[0]));
   const rounds = formatRounds(state, { maxLength: 1200 });
-  // The newest rounds matter most: when they do not all fit, the last chunk is shown.
-  if (state.rounds.length > 0) blocks.push(codeBlock(rounds[rounds.length - 1]));
+  // When they do not all fit, the message lists them in fields of its own, see encounterFields.
+  if (state.rounds.length > 0 && rounds.length === 1) blocks.push(codeBlock(rounds[0]));
 
   let text = [...lines, ...blocks].join('\n');
   if (text.length > DESCRIPTION_BUDGET) text = [...lines, blocks[0], blocks[blocks.length - 1]].join('\n');
   if (text.length > DESCRIPTION_BUDGET) text = [...lines, blocks[0]].join('\n').slice(0, DESCRIPTION_BUDGET);
   return { text };
+}
+
+/** One encounter with how it stands, and the scores of its games when there are any. */
+function encounterText(state: TournamentState, encounter: EncounterState): string {
+  const outcome = encounterOutcome(encounter);
+  const name = (side: Side): string => {
+    const id = side === 'A' ? encounter.teamA : encounter.teamB;
+    const text = inlineName(state.teams.find((team) => team.id === id)?.name ?? '?', 40);
+    return outcome.decided && outcome.winner === side ? `**${text}**` : text;
+  };
+  if (encounter.teamB === null) return `${name('A')} has a bye`;
+  const by = encounter.forfeit?.by;
+  if (outcome.by === 'forfeit' && by) {
+    return `${name('A')} – ${name('B')}: ${by === 'both' ? 'both forfeit' : `${name(by)} forfeits`}`;
+  }
+  const half = outcome.gamesDrawn / 2;
+  const standing =
+    outcome.reportedGames > 0
+      ? `${outcome.gamesA + half}:${outcome.gamesB + half}`
+      : encounter.games.length > 0
+        ? 'v'
+        : '–';
+  const scores = encounter.games.flatMap(({ result }) =>
+    result?.score ? [`${result.score.a}:${result.score.b}`] : [],
+  );
+  const notes = [
+    ...scores,
+    ...(outcome.decided ? [] : [encounter.games.length > outcome.reportedGames ? 'running' : 'to be played']),
+  ];
+  return `${name('A')} ${standing} ${name('B')}${notes.length > 0 ? ` (${notes.join(', ')})` : ''}`;
+}
+
+/**
+ * Every encounter so far with its result, newest round first, in fields of at most `budget` characters together: what
+ * does not fit any more is named.
+ */
+export function encounterFields(state: TournamentState, budget: number): Array<{ name: string; value: string }> {
+  const stages = [
+    ...(state.final ? [{ name: 'Final', ids: [state.final.encounterId] }] : []),
+    ...[...state.rounds].reverse().map((round) => ({ name: `Round ${round.number}`, ids: round.encounterIds })),
+  ];
+  const fields: Array<{ name: string; value: string }> = [];
+  let left = budget;
+  for (const [index, { name, ids }] of stages.entries()) {
+    const values: string[] = [];
+    for (const id of ids) {
+      const line = encounterText(state, state.encounters[id]);
+      const last = values.length - 1;
+      if (last >= 0 && values[last].length + line.length < LIST_BUDGET) values[last] += `\n${line}`;
+      else values.push(line);
+    }
+    const size = values.reduce((sum, value) => sum + value.length + name.length + 5, 0);
+    if (size > left || fields.length + values.length > MAX_ENCOUNTER_FIELDS) {
+      const rest = stages.slice(index).map((stage) => stage.name.toLowerCase());
+      fields.push({
+        name: 'Earlier results',
+        value: `No room here for ${rest.reverse().join(', ')}.`.slice(0, LIST_BUDGET),
+      });
+      break;
+    }
+    left -= size;
+    values.forEach((value, part) => fields.push({ name: part === 0 ? name : `${name} (${part + 1})`, value }));
+  }
+  return fields;
 }
 
 /** "1. Vex & Lune (@a @b)" for every team, best first: the final ranking, or the standings while it is not final. */
@@ -504,6 +585,11 @@ function renderRunStatus(
     embed.setFooter({ text: 'My match: what you have to do now. Withdraw: leave the tournament for good.' });
   }
 
+  if (withImages || formatRounds(state, { maxLength: 1200 }).length > 1) {
+    const used = embedLength(embed.toJSON());
+    embed.addFields(encounterFields(state, EMBED_BUDGET - used));
+  }
+
   if (meta.phase !== 'running') return { embeds: [embed], components: [] };
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder().setCustomId(buttonId(record.id, 'mymatch')).setLabel('My match').setStyle(ButtonStyle.Primary),
@@ -731,7 +817,7 @@ export function decidedLines(meta: ServiceMeta): string[] {
 export function completedAnnouncement(record: TournamentRecord, state: TournamentState, corrected = false): string {
   const ranking = rankingLines(state);
   const head = corrected
-    ? `🏁 **Corrected ranking of ${inlineName(record.name, 100)}** (changed by the council):`
+    ? `🏁 **Corrected ranking of ${inlineName(record.name, 100)}** (${state.events.at(-1)?.type === 'scoreEntered' ? 'a score was entered' : 'changed by the council'}):`
     : `🏁 **${inlineName(record.name, 100)} is over.**`;
   if (ranking.length === 0) return `${head}\nThere is no ranking.`;
   const shown = ranking.slice(0, 16);

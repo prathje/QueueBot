@@ -183,6 +183,8 @@ export const START_NOW_MINUTES = 5;
 export const TOURNAMENT_READY_MS = 5 * MINUTE;
 /** A match is closed (channels deleted, players free) this long after its result. */
 export const CLOSE_MS = 10 * 1000;
+/** So long its channels stay for the players to enter the score, unless one of them has to play again. */
+export const RESULT_STAYS_MS = 2 * MINUTE;
 
 /** The core's state of a stored tournament, replayed from its event log. */
 export function coreState(stored: StoredTournament): TournamentState {

@@ -35,6 +35,7 @@ import type {
   CommandContext,
   EncounterState,
   EventType,
+  GameResult,
   SettingsPatch,
   SettingsScope,
   SettingsTarget,
@@ -244,9 +245,16 @@ const plainTeam = (ctx: FlowContext, teamId: string | null): string =>
 /** What the result of an encounter hangs on: changes when a game is reported or corrected, or a forfeit comes or goes. */
 const encounterPrint = (encounter: EncounterState): string =>
   JSON.stringify([
-    encounter.games.map((game) => game.result && [game.result.winner, game.result.overriddenBy]),
+    encounter.games.map(
+      (game) =>
+        game.result && [game.result.winner, game.result.overriddenBy, game.result.score, game.result.scoreDisputed],
+    ),
     encounter.forfeit?.eventId,
   ]);
+
+/** "10:7", or why there is none. */
+const scoreText = ({ score, scoreDisputed }: GameResult): string =>
+  score ? `${score.a}:${score.b}` : scoreDisputed ? 'none: the teams entered different ones' : 'none';
 
 function encounterStatus(ctx: FlowContext, encounter: EncounterState): string {
   if (encounter.forfeit) {
@@ -266,7 +274,7 @@ function gamesScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const { state } = ctx;
   if (!ctx.meta.run) return text('The tournament has not started: there are no matches yet.');
   if (state.cancelled) return text('The tournament is cancelled. Undo the cancellation first.');
-  const [encounterId, action] = path;
+  const [encounterId, action, typed] = path;
   const encounters = allEncounters(state).filter((encounter) => encounter.teamB !== null);
   if (encounterId === undefined) {
     const open = encounters.filter((encounter) => !encounterOutcome(encounter).decided);
@@ -316,6 +324,14 @@ function gamesScreen(ctx: FlowContext, path: readonly string[]): Screen {
           label: `Change the result of ${gameLabel(state, encounter.id, game.number)}: ${plainTeam(ctx, teamId)} wins`,
         });
       }
+    }
+    for (const game of encounter.games) {
+      if (!game.result) continue;
+      options.push({
+        value: `score:${game.number}`,
+        label: `Set the score of ${gameLabel(state, encounter.id, game.number)}`,
+        description: scoreText(game.result),
+      });
     }
     if (live) {
       options.push({
@@ -382,6 +398,9 @@ function gamesScreen(ctx: FlowContext, path: readonly string[]): Screen {
             ? 'The stored result is corrected and all ratings are computed again.'
             : 'No rated match was played for this game: the ratings stay.'
           : 'The tournament is unrated: no ratings change.',
+        ...(game.result.score
+          ? [`The score ${scoreText(game.result)} is removed; you can set another one after this.`]
+          : []),
         'Rounds that are paired already stay as they are; later ones follow the new standings.',
       ],
       undo: 'Undo restores the old result, the standings and (if rated) the ratings. Pairings made in between stand.',
@@ -390,6 +409,45 @@ function gamesScreen(ctx: FlowContext, path: readonly string[]): Screen {
       run: run((batch, as, reason) =>
         batch.run((current) =>
           overrideGame(current, { encounterId, gameNumber: game.number, winner: second, reason }, as),
+        ),
+      ),
+    });
+  }
+  if (what === 'score') {
+    const game = encounter.games[Number(first) - 1];
+    if (!game?.result) return text(STALE);
+    const { result } = game;
+    const label = gameLabel(state, encounter.id, game.number);
+    const heading = `**Score of ${label}**: ${teamLabel(state, red)} (Red) : ${teamLabel(state, blue)} (Blue), now ${scoreText(result)}`;
+    if (typed === undefined) {
+      return {
+        kind: 'input',
+        text: `${heading}. Red first, e.g. \`10:7\`. Nothing at all removes the score.`,
+        label: 'Red:Blue, empty: no score',
+        button: 'Enter the score…',
+        max: 15,
+        hint: 'empty: no score',
+      };
+    }
+    const parsed = /^\s*(\d{1,7})\s*[:\-]\s*(\d{1,7})\s*$/.exec(typed);
+    if (!parsed && typed.trim() !== '') return text('A score looks like `10:7`, Red first.');
+    const score = parsed ? { a: Number(parsed[1]), b: Number(parsed[2]) } : undefined;
+    return logProposal(ctx, {
+      title: score ? `Set the score of ${label} to **${score.a}:${score.b}**` : `Remove the score of ${label}`,
+      lines: [
+        `${teamLabel(state, red)} (Red) : ${teamLabel(state, blue)} (Blue), now ${scoreText(result)}. Who won stays, and so do the ratings.`,
+        'It counts for the order of teams that are equal otherwise. Rounds that are paired already stay as they are.',
+      ],
+      undo: 'Undo restores the score that was there before.',
+      fingerprint: `score:${encounter.id}:${print}`,
+      lead: ['gameOverridden'],
+      run: run((batch, as, reason) =>
+        batch.run((current) =>
+          overrideGame(
+            current,
+            { encounterId, gameNumber: game.number, winner: result.winner, ...(score ? { score } : {}), reason },
+            as,
+          ),
         ),
       ),
     });
@@ -1058,6 +1116,7 @@ const SETTING_FIELDS: readonly SettingField[] = [
   { key: 'onReadyTimeout', extra: true, choices: ['forfeit', 'council'].map((value) => ({ value, patch: value })) },
   { key: 'shortTeamWaitMinutes', extra: true, range: [0, 60], baseOnly: true },
   { key: 'maxMissedReadyUps', extra: true, range: [1, 9], baseOnly: true },
+  { key: 'scoreEntryMinutes', extra: true, range: [0, 10] },
   { key: 'voteGraceMinutes', extra: true, range: [0, 120] },
   { key: 'maxParallelEncounters', range: [1, 50], optional: true, baseOnly: true },
   { key: 'maxDurationMinutes', range: [10, 1440], baseOnly: true },

@@ -11,6 +11,7 @@ import {
   MINUTE,
   playMatch,
   playToEnd,
+  RESULT_STAYS_MS,
   lastTournament,
   runTournament,
   TICK_MS,
@@ -66,7 +67,7 @@ describe('players are moved', () => {
     expect([spectator, judge].map(whereIs)).toEqual([lounge().id, lounge().id]);
 
     for (const match of liveMatches(world)) await playMatch(world, match, 'red');
-    await world.advance(CLOSE_MS);
+    await world.advance(RESULT_STAYS_MS);
     for (const player of players.slice(0, 3)) expect(whereIs(player)).toBe(lounge().id);
     expect(whereIs(players[3])).toBe(other.id);
     expect(moves('deletion')).toEqual([]);
@@ -91,7 +92,7 @@ describe('players are moved', () => {
     expect(teamVoice(second, players[0])).toBe(channel);
     expect(moves('bot')).toHaveLength(1);
     await playMatch(world, second, 'red');
-    await world.advance(CLOSE_MS);
+    await world.advance(RESULT_STAYS_MS);
     expect(whereIs(players[0])).toBe(lounge().id);
     expect(moves('deletion')).toEqual([]);
   });
@@ -204,7 +205,7 @@ describe('attacks', () => {
     world.discord.setOverwriteManually(lounge(), players[0].user, { deny: PermissionFlagsBits.Connect });
     await players[0].joinVoice(channelById(teamVoice(match, players[0])));
     await playMatch(world, match, 'red');
-    await world.advance(CLOSE_MS);
+    await world.advance(RESULT_STAYS_MS);
     expect(whereIs(players[0])).toBeNull();
     expect(moves('bot', players[0])).toEqual([]);
   });
@@ -223,7 +224,7 @@ describe('attacks', () => {
     const channel = teamVoice(match, players[0]);
     await players[0].joinVoice(channelById(channel));
     await playMatch(world, match, 'red');
-    await world.advance(CLOSE_MS);
+    await world.advance(RESULT_STAYS_MS);
     expect(channelById(channel)).toBeUndefined();
     await playToEnd(world);
     await world.advance(MINUTE);

@@ -36,6 +36,7 @@ import {
 } from './helpers';
 import { fillOpenPlace } from './council_helpers';
 import {
+  RESULT_STAYS_MS,
   activeTournament,
   checkIn,
   CLOSE_MS,
@@ -476,7 +477,7 @@ describe('getting a result counted twice', () => {
 
     expectRefusal(await forge(match.red[0], vote), VOTING_OVER);
     expectRefusal(await forge(match.blue[0], `vote_team2_${match.id}`), VOTING_OVER);
-    await world.advance(CLOSE_MS + TICK_MS);
+    await world.advance(RESULT_STAYS_MS + TICK_MS);
     await deadClick(match.red[0], vote);
 
     expectCountedOnce(match);

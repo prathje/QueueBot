@@ -108,6 +108,8 @@ export interface LogDecision {
   change(state: TournamentState): TournamentEvent[];
   by: string;
   reason?: string;
+  /** Only a detail of a result: while it leaves the final ranking as it is, a tournament that is over stays over. */
+  detail?: boolean;
 }
 
 export interface MetaDecision {
@@ -290,7 +292,7 @@ export class CouncilDesk {
         .setTitle(title.slice(0, 45))
         .addComponents(...fields.map((input) => new ActionRowBuilder<TextInputBuilder>().addComponents(input)));
     if (step === 'value' && screen?.kind === 'input') {
-      const input = field('value', screen.label, screen.max, screen.hint !== 'empty: no limit');
+      const input = field('value', screen.label, screen.max, !screen.hint?.startsWith('empty:'));
       if (screen.hint) input.setPlaceholder(screen.hint.slice(0, 100));
       return modal('New value', input);
     }

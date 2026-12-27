@@ -156,6 +156,7 @@ export class TournamentBridge implements TournamentPorts {
         options: {
           readyTimeoutMs: spec.readyTimeoutMs,
           voteTimeoutMs: spec.voteTimeoutMs,
+          resultStaysMs: spec.resultStaysMs,
           onReadyTimeout: spec.onReadyTimeout,
           // A game without a result is never cancelled by the clock: the council decides.
           onVoteTimeout: 'wait',

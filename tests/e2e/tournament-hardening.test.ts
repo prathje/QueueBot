@@ -8,6 +8,7 @@ import type { ServiceMeta } from '../../src/tournament/service/meta';
 import { discordError, EmulatedMessage, InteractionResult, ScriptedPlayer, World } from '../emulator';
 import { MESSAGE_UPDATE_MS } from './helpers';
 import {
+  RESULT_STAYS_MS,
   activeTournament,
   checkIn,
   CLOSE_MS,
@@ -272,7 +273,7 @@ describe('the last state is on the message before a tournament is closed (A3)', 
     await playAll();
     expect(lastTournament(world).record.status).toBe('active');
     allow();
-    await world.advance(TICK_MS);
+    await world.advance(RESULT_STAYS_MS);
     expect(lastTournament(world).record.status).toBe('completed');
     expect(message.embed?.description).toContain('Completed');
     expect(message.buttons).toEqual([]);
@@ -584,7 +585,7 @@ it('a tournament that was played to the end is not "cancelled" by a late /tourna
     '**Test Cup** is over already: it was played to the end and cannot be cancelled.',
   );
   allow();
-  await world.advance(TICK_MS);
+  await world.advance(RESULT_STAYS_MS);
   expect(lastTournament(world).record.status).toBe('completed');
 });
 

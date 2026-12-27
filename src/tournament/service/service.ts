@@ -37,7 +37,7 @@ import { getFinalRanking, getPhase, isShort } from '../queries';
 import { applyEvents, replay } from '../reducer';
 import { resolveSettings, validateSettingsPatch } from '../settings';
 import type { TournamentKind, TournamentRecord, TournamentStore } from '../storage/types';
-import type { SettingsPatch, TournamentConfig, TournamentEvent, TournamentState } from '../types';
+import type { GameResult, SettingsPatch, TournamentConfig, TournamentEvent, TournamentState } from '../types';
 import {
   createMatchCategory,
   ensurePermanentChannel,
@@ -114,6 +114,7 @@ import {
   capacityRulesOf,
   checkinAnnouncement,
   completedAnnouncement,
+  rankingLines,
   createdAnnouncement,
   nextActionText,
   plural,
@@ -131,6 +132,7 @@ import {
 import { countElection, electionOf } from './election';
 import { Eligibility, minimumOf } from './eligibility';
 import { RuleDesk } from './rule_desk';
+import { ScorableGame, SCORE_TEXT, scoreEntry, scoreForm, sideOf, typedScore } from './scores';
 import { chosenMaps, mapVoteOf } from './map_vote';
 import { customIdsOf, OwnPosts } from './own_posts';
 import { ElectionView, electionViewOf, seatsOf, withElection } from './seat_record';
@@ -238,7 +240,7 @@ export interface ButtonAction {
   /** The answer is a panel of whoever clicked: a click on a message only they see edits it instead of adding one. */
   ownPanel?: boolean;
   /** A button that opens a form first, see formFor. */
-  form?(tournamentId: string, arg: string | undefined): ModalBuilder;
+  form?(tournamentId: string, arg: string | undefined, userId: string): ModalBuilder | null;
 }
 
 /** A row of a message only its reader sees. */
@@ -543,6 +545,16 @@ export class TournamentService {
     });
     this.actions.set('pm', { ...poll, run: (context) => this.weekly.handleVote(context, null) });
     this.actions.set('px', { ...poll, run: (context) => this.weekly.handleVote(context, []) });
+    this.actions.set('sc', {
+      whenOver: true,
+      form: (tournamentId, matchId, userId) => {
+        const game = this.runner.scorableGame(tournamentId, matchId);
+        return game && sideOf(game, null, userId) ? scoreForm(game) : null;
+      },
+      run: async ({ tournamentId, arg }) =>
+        this.runner.scorableGame(tournamentId, arg) ? SCORE_TEXT.notYours : SCORE_TEXT.gone,
+    });
+    this.actions.set('sf', { whenOver: true, anyComponent: true, run: (context) => this.handleScore(context) });
     this.actions.set('pc', {
       ...poll,
       anyComponent: true,
@@ -870,7 +882,7 @@ export class TournamentService {
     const known = this.actions.get(action);
     if (!known?.form) return null;
     if (known.councilOnly && !isCouncilMember(this.councilChannel(), memberOf(this.guild, interaction))) return null;
-    return known.form(tournamentId, arg);
+    return known.form(tournamentId, arg, interaction.user.id);
   }
 
   /** Whether the answer to this action replaces the message it came from, if only the clicking user sees that. */
@@ -911,6 +923,55 @@ export class TournamentService {
   /** Somebody joined a voice channel: from the lounge they are moved to their match, if one is running. */
   joinedVoice(userId: string, channelId: string): void {
     if (!this.stopped && channelId === this.permanent?.lounge.id) this.runner.joinedLounge(userId);
+  }
+
+  /** A player sent the form with the score of their game. */
+  private async handleScore({ interaction, tournamentId, arg }: ButtonContext): Promise<string> {
+    if (!interaction.isModalSubmit()) return TEXT.unknownAction;
+    const by = interaction.user.id;
+    const known = this.runner.scorableGame(tournamentId, arg);
+    if (!known) return SCORE_TEXT.gone;
+    // Who has no business here does not get to the lock.
+    if (!sideOf(known, null, by)) return SCORE_TEXT.notYours;
+    const score = typedScore(interaction.fields.getTextInputValue('a'), interaction.fields.getTextInputValue('b'));
+    if (!score) return SCORE_TEXT.malformed;
+    let done: { game: ScorableGame; before: GameResult | undefined; disputed: boolean } | null = null;
+    try {
+      await this.decideInLog({
+        tournamentId,
+        by,
+        detail: true,
+        change: (state) => {
+          const game = this.runner.scorableGame(tournamentId, arg);
+          if (!game) throw new RefusedError(SCORE_TEXT.gone);
+          const entry = scoreEntry(state, game, by, score, this.clock.now());
+          if (typeof entry === 'string') throw new RefusedError(entry);
+          if (entry.events.length === 0) throw new RefusedError(SCORE_TEXT.agreed);
+          const [event] = entry.events;
+          done = {
+            game,
+            before: state.encounters[game.encounterId].games[game.gameNumber - 1].result,
+            disputed: event.type === 'scoreEntered' && event.score === null,
+          };
+          return entry.events;
+        },
+      });
+    } catch (error) {
+      if (error instanceof RefusedError) return error.message;
+      throw error;
+    }
+    if (!done) return TEXT.failed;
+    const { game, before, disputed } = done as { game: ScorableGame; before?: GameResult; disputed: boolean };
+    if (!disputed) {
+      this.runner.sayAboutScore(game, SCORE_TEXT.entered(game, score, by));
+      return SCORE_TEXT.stored;
+    }
+    this.runner.sayAboutScore(game, SCORE_TEXT.disputed);
+    if (before?.score) {
+      const text = SCORE_TEXT.council(game, before.score, before.scoreBy?.playerId ?? '?', score, by);
+      this.lock.detached(() => void this.desk.tell(tournamentId, text));
+    }
+    return SCORE_TEXT.storedNone;
   }
 
   private async handleSignUp(context: ButtonContext, type: 'enrol' | 'withdraw'): Promise<string> {
@@ -3145,14 +3206,20 @@ export class TournamentService {
         loaded.record.status !== 'active' || snapshot.meta.phase === 'cancelled' || snapshot.meta.phase === 'completed';
       let cache = { status: loaded.record.status, phase: loaded.record.phase };
       let reopened = false;
+      let detail = false;
       if (isOver) {
         if (snapshot.meta.phase === 'cancelled' && !wasCancelled) {
           throw new RefusedError('The tournament is being cancelled right now.');
         }
         const preview = applyEvents(before, decision.change(before));
         if (!preview.ok) throw new RefusedError(`That is not possible: ${preview.error.message}.`);
+        detail =
+          decision.detail === true &&
+          loaded.record.status === 'active' &&
+          snapshot.meta.phase === 'completed' &&
+          rankingLines(preview.state).join() === rankingLines(before).join();
         // What is undone in a cancelled tournament only changes its log.
-        if (!preview.state.cancelled) {
+        if (!preview.state.cancelled && !detail) {
           const other = await this.store.findActiveByGamemode(this.gamemode.id);
           if (!other || other.id === id) reopened = true;
           else if (wasCancelled || getPhase(preview.state) !== 'completed') {
@@ -3165,7 +3232,7 @@ export class TournamentService {
       }
       // With this phase the log says by itself that the meta has yet to follow, see finishReopening.
       if (reopened) cache = { status: 'active', phase: REOPENED };
-      else if (isOver) await this.noteFollowUp(id, before.events.length);
+      else if (isOver && !detail) await this.noteFollowUp(id, before.events.length);
 
       let attempted: TournamentEvent[] = [];
       let state: TournamentState;
@@ -3188,6 +3255,14 @@ export class TournamentService {
       console.log(
         `Tournament ${id}: council decision by ${decision.by}: ${attempted.map((event) => `${event.id} ${event.type}`).join(', ')}`,
       );
+
+      if (detail) {
+        // The message is finished once more, with the new state.
+        this.finalImages = null;
+        this.attempts.delete(`final:${id}`);
+        await this.runTick();
+        return;
+      }
 
       // The decision stands. What follows is repeated by the tick should it fail.
       try {

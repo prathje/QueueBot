@@ -32,6 +32,8 @@ export interface RunSettings {
   maxMissedReadyUps: number;
   /** The encounter of a team with an open place waits this long for the council, see short_teams.ts. */
   shortTeamWaitMinutes: number;
+  /** The players can enter the score of a game for this long after its result, while its channel is there. 0: not at all. */
+  scoreEntryMinutes: number;
   /** The start is postponed when the players had less than this many minutes of check-in (the bot was down). */
   minCheckinMinutes: number;
   /** Players can form teams before the start; off: everybody is drafted. */
@@ -55,6 +57,7 @@ export const DEFAULT_RUN_SETTINGS: Readonly<RunSettings> = Object.freeze({
   suspiciousGameMinutes: 3,
   maxMissedReadyUps: 2,
   shortTeamWaitMinutes: 5,
+  scoreEntryMinutes: 2,
   minCheckinMinutes: 10,
   premadeTeams: true,
   mapVoting: true,
@@ -72,7 +75,12 @@ export const MAX_COUNCIL_MIN_VOTES = 50;
 /** The most minutes a setting can ask for: a day. */
 const MAX_MINUTES = 24 * 60;
 
-type MinuteSetting = 'voteGraceMinutes' | 'suspiciousGameMinutes' | 'minCheckinMinutes' | 'shortTeamWaitMinutes';
+type MinuteSetting =
+  | 'voteGraceMinutes'
+  | 'suspiciousGameMinutes'
+  | 'minCheckinMinutes'
+  | 'shortTeamWaitMinutes'
+  | 'scoreEntryMinutes';
 
 /** The run settings out of `settings.extra`; anything missing or unusable is the default. */
 export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunSettings {
@@ -104,6 +112,7 @@ export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunS
         ? missed
         : DEFAULT_RUN_SETTINGS.maxMissedReadyUps,
     shortTeamWaitMinutes: minutes('shortTeamWaitMinutes'),
+    scoreEntryMinutes: minutes('scoreEntryMinutes'),
     minCheckinMinutes: minutes('minCheckinMinutes'),
     premadeTeams: flag('premadeTeams'),
     mapVoting: flag('mapVoting'),

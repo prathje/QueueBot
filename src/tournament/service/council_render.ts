@@ -10,7 +10,7 @@ import { getFinalRanking, getPhase, getStandings, getWarnings, isShort, totalRou
 import { isRevertible } from '../reducer';
 import { getSchedule } from '../schedule';
 import type { TournamentRecord } from '../storage/types';
-import type { SettingsPatch, SettingsTarget, TournamentEvent, TournamentState } from '../types';
+import type { GameWinner, SettingsPatch, SettingsTarget, TournamentEvent, TournamentState } from '../types';
 import { describeEffect } from './effects';
 import type { CouncilAction, ServiceMeta } from './meta';
 import { buttonId } from './ids';
@@ -51,6 +51,7 @@ const SETTING_NAMES: Record<string, string> = {
   onReadyTimeout: 'when a team is not ready',
   shortTeamWaitMinutes: 'wait for a team that is short of a player',
   maxMissedReadyUps: 'missed ready-ups until a team is out',
+  scoreEntryMinutes: 'time to enter a score after a game',
   voteGraceMinutes: 'grace after the time limit',
   maxParallelEncounters: 'matches at the same time',
   maxDurationMinutes: 'time cap',
@@ -95,6 +96,21 @@ export function patchText(patch: SettingsPatch): string {
     .join(', ');
 }
 
+/** Who had won a game right before the council changed it, by what still stands. */
+function winnerBefore(
+  state: TournamentState,
+  { id, encounterId, gameNumber }: Extract<TournamentEvent, { type: 'gameOverridden' }>,
+): GameWinner | undefined {
+  let winner: GameWinner | undefined;
+  for (const event of state.events) {
+    if (event.id === id) break;
+    if (event.type !== 'gameReported' && event.type !== 'gameOverridden') continue;
+    if (event.encounterId !== encounterId || event.gameNumber !== gameNumber) continue;
+    if (!state.reverted.includes(event.id)) winner = event.winner;
+  }
+  return winner;
+}
+
 /** One event as something that somebody did ("withdrew team X"). */
 export function describeEvent(state: TournamentState, event: TournamentEvent): string {
   switch (event.type) {
@@ -104,11 +120,16 @@ export function describeEvent(state: TournamentState, event: TournamentEvent): s
       const encounter = state.encounters[event.encounterId];
       const label = gameLabel(state, event.encounterId, event.gameNumber);
       if (event.type === 'gameStarted' || !encounter) return `started ${label}`;
+      const score = event.score ? ` ${event.score.a}:${event.score.b}` : '';
+      if (event.type === 'gameOverridden' && winnerBefore(state, event) === event.winner) {
+        const what = score ? `set the score of ${label} to **${score.trim()}**` : `removed the score of ${label}`;
+        return `${what} (${versus(state, encounter.id)})`;
+      }
       const verb = event.type === 'gameOverridden' ? 'changed the result' : 'set the result';
-      if (event.winner === 'draw') return `${verb} of ${label} to a draw (${versus(state, encounter.id)})`;
+      if (event.winner === 'draw') return `${verb} of ${label} to a draw${score} (${versus(state, encounter.id)})`;
       const [won, lost] =
         event.winner === 'A' ? [encounter.teamA, encounter.teamB] : [encounter.teamB, encounter.teamA];
-      return `${verb} of ${label}: **${teamLabel(state, won)}** wins against **${teamLabel(state, lost)}**`;
+      return `${verb} of ${label}: **${teamLabel(state, won)}** wins against **${teamLabel(state, lost)}**${score ? ` (Red:Blue${score})` : ''}`;
     }
     case 'encounterForfeited': {
       const encounter = state.encounters[event.encounterId];
@@ -424,8 +445,12 @@ function publicText(state: TournamentState, event: TournamentEvent): string | nu
   switch (event.type) {
     case 'gameReported':
       return `Result of ${gameLabel(state, event.encounterId, event.gameNumber)} set by the council`;
-    case 'gameOverridden':
-      return `Result of ${gameLabel(state, event.encounterId, event.gameNumber)} changed by the council`;
+    case 'gameOverridden': {
+      const label = gameLabel(state, event.encounterId, event.gameNumber);
+      if (winnerBefore(state, event) !== event.winner) return `Result of ${label} changed by the council`;
+      const { score } = event;
+      return score ? `Score of ${label}: ${score.a}:${score.b}` : `Score of ${label} removed by the council`;
+    }
     case 'encounterForfeited':
       return `${placeLabel(state, event.encounterId)} decided by forfeit by the council`;
     case 'teamWithdrawn':

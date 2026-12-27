@@ -13,6 +13,7 @@ import { discordError } from '../emulator/discord';
 import { confirmMenu, decide, fillOpenPlace, postWith } from './council_helpers';
 import { joinQueue, matchOf, MESSAGE_UPDATE_MS } from './helpers';
 import {
+  RESULT_STAYS_MS,
   activeTournament,
   checkIn,
   CLOSE_MS,
@@ -925,7 +926,7 @@ describe('the end (D4, D10)', () => {
     expect(lastTournament(world).record.status).toBe('active');
     expect((await cancel()).content).toContain('is over already');
     allow();
-    await world.advance(2 * TICK_MS);
+    await world.advance(RESULT_STAYS_MS);
     expect(lastTournament(world).record.status).toBe('completed');
   });
 

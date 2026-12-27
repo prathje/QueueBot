@@ -1334,6 +1334,7 @@ describe('MatchHandler', () => {
         readyTimeoutMs: READY_TIMEOUT,
         voteTimeoutMs: VOTE_TIMEOUT,
         closeDelayMs: CLOSE_DELAY,
+        resultStaysMs: 0,
         onMatchResultTimeoutMs: 30 * 1000,
         allowCancelVote: true,
         createVoiceChannels: true,

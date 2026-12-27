@@ -34,6 +34,8 @@ export interface TournamentMatchSpec {
   rated: boolean;
   /** The council: sees the text channel and may join both voice channels. */
   extraAccess: MatchExtraAccess[];
+  /** The channels stay this long after a result, see LiveMatch.closeSoon. The players are free before that. */
+  resultStaysMs: number;
   onEnd(event: MatchEndEvent): void;
   onStalled(event: MatchStalledEvent): void;
   /** The match is closed: its players are free again. */
@@ -64,6 +66,8 @@ export interface LiveMatch {
   /** Sets the winner; false when the match is not waiting for one (any more). `by` is a Discord id. */
   forceResult(winningTeam: 1 | 2, reason?: string, by?: string): Promise<boolean>;
   forceCancel(reason?: string): Promise<void>;
+  /** The match has ended: it does not stay for scores any longer, only as long as it takes to read the result. */
+  closeSoon(): void;
   setExtraAccess(extra: readonly MatchExtraAccess[]): Promise<boolean>;
   /** A player left while the game goes on: a vote they cast stands, they cast no other. Only while it is played. */
   retirePlayer(playerId: string): boolean;

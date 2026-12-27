@@ -58,6 +58,7 @@ import {
   voteTimeoutMsOf,
 } from './running';
 import type { ServiceMeta } from './meta';
+import { ScorableGame, ScorableGames, SCORE_TEXT, scoreRow } from './scores';
 import { holdsOf, keptOutOf } from './queue_hold';
 import { BUSY, missedReadyUps, PLACE_OPEN, shortTeamsOf, WaitingEncounter, waitingEncounters } from './short_teams';
 import { VoiceMover } from './voice';
@@ -122,6 +123,8 @@ interface LiveEntry {
   kept?: KeptVoice;
   /** The match has an outcome (completed or cancelled); its channels are still there until it closes. */
   ended: boolean;
+  /** It has ended, and the encounter has another game. */
+  goesOn?: boolean;
   /** The time for a result ran out: when the council was last told, and how many reminders it got. */
   undecided?: { toldAt: number; reminders: number };
 }
@@ -364,6 +367,8 @@ export class TournamentRunner {
   private readonly corrected = new Map<string, number>();
   /** See noteForced. */
   private readonly forcedNotes = new Map<string, Map<string, ForcedNote>>();
+  /** The decided games that can get a score from their players, see scores.ts. */
+  private readonly scorable = new ScorableGames();
   private readonly voice: VoiceMover;
   private stopped = false;
 
@@ -397,6 +402,45 @@ export class TournamentRunner {
   /** The live match with this id while it is undecided, for the council; null when there is none (any more). */
   undecidedMatch(matchId: string): LiveMatch | null {
     return [...this.live.values()].find((entry) => entry.matchId === matchId && !entry.ended)?.handle ?? null;
+  }
+
+  /** A decided game whose players can enter the score, by the match it was played in; null when they cannot. */
+  scorableGame(tournamentId: string, matchId: string | undefined): ScorableGame | null {
+    return this.stopped ? null : this.scorable.get(tournamentId, matchId);
+  }
+
+  /** Says something in the channel in which the score of this game is entered. In the background, best effort. */
+  sayAboutScore(game: ScorableGame, content: string, withButton = false): void {
+    const entry = this.live.get(game.encounterId);
+    if (this.stopped || !entry || entry.matchId !== game.shownIn) return;
+    const channelId = entry.handle?.getMatch().discordChannelId;
+    const channel = channelId ? this.host.guild.channels.cache.get(channelId) : undefined;
+    void (channel as TextChannel | undefined)
+      ?.send({ content, allowedMentions: { parse: [] }, ...(withButton ? { components: [scoreRow(game)] } : {}) })
+      .catch((error) => console.error(`Could not post about the score of match ${game.matchId}:`, error));
+  }
+
+  /** The result of a game is in the log: its players can enter the score while the channel is there. */
+  private offerScore(entry: LiveEntry, state: TournamentState): void {
+    const encounter = state.encounters[entry.encounterId];
+    const minutes = encounter ? runSettingsOf(this.settingsFor(state, encounter)).scoreEntryMinutes : 0;
+    const known = encounter?.games[entry.gameNumber - 1];
+    if (minutes === 0 || !known?.result || known.matchId !== entry.matchId) return;
+    if (this.live.get(entry.encounterId) !== entry) return;
+    const team = (id: string, players: string[]) => ({ id, name: this.teamName(state, id), players });
+    const game: ScorableGame = {
+      tournamentId: entry.tournamentId,
+      matchId: entry.matchId,
+      encounterId: entry.encounterId,
+      gameNumber: entry.gameNumber,
+      title: entry.title,
+      teams: [team(entry.teamIdA, entry.teamA), team(entry.teamIdB, entry.teamB)],
+      shownIn: entry.matchId,
+    };
+    entry.goesOn = !encounterOutcome(encounter).decided;
+    this.scorable.open(game);
+    // Between two games of an encounter the channel only stays for a moment.
+    this.sayAboutScore(game, SCORE_TEXT.offer(game, entry.goesOn ? null : minutes), true);
   }
 
   /** Encounters with an undecided match, and the match. */
@@ -710,6 +754,7 @@ export class TournamentRunner {
         continue;
       }
       this.outcomes = this.outcomes.filter((candidate) => candidate !== outcome);
+      if (outcome.verdict?.accepted) this.offerScore(outcome.entry, stored);
       if (outcome.verdict) this.unsettled.set(outcome.entry.matchId, outcome.verdict);
       // An earlier attempt whose reply was lost did arrive: the retry had nothing to add, and what that attempt
       // wanted to say is said now.
@@ -1266,13 +1311,16 @@ export class TournamentRunner {
     let logChanged = !state.paused && (await this.forfeitShortTeams(snapshot, state));
     if (state.paused) this.waitingSince.clear();
     for (const { encounter, gameNumber } of state.paused ? [] : active) {
-      if (this.live.has(encounter.id)) continue;
+      const before = this.live.get(encounter.id);
+      if (before?.ended) before.handle?.closeSoon();
+      if (before) continue;
       // A result that is not in the log yet: the game is not played again while it waits.
       if (this.outcomes.some((outcome) => outcome.entry.encounterId === encounter.id)) continue;
 
       const teamA = this.playersOf(state, encounter.teamA);
       const teamB = this.playersOf(state, encounter.teamB as string);
       if (teamA.length === 0 || teamB.length === 0) continue;
+      this.closeEnded([...teamA, ...teamB]);
 
       // Every encounter on its own: one that cannot be served does not keep the others from playing.
       try {
@@ -1316,6 +1364,15 @@ export class TournamentRunner {
     this.gatherAll(tournamentId, state);
     snapshot = await this.announce(snapshot, state, failures);
     return { snapshot, logChanged };
+  }
+
+  /** A match that only stays for its score does not keep its players from the next one. */
+  private closeEnded(playerIds: readonly string[]): void {
+    for (const entry of this.live.values()) {
+      if (entry.ended && playerIds.some((id) => entry.teamA.includes(id) || entry.teamB.includes(id))) {
+        entry.handle?.closeSoon();
+      }
+    }
   }
 
   /**
@@ -1501,6 +1558,7 @@ export class TournamentRunner {
       onReadyTimeout: runSettingsOf(settings).onReadyTimeout === 'council' ? 'wait' : 'cancel',
       rated: settings.rated,
       extraAccess: access,
+      resultStaysMs: runSettingsOf(settings).scoreEntryMinutes * 60_000,
       onEnd: (event) => {
         entry.ended = true;
         if (this.stopped) return;
@@ -1517,6 +1575,7 @@ export class TournamentRunner {
       onClose: () => {
         this.voice.forget(entry.matchId);
         this.forcedNotes.delete(entry.matchId);
+        this.scorable.closed(entry.matchId, entry.goesOn === true);
         if (this.live.get(encounter.id) === entry) this.live.delete(encounter.id);
         if (!this.stopped) this.host.kick();
       },
@@ -1534,6 +1593,11 @@ export class TournamentRunner {
       return null;
     }
     this.creating.delete(encounter.id);
+    const previous = this.scorable.moveOn(encounter.id, gameNumber, entry.matchId);
+    const result = previous && encounter.games[previous.gameNumber - 1]?.result;
+    if (previous && result && !result.score && !result.scoreDisputed) {
+      this.sayAboutScore(previous, SCORE_TEXT.offer(previous, null), true);
+    }
     const channelId = entry.handle.getMatch().discordChannelId;
     if (channelId) {
       const game = settings.bestOf > 1 ? `, game ${gameNumber} of ${settings.bestOf}` : '';
@@ -1990,6 +2054,7 @@ export class TournamentRunner {
     this.stalls = this.stalls.filter((stall) => stall.entry.tournamentId !== tournamentId);
     for (const entry of [...this.live.values()]) {
       if (entry.tournamentId !== tournamentId) continue;
+      if (entry.ended) entry.handle?.closeSoon();
       if (!entry.ended && entry.handle) await this.endMatch(entry, reason);
       // It shows its result for some more seconds, but its channels go now with the category.
       else if (entry.autoMove && entry.handle) {
@@ -2001,6 +2066,7 @@ export class TournamentRunner {
         );
       }
     }
+    this.scorable.forget(tournamentId);
     await this.releaseKeptVoice(tournamentId, () => false);
     this.waitingSince.clear();
     this.creating.clear();

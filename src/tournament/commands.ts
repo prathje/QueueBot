@@ -668,7 +668,8 @@ export function overrideGame(
   }
   const scoreError = checkScore(input.score, input.winner, input.winner === 'draw');
   if (scoreError) return scoreError;
-  if (current.winner === input.winner && sameScore(current.score, input.score)) return NOTHING;
+  if (current.winner === input.winner && sameScore(current.score, input.score) && !current.scoreDisputed)
+    return NOTHING;
   return emit(state, ctx, {
     type: 'gameOverridden',
     encounterId: encounter.id,
@@ -676,6 +677,46 @@ export function overrideGame(
     winner: input.winner,
     ...(input.score ? { score: { a: input.score.a, b: input.score.b } } : {}),
     ...withReason(input.reason),
+  });
+}
+
+/**
+ * A player of the game (`side` is their team) enters its score; the caller vouches for who they are. The first one
+ * stands, whoever of the two teams it comes from. When somebody of the other team enters a different one there is no
+ * score any more, and only the council sets one. Never changes who won.
+ */
+export function enterScore(
+  state: TournamentState,
+  input: { encounterId: EncounterId; gameNumber: number; side: Side; score: GameScore },
+  ctx: CommandContext,
+): CommandResult {
+  const encounter = state.encounters[input.encounterId];
+  if (!encounter) return reject('unknownEncounter', `unknown encounter ${input.encounterId}`);
+  const current = encounter.games[input.gameNumber - 1]?.result;
+  if (!current) return reject('gameNotReported', `game ${input.gameNumber} has no result yet`);
+  if (state.cancelled) return reject('wrongPhase', 'the tournament is cancelled');
+  const scoreError = checkScore(input.score, current.winner, current.winner === 'draw');
+  if (scoreError) return scoreError;
+  if (current.scoreDisputed) return reject('scoreSettled', 'the teams entered different scores, the council decides');
+  if (current.overriddenBy) return reject('scoreSettled', 'the council has decided this game');
+  const { score, scoreBy } = current;
+  if (sameScore(score, input.score)) return NOTHING;
+  if (score && scoreBy?.side !== input.side && scoreBy) {
+    return emit(state, ctx, {
+      type: 'scoreEntered',
+      encounterId: encounter.id,
+      gameNumber: input.gameNumber,
+      side: input.side,
+      score: null,
+    });
+  }
+  if (score) return reject('scoreSettled', 'the score is entered already');
+  return emit(state, ctx, {
+    type: 'scoreEntered',
+    encounterId: encounter.id,
+    gameNumber: input.gameNumber,
+    side: input.side,
+    score: { a: input.score.a, b: input.score.b },
   });
 }
 

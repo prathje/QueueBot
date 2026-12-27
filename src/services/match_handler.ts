@@ -67,6 +67,11 @@ export interface MatchHandlerOptions {
   /** Time between the end of a match (completed or cancelled) and its channels being deleted. */
   closeDelayMs: number;
   /**
+   * The channels of a match with a result stay this long, when that is longer than `closeDelayMs`. The players are
+   * released after `closeDelayMs` all the same.
+   */
+  resultStaysMs: number;
+  /**
    * How long the end of a completed match waits for onMatchResult (the rating update) to settle. After that the
    * match is reported and closed without it, so that a callback that hangs cannot keep the players in the match.
    */
@@ -114,6 +119,7 @@ export const DEFAULT_MATCH_HANDLER_OPTIONS: Readonly<MatchHandlerOptions> = Obje
   readyTimeoutMs: 3 * 60 * 1000, // 3 minutes (the queue penalises the players who are not ready by then)
   voteTimeoutMs: 2 * 60 * 60 * 1000, // 2 hours
   closeDelayMs: 10 * 1000,
+  resultStaysMs: 0,
   onMatchResultTimeoutMs: 30 * 1000,
   allowCancelVote: true,
   createVoiceChannels: true,
@@ -313,9 +319,15 @@ function resolveOptions(overrides: MatchHandlerOptionOverrides = {}): MatchHandl
     },
   };
 
-  for (const key of ['readyTimeoutMs', 'voteTimeoutMs', 'closeDelayMs', 'onMatchResultTimeoutMs'] as const) {
+  for (const key of [
+    'readyTimeoutMs',
+    'voteTimeoutMs',
+    'closeDelayMs',
+    'resultStaysMs',
+    'onMatchResultTimeoutMs',
+  ] as const) {
     const value = options[key];
-    const min = key === 'closeDelayMs' ? 0 : 1;
+    const min = key === 'closeDelayMs' || key === 'resultStaysMs' ? 0 : 1;
     if (!Number.isFinite(value) || value < min || value > MAX_TIMER_MS) {
       throw new Error(`MatchHandler option ${key} must be between ${min} and ${MAX_TIMER_MS} ms, got ${value}`);
     }
@@ -421,6 +433,12 @@ export class MatchHandler {
   /** The state of the map selection (see map_selection.ts) once the phase has started; null before and without. */
   private mapState: BanState | VoteState | null = null;
   private closeTimeout: NodeJS.Timeout | null = null;
+  /** Releases the players of a match whose channels stay longer. */
+  private releaseTimeout: NodeJS.Timeout | null = null;
+  /** When the close is scheduled for, while `closeTimeout` is set. */
+  private closesAt = 0;
+  /** The earliest it can be, see closeSoon. */
+  private closeFrom = 0;
   /**
    * The end-of-match reporting (outcome persisted and announced, result saved, onMatchResult, results channel,
    * onMatchEnd), set in the same tick in which the match becomes COMPLETED or CANCELLED. It never rejects. The
@@ -1493,22 +1511,47 @@ export class MatchHandler {
   }
 
   /** Schedules the one and only close of this match. Safe to call more than once. */
-  private scheduleClose(): void {
+  private scheduleClose(delayMs = this.closeDelay()): void {
     if (this.closePromise || this.closeTimeout) return;
+    if (delayMs > this.options.closeDelayMs && !this.releaseTimeout) {
+      this.releaseTimeout = setTimeout(
+        () => this.runGuarded('release of the players', () => this.releasePlayers()),
+        this.options.closeDelayMs,
+      );
+    }
+    this.closesAt = Date.now() + delayMs;
+    this.closeFrom ||= Date.now() + this.options.closeDelayMs;
     this.closeTimeout = setTimeout(() => {
       this.closeTimeout = null;
       this.runGuarded('close timer', () => this.closeMatch());
-    }, this.options.closeDelayMs);
+    }, delayMs);
+  }
+
+  private closeDelay(): number {
+    const { closeDelayMs, resultStaysMs } = this.options;
+    return this.match.state === MatchState.COMPLETED ? Math.max(closeDelayMs, resultStaysMs) : closeDelayMs;
+  }
+
+  /**
+   * The match has ended and its channels are not wanted any longer than needed (its players have to play again, say): it
+   * closes `closeDelayMs` after its end, or now when that is past. Before the match has ended nothing happens.
+   */
+  closeSoon(): void {
+    if (!this.closeTimeout || this.closesAt <= this.closeFrom) return;
+    clearTimeout(this.closeTimeout);
+    this.closeTimeout = null;
+    this.scheduleClose(Math.max(0, this.closeFrom - Date.now()));
   }
 
   private clearTimers(): void {
-    for (const timer of [this.readyTimeout, this.voteTimeout, this.closeTimeout]) {
+    for (const timer of [this.readyTimeout, this.voteTimeout, this.closeTimeout, this.releaseTimeout]) {
       if (timer) clearTimeout(timer);
     }
     this.clearMapTimer();
     this.readyTimeout = null;
     this.voteTimeout = null;
     this.closeTimeout = null;
+    this.releaseTimeout = null;
   }
 
   private async handleReady(interaction: ButtonInteraction): Promise<void> {
@@ -1872,7 +1915,10 @@ export class MatchHandler {
         ? `🏆 **Match result set by ${this.decidedBy()}:** ${this.winnerText(winningTeam)} wins!` +
           (detail ? `\nReason: ${detail}` : '')
         : `🏆 **Match completed!** ${this.winnerText(winningTeam)} wins!`;
-    const closingNote = `GG! The match will be closed in ${this.closeDelayText()}.`;
+    const closingNote =
+      this.closeDelay() > this.options.closeDelayMs
+        ? 'GG! This channel is deleted in a few minutes, or earlier when one of you has to play again.'
+        : `GG! The match will be closed in ${this.closeDelayText()}.`;
     await this.sendToChannel({
       content: announcement,
       embeds: [
@@ -2053,16 +2099,7 @@ export class MatchHandler {
       this.messageUpdater = null;
     }
 
-    // Only players who are still in THIS match are released; players the service does not know are skipped.
-    for (const playerId of this.match.players) {
-      try {
-        await this.playerService.clearPlayerMatch(playerId, this.match.id);
-      } catch (error) {
-        console.error(`Error clearing match ${this.match.id} of player ${playerId}:`, error);
-        // The match is over whatever the database says: do not keep the player locked in it.
-        this.playerService.forgetPlayerMatch(playerId, this.match.id);
-      }
-    }
+    await this.releasePlayers();
 
     // A channel whose deletion fails keeps its id in the database, so that it can still be found later.
     if (await this.deleteChannel(this.channel, 'text channel')) {
@@ -2109,6 +2146,19 @@ export class MatchHandler {
         }
       } catch (error) {
         console.error(`Failed to process batch autojoin for players in queue:`, error);
+      }
+    }
+  }
+
+  /** Only players who are still in THIS match are released; players the service does not know are skipped. */
+  private async releasePlayers(): Promise<void> {
+    for (const playerId of this.match.players) {
+      try {
+        await this.playerService.clearPlayerMatch(playerId, this.match.id);
+      } catch (error) {
+        console.error(`Error clearing match ${this.match.id} of player ${playerId}:`, error);
+        // The match is over whatever the database says: do not keep the player locked in it.
+        this.playerService.forgetPlayerMatch(playerId, this.match.id);
       }
     }
   }
