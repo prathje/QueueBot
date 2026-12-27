@@ -46,15 +46,20 @@ import {
   logPage,
   markedText,
   renderConsole,
+  UNDONE_MARK,
   undoRow,
 } from './council_render';
-import { FlowContext, outsidersOf, pageOf, Proposal, Screen, screenOf } from './council_screens';
+import { allDecisionsOf, FlowContext, outsidersOf, pageOf, Proposal, Screen, screenOf } from './council_screens';
+import { cycleDecisions } from './cycle_decisions';
+import type { CycleData } from './cycle_data';
 import { activeEnrolments } from './enrolment';
 import { buttonId } from './ids';
 import { CouncilMeta, parseMeta, ServiceMeta } from './meta';
+import { customIdsOf, OwnPosts } from './own_posts';
 import type { LiveMatch } from './ports';
 import { capacityRulesOf, TEXT } from './render';
 import type { RunnerSnapshot } from './runner';
+import { PostRecord, seatActionsOf, seatsOf, withSeatAction } from './seat_record';
 import { isGone } from './status_message';
 import { withTimeout } from './timeout';
 import { withAction } from './undo';
@@ -108,6 +113,8 @@ export interface LogDecision {
 export interface MetaDecision {
   tournamentId: string;
   change(meta: ServiceMeta): ServiceMeta;
+  /** It still matters when the tournament is over. */
+  whenOver: boolean;
 }
 
 export interface DeskHost {
@@ -115,6 +122,13 @@ export interface DeskHost {
   store: TournamentStore;
   now(): number;
   channel(): TextChannel | null;
+  own: OwnPosts;
+  /** The data of the gamemode as it is stored: the poll and the seats of the council. */
+  readCycle(): Promise<CycleData>;
+  /** Changes it under the lock; null: no change. */
+  changeCycle(change: (data: CycleData) => CycleData | null): Promise<CycleData>;
+  /** The same for a decision about a seat, which takes effect right away. */
+  decideAboutSeats(change: (data: CycleData) => CycleData): Promise<void>;
   access(): MatchExtraAccess[];
   /** Whether this member is in the council at this moment. */
   mayDecide(member: GuildMember | null): boolean;
@@ -146,7 +160,7 @@ interface Flow {
   revision: number;
   screen: Screen | null;
   /** The length of the log and the number of actions when the screen was shown. */
-  seen: { events: number; actions: number };
+  seen: { events: number; actions: number; seats: string | undefined };
   /** The state of a confirm step: it is being carried out, or done. */
   state: 'open' | 'busy' | 'done';
   touchedAt: number;
@@ -170,6 +184,20 @@ export const CONSOLE_ROOTS = [
   'votes',
 ];
 
+/** What `request` calls the sync of the decisions that belong to the gamemode. */
+const CYCLE = 'cycle';
+const lastSeatAction = (data: CycleData): string | undefined => seatActionsOf(data).slice(-1)[0]?.id;
+
+/** A decision and the post about it. */
+interface PostEntry {
+  key: string;
+  decision: Decision;
+  known: PostRecord | undefined;
+  /** Whether it gets a post if it has none. */
+  wanted: boolean;
+  row: Row | null;
+}
+
 const answer = <T>(request: Promise<T>): Promise<T> => withTimeout(request, REQUEST_MS, 'a request to Discord');
 
 export class CouncilDesk {
@@ -183,7 +211,7 @@ export class CouncilDesk {
   /** The length of the log at the last sync that got everything done. */
   private readonly synced = new Map<string, number>();
 
-  /** What is posted but not stored yet: by tournament and decision. */
+  /** What is posted but not stored yet: by tournament (or gamemode) and decision. */
   private readonly posted = new Map<string, { id: string | null; undone?: boolean }>();
   private readonly attempts = new Map<string, number>();
   private readonly unsavedConsole = new Map<string, string>();
@@ -212,7 +240,7 @@ export class CouncilDesk {
       page: 0,
       revision: 0,
       screen: null,
-      seen: { events: 0, actions: 0 },
+      seen: { events: 0, actions: 0, seats: undefined },
       state: 'open',
       touchedAt: now,
       member: null,
@@ -344,11 +372,17 @@ export class CouncilDesk {
   }
 
   /** The tournament as the menus see it. */
-  private async contextOf(tournamentId: string, withNames: boolean, outsiders = false): Promise<FlowContext | null> {
+  private async contextOf(
+    tournamentId: string,
+    withNames: boolean,
+    outsiders = false,
+    seats = false,
+  ): Promise<FlowContext | null> {
     const loaded = await loadLog(this.host.store, tournamentId);
     if (!loaded) return null;
     const { record, state } = loaded;
     const meta = parseMeta(record.meta);
+    const cycle = await this.host.readCycle();
     const names = new Map(Object.entries(meta.run?.names ?? {}));
     if (withNames) {
       const wanted = meta.run
@@ -356,12 +390,14 @@ export class CouncilDesk {
             ...state.standby,
             ...state.teams.flatMap((team) => [...team.players, ...team.formerPlayers]),
             ...(outsiders ? outsidersOf({ meta, state }) : []),
+            ...(seats ? (seatsOf(cycle)?.ranking ?? []) : []),
           ]
         : [
             ...activeEnrolments(meta).map((enrolment) => enrolment.playerId),
             ...Object.values(meta.enrolments)
               .filter((enrolment) => enrolment.status === 'removed')
               .map((enrolment) => enrolment.playerId),
+            ...(seats ? (seatsOf(cycle)?.ranking ?? []) : []),
           ];
       const unknown = wanted.filter((playerId) => !names.get(playerId));
       if (unknown.length > 0) {
@@ -376,6 +412,7 @@ export class CouncilDesk {
       now: this.host.now(),
       live: this.host.undecidedMatches(tournamentId),
       names,
+      cycle,
     };
   }
 
@@ -384,12 +421,17 @@ export class CouncilDesk {
       flow.tournamentId,
       ['people', 'votes'].includes(flow.path[0]),
       flow.path[1] === 'standby',
+      flow.path[0] === 'votes',
     );
     if (!ctx) return TEXT.unknownTournament;
     const screen = screenOf(ctx, flow.path);
     flow.screen = screen;
     flow.revision++;
-    flow.seen = { events: ctx.state.events.length, actions: ctx.meta.council?.actions?.length ?? 0 };
+    flow.seen = {
+      events: ctx.state.events.length,
+      actions: ctx.meta.council?.actions?.length ?? 0,
+      seats: lastSeatAction(ctx.cycle),
+    };
     const button = (step: string, label: string, style = ButtonStyle.Secondary): ButtonBuilder =>
       new ButtonBuilder().setCustomId(this.stepId(flow, step)).setLabel(label).setStyle(style);
     const back = flow.path.length > 1 && flow.path[0] !== 'undo' ? [button('back', '◀ Back')] : [];
@@ -487,7 +529,9 @@ export class CouncilDesk {
     }
     const later = (ctx.meta.council?.actions ?? []).slice(flow.seen.actions);
     culprit ??= later[later.length - 1]?.id;
-    const decision = culprit ? findDecision(decisionsOf(ctx.state, ctx.meta), culprit) : undefined;
+    const lastSeat = lastSeatAction(ctx.cycle);
+    if (lastSeat !== flow.seen.seats) culprit ??= lastSeat;
+    const decision = culprit ? findDecision(allDecisionsOf(ctx), culprit) : undefined;
     if (!decision || !/^\d+$/.test(decision.actor)) return null;
     return { by: `<@${decision.actor}>`, text: decision.text };
   }
@@ -563,9 +607,27 @@ export class CouncilDesk {
       if (!cancelled.ok) throw new RefusedError(cancelled.error);
       return posted;
     }
+    if (execute.kind === 'seat') {
+      await this.host.decideAboutSeats((cycle) => {
+        this.requireCouncil(flow);
+        const now = this.host.now();
+        const fresh = this.recheck(flow, shown, { ...ctx, cycle, now });
+        if (fresh.execute.kind !== 'seat') throw new RefusedError('That is not possible any more.');
+        return withSeatAction(cycle, {
+          ...fresh.execute.action,
+          at: now,
+          by: userId,
+          ...(reason ? { reason } : {}),
+          ...(note ? { publicNote: note } : {}),
+        });
+      });
+      this.request(CYCLE);
+      return posted;
+    }
     if (execute.kind === 'meta') {
       await this.host.decideInMeta({
         tournamentId,
+        whenOver: execute.whenOver === true,
         change: (meta) => {
           this.requireCouncil(flow);
           const now = this.host.now();
@@ -609,21 +671,24 @@ export class CouncilDesk {
 
   // --- the log ------------------------------------------------------------------------------------------------------
 
-  /** /tournament_log and the Log button. */
-  async log(tournamentId: string, page = 0): Promise<Panel> {
-    const ctx = await this.contextOf(tournamentId, false);
-    if (!ctx) return TEXT.unknownTournament;
-    const shown = logPage(decisionsOf(ctx.state, ctx.meta), page);
+  /** /tournament_log and the Log button. `id`: a tournament, or the poll when there was no tournament yet. */
+  async log(id: string, page = 0): Promise<Panel> {
+    const ctx = await this.contextOf(id, false);
+    const cycle = ctx?.cycle ?? (await this.host.readCycle());
+    const decisions = ctx ? allDecisionsOf(ctx) : cycleDecisions(cycle).map(({ decision }) => decision);
+    if (!ctx && cycle.poll?.id !== id) return TEXT.unknownTournament;
+    const shown = logPage(decisions, page);
     const turn = (to: number, label: string): ButtonBuilder =>
       new ButtonBuilder()
-        .setCustomId(buttonId(tournamentId, 'c_log', String(to)))
+        .setCustomId(buttonId(id, 'c_log', String(to)))
         .setLabel(label)
         .setStyle(ButtonStyle.Secondary);
     const buttons = [
       ...(shown.page > 0 ? [turn(shown.page - 1, '◀ Newer')] : []),
       ...(shown.page < shown.pages - 1 ? [turn(shown.page + 1, 'Older ▶')] : []),
     ];
-    const heading = `**Decisions in ${plainName(ctx.record.name, 80)}** (page ${shown.page + 1} of ${shown.pages}, newest first)`;
+    const about = ctx ? `in ${plainName(ctx.record.name, 80)}` : 'about the weekly';
+    const heading = `**Decisions ${about}** (page ${shown.page + 1} of ${shown.pages}, newest first)`;
     const hint = 'Undo one with its button above, or with `/tournament_undo event:<id>`.';
     // Whole lines only: half a mention would be garbage.
     let body = shown.text;
@@ -699,6 +764,16 @@ export class CouncilDesk {
     return this.behind.size > 0;
   }
 
+  /** Asks for a sync of the decisions that belong to the gamemode. */
+  requestCycle(): void {
+    this.request(CYCLE);
+  }
+
+  /** Whether the post about such a decision has to be tried again. */
+  isCycleBehind(): boolean {
+    return this.behind.has(CYCLE);
+  }
+
   /** Asks for a sync of this tournament soon. Never throws; one runs at a time. */
   request(tournamentId: string): void {
     if (this.stopped) return;
@@ -709,7 +784,7 @@ export class CouncilDesk {
         while (this.again.size > 0 && !this.stopped) {
           const ids = [...this.again];
           this.again.clear();
-          for (const id of ids) await this.sync(id);
+          for (const id of ids) await (id === CYCLE ? this.syncCycle() : this.sync(id));
         }
       })().finally(() => {
         this.syncing = null;
@@ -764,7 +839,7 @@ export class CouncilDesk {
   private async syncConsole(channel: TextChannel, snapshot: RunnerSnapshot, state: TournamentState): Promise<boolean> {
     const { record, meta } = snapshot;
     const over = record.status !== 'active';
-    const payload = renderConsole(record, meta, state);
+    const payload = renderConsole(record, meta, state, seatsOf(await this.host.readCycle()) !== null);
     const text = JSON.stringify(payload);
     let id = this.unsavedConsole.get(record.id) ?? meta.council?.consoleMessageId ?? null;
     if (id !== null && this.goneConsoles.has(id)) id = null;
@@ -787,7 +862,11 @@ export class CouncilDesk {
     }
     if (id === null) {
       if (over) return true;
-      const message = await answer(channel.send({ ...payload }));
+      const prefix = buttonId(record.id, 'c_');
+      const before = (message: Message): boolean =>
+        message.embeds.length > 0 && customIdsOf(message).some((customId) => customId.startsWith(prefix));
+      const earlier = await answer(this.host.own.find(channel, before));
+      const message = await answer(earlier ? earlier.edit(payload) : channel.send({ ...payload }));
       id = message.id;
       this.unsavedConsole.set(record.id, id);
       this.shownConsole.set(id, text);
@@ -815,31 +894,86 @@ export class CouncilDesk {
     const { record, meta } = snapshot;
     const stored = meta.council?.posts ?? {};
     const audited = meta.council?.audited ?? 0;
-    const changed: NonNullable<CouncilMeta['posts']> = {};
-    const keyOf = (id: string): string => `${record.id}:${id}`;
+    const entries = decisionsOf(state, meta).map((decision) => ({
+      key: `${record.id}:${decision.id}`,
+      decision,
+      known: stored[decision.id],
+      wanted: this.wantsPost(decision, audited),
+      row: undoRow(record.id, decision.id),
+    }));
+    return this.bringPosts(channel, entries, async (changed) => {
+      const posts = Object.fromEntries([...changed].map(([{ decision }, post]) => [decision.id, post]));
+      await this.host.change(record.id, (current) => ({
+        ...current,
+        council: { ...current.council, posts: { ...current.council?.posts, ...posts } },
+      }));
+    });
+  }
+
+  /** The posts about the decisions that belong to the gamemode, see cycle_decisions.ts. */
+  private async syncCycle(): Promise<void> {
+    const channel = this.host.channel();
+    if (!channel) return;
+    try {
+      const decisions = cycleDecisions(await this.host.readCycle());
+      const entries = decisions.map(({ key, decision, post, row }) => ({
+        key: `${CYCLE}:${key}`,
+        decision,
+        known: post,
+        wanted: true,
+        row,
+      }));
+      const complete = await this.bringPosts(channel, entries, async (changed) => {
+        await this.host.changeCycle((data) =>
+          [...changed].reduce((next, [entry, post]) => decisions[entries.indexOf(entry)].setPost(next, post), data),
+        );
+      });
+      if (complete) this.behind.delete(CYCLE);
+      else this.behind.add(CYCLE);
+    } catch (error) {
+      this.behind.add(CYCLE);
+      console.error('Could not post the decisions about the weekly to the council channel:', error);
+    }
+  }
+
+  /** A post for each decision that wants one, and the mark on those that were undone. Returns whether all is done. */
+  private async bringPosts<E extends PostEntry>(
+    channel: TextChannel,
+    entries: readonly E[],
+    save: (changed: ReadonlyMap<E, PostRecord>) => Promise<void>,
+  ): Promise<boolean> {
+    const changed = new Map<E, PostRecord>();
     let sent = 0;
     let complete = true;
-    for (const decision of decisionsOf(state, meta)) {
-      const key = keyOf(decision.id);
-      const known = this.posted.get(key) ?? stored[decision.id];
+    for (const entry of entries) {
+      const { key, decision, row } = entry;
+      const known = this.posted.get(key) ?? entry.known;
       const undone = decision.undone !== null;
-      const note = (post: { id: string | null; undone: boolean }): void => {
+      const components = row && decision.undoable && !undone ? [row] : [];
+      const note = (post: PostRecord): void => {
         this.posted.set(key, post);
-        changed[decision.id] = post;
+        changed.set(entry, post);
       };
       try {
         if (!known) {
-          if (!this.wantsPost(decision, audited)) continue;
+          if (!entry.wanted) continue;
           if (sent >= POSTS_AT_ONCE) {
             complete = false;
             continue;
           }
           sent++;
+          const earlier = await this.earlierPost(channel, entry);
+          if (earlier) {
+            // What it says about an undo is looked at next time.
+            note({ id: earlier.id, undone: earlier.content.includes(UNDONE_MARK) });
+            if (undone) complete = false;
+            continue;
+          }
           const message = await answer(
             channel.send({
               content: markedText(auditText(decision), decision.undone),
               allowedMentions: { parse: [] },
-              ...(decision.undoable && !undone ? { components: [undoRow(record.id, decision.id)] } : {}),
+              ...(components.length > 0 ? { components } : {}),
             }),
           );
           note({ id: message.id, undone });
@@ -850,13 +984,13 @@ export class CouncilDesk {
           await answer(
             message.edit({
               content: markedText(message.content, decision.undone),
-              components: undone || !decision.undoable ? [] : [undoRow(record.id, decision.id)],
+              components,
               allowedMentions: { parse: [] },
             }),
           );
           note({ id: known.id, undone });
         } else if (this.posted.has(key)) {
-          changed[decision.id] = known;
+          changed.set(entry, known);
         }
       } catch (error) {
         const attempts = (this.attempts.get(key) ?? 0) + 1;
@@ -868,19 +1002,31 @@ export class CouncilDesk {
         }
         complete = false;
         if (attempts % LOG_EVERY === 1) {
-          console.error(`Could not post decision ${decision.id} of tournament ${record.id}, tried again:`, error);
+          console.error(`Could not post decision ${decision.id} (${key}), tried again:`, error);
         }
       }
     }
-    if (Object.keys(changed).length === 0) return complete;
-    await this.host.change(record.id, (current) => ({
-      ...current,
-      council: { ...current.council, posts: { ...current.council?.posts, ...changed } },
-    }));
-    for (const id of Object.keys(changed)) {
-      if (this.posted.get(keyOf(id)) === changed[id]) this.posted.delete(keyOf(id));
+    if (changed.size === 0) return complete;
+    await save(changed);
+    for (const [{ key }, post] of changed) {
+      if (this.posted.get(key) === post) this.posted.delete(key);
     }
     return complete;
+  }
+
+  /** The post about a decision that was made before the bot went down, if its id was not stored any more. */
+  private earlierPost(channel: TextChannel, { decision, row }: PostEntry): Promise<Message | null> {
+    const wanted = row ? customIdsOf({ components: [row] } as unknown as Message) : [];
+    const text = auditText(decision);
+    return answer(
+      this.host.own.find(
+        channel,
+        (message) =>
+          message.embeds.length === 0 &&
+          (message.content.startsWith(text) || customIdsOf(message).some((id) => wanted.includes(id))),
+        decision.at,
+      ),
+    );
   }
 
   // --- who is in the council ----------------------------------------------------------------------------------------

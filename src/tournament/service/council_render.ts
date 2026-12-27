@@ -164,6 +164,8 @@ export interface Decision {
   at: number;
   actor: string;
   text: string;
+  /** The whole text of its post, if that says more. */
+  said?: string;
   reason?: string;
   publicNote?: string;
   undone: { id: string; by: string } | null;
@@ -256,10 +258,11 @@ export const findDecision = (decisions: readonly Decision[], id: string): Decisi
 
 // --- the posts in the council channel ----------------------------------------------------------------------------
 
-const UNDONE_MARK = '\n↩️ **Undone** by ';
+export const UNDONE_MARK = '\n↩️ **Undone** by ';
 
 /** The post about a decision that nobody has posted yet. */
 export function auditText(decision: Decision): string {
+  if (decision.said) return decision.said.slice(0, 1800);
   const lines = [`🛠️ ${mention(decision.actor)} ${decision.text}. \`${decision.id}\``];
   if (decision.reason) lines.push(`**Reason:** ${inlineName(decision.reason, 300)}`);
   if (decision.publicNote) lines.push(`**Public note:** ${inlineName(decision.publicNote, 200)}`);
@@ -444,6 +447,8 @@ export function renderConsole(
   record: TournamentRecord,
   meta: ServiceMeta,
   state: TournamentState | null,
+  /** Whether somebody has a seat by an election: it lasts beyond its tournament. */
+  hasSeats = false,
 ): { embeds: EmbedBuilder[]; components: ActionRowBuilder<ButtonBuilder>[] } {
   const over = meta.phase === 'completed' || meta.phase === 'cancelled';
   const paused = !over && state?.paused != null;
@@ -473,7 +478,8 @@ export function renderConsole(
     new ButtonBuilder().setCustomId(buttonId(record.id, action)).setLabel(label).setStyle(style);
   const row = (...buttons: ButtonBuilder[]): ActionRowBuilder<ButtonBuilder> =>
     new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons);
-  if (meta.phase === 'cancelled') return { embeds: [embed], components: [row(button('c_log', 'Log'))] };
+  const seats = hasSeats ? [button('c_votes', 'Council seats')] : [];
+  if (meta.phase === 'cancelled') return { embeds: [embed], components: [row(...seats, button('c_log', 'Log'))] };
   if (over) {
     return {
       embeds: [embed],
@@ -481,6 +487,7 @@ export function renderConsole(
         row(
           button('c_games', 'Matches & results'),
           ...(warnings.length > 0 ? [button('c_warnings', 'Warnings')] : []),
+          ...seats,
           button('c_log', 'Log'),
         ),
       ],
@@ -493,7 +500,7 @@ export function renderConsole(
         ...(started ? [button('c_games', 'Matches & results', ButtonStyle.Primary)] : []),
         button('c_people', 'Players & teams', ButtonStyle.Primary),
         button('c_settings', 'Settings', ButtonStyle.Primary),
-        ...(started && !meta.election?.result?.winners.length ? [] : [button('c_votes', 'Maps & election')]),
+        ...(started && !hasSeats ? [] : [button('c_votes', 'Maps & election')]),
       ),
       row(
         ...(started ? [paused ? button('c_resume', 'Resume', ButtonStyle.Success) : button('c_pause', 'Pause')] : []),

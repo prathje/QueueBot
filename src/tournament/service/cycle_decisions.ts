@@ -1,0 +1,143 @@
+/**
+ * The council's decisions that belong to the gamemode and not to one tournament: closing the time poll early, and who
+ * loses (or gets back) a seat in the council. In the same words, posts and log as all the others. Pure.
+ */
+import type { ActionRowBuilder, ButtonBuilder } from 'discord.js';
+import { Decision, undoRow } from './council_render';
+import { ClosedPoll, CycleData, hasPostsLeft } from './cycle_data';
+import { PostRecord, SeatAction, seatActionsOf, seatsOf } from './seat_record';
+import { discordTimeWithRelative } from './time';
+import { playersNeeded, undoRow as pollUndoRow } from './weekly_render';
+
+export interface CycleDecision {
+  decision: Decision;
+  /** Unique in the gamemode. */
+  key: string;
+  post: PostRecord | undefined;
+  row: ActionRowBuilder<ButtonBuilder> | null;
+  /** It is about the poll or the election that counts now. */
+  current: boolean;
+  setPost(data: CycleData, post: PostRecord): CycleData;
+}
+
+const describeSeat = (action: SeatAction, actions: readonly SeatAction[]): string => {
+  if (action.type === 'out')
+    return `took <@${action.playerId}> out of the council election: they have no seat any more`;
+  const target = actions.find((candidate) => candidate.id === action.target);
+  if (target?.type === 'undo') return `undid \`${target.id}\` (the undo of \`${target.target}\`)`;
+  return `undid \`${action.target}\`${target ? ` (<@${target.by}> ${describeSeat(target, actions)})` : ''}`;
+};
+
+function seatDecisions(data: CycleData): CycleDecision[] {
+  const actions = seatActionsOf(data);
+  const tournamentId = seatsOf(data)?.tournamentId;
+  return actions.map((action) => ({
+    key: `seat:${action.id}`,
+    current: action.tournamentId === tournamentId,
+    post: action.post,
+    row: undoRow(action.tournamentId, action.id),
+    decision: {
+      id: action.id,
+      at: action.at,
+      actor: action.by,
+      text: describeSeat(action, actions),
+      ...(action.reason ? { reason: action.reason } : {}),
+      ...(action.publicNote ? { publicNote: action.publicNote } : {}),
+      undone: action.undoneBy
+        ? {
+            id: action.undoneBy,
+            by: actions.find((candidate) => candidate.id === action.undoneBy)?.by ?? 'system',
+          }
+        : null,
+      undoable: true,
+      events: [],
+    },
+    setPost: (current, post) => ({
+      ...current,
+      seatActions: seatActionsOf(current).map((known) => (known.id === action.id ? { ...known, post } : known)),
+    }),
+  }));
+}
+
+const setPollPost =
+  (pollId: string, actionId: string, key: 'post' | 'undoPost') =>
+  (data: CycleData, post: PostRecord): CycleData => {
+    const change = <T extends ClosedPoll>(poll: T): T =>
+      poll.id !== pollId
+        ? poll
+        : {
+            ...poll,
+            actions: poll.actions.map((action) => (action.id === actionId ? { ...action, [key]: post } : action)),
+          };
+    const next = { ...data, poll: data.poll && change(data.poll) };
+    if (!data.unposted) return next;
+    const unposted = data.unposted.map(change).filter((poll) => hasPostsLeft(poll.actions));
+    const { unposted: _all, ...rest } = next;
+    return unposted.length > 0 ? { ...rest, unposted } : (rest as CycleData);
+  };
+
+/** `isOpen`: not decided yet, so that it can still be taken back. */
+function pollDecisions(poll: ClosedPoll, isOpen: boolean): CycleDecision[] {
+  return poll.actions.flatMap((action) => {
+    const { undoneBy } = action;
+    const undoId = `${action.id}-undo`;
+    const closed: CycleDecision = {
+      key: `poll:${poll.id}:${action.id}`,
+      current: isOpen,
+      post: action.post,
+      row: isOpen ? pollUndoRow(poll.id, 'pu', action.id) : null,
+      setPost: setPollPost(poll.id, action.id, 'post'),
+      decision: {
+        id: action.id,
+        at: action.at,
+        actor: action.by,
+        text: 'closed the weekly poll early',
+        said:
+          `🗳️ <@${action.by}> closed the weekly poll early. The time is decided ` +
+          `${discordTimeWithRelative(action.decidesAt ?? action.at)}; until then this can be undone. With too few votes ` +
+          'the poll opens again until its regular end.',
+        undone: undoneBy ? { id: undoId, by: undoneBy.by } : null,
+        undoable: true,
+        events: [],
+      },
+    };
+    if (!undoneBy) return [closed];
+    const until = discordTimeWithRelative(action.before.closesAt);
+    const undone: CycleDecision = {
+      key: `poll:${poll.id}:${undoId}`,
+      current: isOpen,
+      post: action.undoPost,
+      row: null,
+      setPost: setPollPost(poll.id, action.id, 'undoPost'),
+      decision: {
+        id: undoId,
+        at: undoneBy.at,
+        actor: undoneBy.by,
+        text:
+          undoneBy.by === 'system'
+            ? 'opened the weekly poll again (too few votes)'
+            : `took back that <@${action.by}> closed the weekly poll early`,
+        said:
+          undoneBy.by === 'system'
+            ? `🗳️ Too few votes to fix the time of the weekly early (${undoneBy.best ?? 0} of ${playersNeeded(poll)}): the ` +
+              `poll is open again until ${until}.`
+            : `↩️ <@${undoneBy.by}> took back that <@${action.by}> closed the weekly poll early: it closes ${until}. To ` +
+              "close it early again, use the poll's message here.",
+        undone: null,
+        undoable: false,
+        events: [],
+      },
+    };
+    return [closed, undone];
+  });
+}
+
+/** Oldest first. */
+export function cycleDecisions(data: CycleData): CycleDecision[] {
+  const { poll, unposted } = data;
+  return [
+    ...(unposted ?? []).flatMap((old) => pollDecisions(old, false)),
+    ...(poll ? pollDecisions(poll, poll.state === 'open') : []),
+    ...seatDecisions(data),
+  ].sort((a, b) => a.decision.at - b.decision.at);
+}

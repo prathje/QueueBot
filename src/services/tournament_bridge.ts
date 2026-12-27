@@ -241,6 +241,18 @@ export class TournamentBridge implements TournamentPorts {
     return ordinals;
   }
 
+  async ratedQueueMatches(playerId: string, atMost: number): Promise<number> {
+    const found = await MatchResult.find({
+      gamemodeId: this.options.gamemodeId,
+      players: playerId,
+      rated: { $ne: false },
+      tournamentId: null,
+    })
+      .limit(atMost)
+      .lean();
+    return found.length;
+  }
+
   async storedResults(tournamentId: string): Promise<StoredGameResult[]> {
     const results = await MatchResult.find({
       tournamentId,

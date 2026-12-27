@@ -2,11 +2,16 @@
  * The council election of a tournament. Pure: no Discord, no store, no clock.
  *
  * Signed-up players stand, and every signed-up player has one vote. It is counted when check-in closes, among those
- * who are really there: candidates and voters have to have checked in. An account that is only signed up to vote is
- * therefore worth nothing unless somebody sits there and plays with it. A candidate needs at least one vote of
- * somebody else; where votes are equal, who stood first is ahead.
+ * who really play: candidates and voters have to have checked in and got a place in a team. An account that is only
+ * signed up to vote, or checks in at the end of the waitlist, is therefore worth nothing unless somebody sits there
+ * and plays with it. A candidate needs at least one vote of somebody else; where votes are equal, who stood first is
+ * ahead.
  *
- * What the winners get (access to the council channel) is seats.ts.
+ * The result keeps everybody who got enough votes, also who was taken out by the council, and who has a seat follows
+ * from it each time it is asked (`seatedBy`). So a decision about a candidate has the same effect, and can be taken
+ * back with the same effect, whether it is made before the votes are counted or long after.
+ *
+ * What the elected get (access to the council channel) is seats.ts.
  */
 import { isActive } from './enrolment';
 import type { ServiceMeta } from './meta';
@@ -21,13 +26,19 @@ export interface Election {
   closed?: true;
   /** Taken out by the council: not elected, and without a seat if they were. */
   barred?: string[];
-  /** Set at the start. `winners` empty: nobody was elected, the council stays as it is. */
-  result?: { at: number; winners: Array<{ playerId: string; votes: number }>; candidates: number };
-  /** Winners who left the server: their seat does not wait for them. */
-  left?: string[];
+  /** Set at the start. */
+  result?: ElectionResultRecord;
 }
 
-export const MAX_CANDIDATES = 25;
+export interface ElectionResultRecord {
+  at: number;
+  /** Who was elected at that moment, for the announcement. Empty: nobody, the council stays as it is. */
+  winners: Array<{ playerId: string; votes: number }>;
+  candidates: number;
+  /** Everybody with enough votes, the best first, barred or not. Absent in a result of an older bot. */
+  ranking?: Array<{ playerId: string; votes: number }>;
+  seats?: number;
+}
 
 const has = (object: object, key: string): boolean => Object.prototype.hasOwnProperty.call(object, key);
 const signedUp = (meta: ServiceMeta, playerId: string): boolean =>
@@ -46,7 +57,7 @@ export const voteOf = (meta: ServiceMeta, playerId: string): string | null => {
   return has(votes, playerId) && candidatesOf(meta).includes(votes[playerId]) ? votes[playerId] : null;
 };
 
-export type ElectionRefusal = 'notEnrolled' | 'closed' | 'barred' | 'standsAlready' | 'standsNot' | 'tooMany' | 'stale';
+export type ElectionRefusal = 'notEnrolled' | 'closed' | 'barred' | 'standsAlready' | 'standsNot' | 'stale';
 export type ElectionResult = { ok: true; meta: ServiceMeta } | { ok: false; refusal: ElectionRefusal };
 const refuse = (refusal: ElectionRefusal): ElectionResult => ({ ok: false, refusal });
 const refusalFor = (meta: ServiceMeta, playerId: string): ElectionRefusal | null =>
@@ -58,12 +69,14 @@ export function stand(meta: ServiceMeta, playerId: string, at: number): Election
   const election = electionOf(meta);
   if (election.barred?.includes(playerId)) return refuse('barred');
   if (has(election.candidates, playerId)) return refuse('standsAlready');
-  if (candidatesOf(meta).length >= MAX_CANDIDATES) return refuse('tooMany');
   const candidates = { ...election.candidates, [playerId]: { at, seq: election.nextSeq } };
   return { ok: true, meta: { ...meta, election: { ...election, candidates, nextSeq: election.nextSeq + 1 } } };
 }
 
-/** The votes for them are gone: who stands again starts at the end, without votes. */
+/**
+ * The votes for them are gone: who stands again starts at the end, without votes. Whether the council took them out is
+ * another matter, and stays.
+ */
 export function standDown(meta: ServiceMeta, playerId: string): ElectionResult {
   const election = electionOf(meta);
   if (election.closed) return refuse('closed');
@@ -88,9 +101,10 @@ export function elect(meta: ServiceMeta, playerId: string, candidate: string | n
 export function standings(
   meta: ServiceMeta,
   counts: (playerId: string) => boolean = (playerId) => signedUp(meta, playerId),
+  candidates: readonly string[] = candidatesOf(meta),
 ): Array<{ playerId: string; votes: number; others: number }> {
   const votes = Object.entries(electionOf(meta).votes).filter(([voter]) => counts(voter));
-  return candidatesOf(meta)
+  return candidates
     .filter(counts)
     .map((playerId) => {
       const own = votes.filter(([, candidate]) => candidate === playerId);
@@ -99,15 +113,45 @@ export function standings(
     .sort((a, b) => b.votes - a.votes); // stable: who stood first
 }
 
-export function countElection(meta: ServiceMeta, seats: number, gone: ReadonlySet<string>, at: number): Election {
-  const present = (playerId: string): boolean =>
-    signedUp(meta, playerId) && meta.enrolments[playerId].checkedInAt != null && !gone.has(playerId);
-  const winners = standings(meta, present)
+/**
+ * Counts the votes. `admitted`: the players of the teams that play. Only they elect and are elected: neither who is not
+ * there nor who only waits as a substitute.
+ */
+export function countElection(
+  meta: ServiceMeta,
+  seats: number,
+  admitted: ReadonlySet<string>,
+  gone: ReadonlySet<string>,
+  at: number,
+): Election {
+  const election = electionOf(meta);
+  const plays = (playerId: string): boolean =>
+    signedUp(meta, playerId) && admitted.has(playerId) && !gone.has(playerId);
+  // The council's decisions left aside: they are applied when it is asked who has a seat.
+  const everybody = candidatesOf({ ...meta, election: { ...election, barred: [] } });
+  const ranking = standings(meta, plays, everybody)
     .filter((candidate) => candidate.others > 0)
-    .slice(0, seats)
     .map(({ playerId, votes }) => ({ playerId, votes }));
-  return { ...electionOf(meta), result: { at, winners, candidates: candidatesOf(meta).length } };
+  const elected = seatedBy(idsOf(ranking), seats, new Set(election.barred));
+  const winners = ranking.filter(({ playerId }) => elected.includes(playerId));
+  return { ...election, result: { at, winners, candidates: candidatesOf(meta).length, ranking, seats } };
 }
+
+const idsOf = (list: ReadonlyArray<{ playerId: string }>): string[] => list.map(({ playerId }) => playerId);
+
+/** Who of the ranking has a seat when the council has taken `out` out: the best of the others. */
+export const seatedBy = (ranking: readonly string[], seats: number, out: ReadonlySet<string>): string[] =>
+  ranking.filter((playerId) => !out.has(playerId)).slice(0, seats);
+
+/** The result as the seats need it, also that of an older bot. */
+export const rankingOf = ({
+  ranking,
+  seats,
+  winners,
+}: ElectionResultRecord): { ranking: string[]; places: number } => ({
+  ranking: idsOf(ranking ?? winners),
+  places: seats ?? winners.length,
+});
 
 /** Null: it is closed (or open) already, or over. */
 export function setClosed(meta: ServiceMeta, closed: boolean): ServiceMeta | null {
@@ -116,23 +160,11 @@ export function setClosed(meta: ServiceMeta, closed: boolean): ServiceMeta | nul
   return { ...meta, election: closed ? { ...election, closed: true } : election };
 }
 
-/** Null: they do not stand and hold no seat, or are out (or in) already. */
+/** Null: they are out (or in) already. Goes by the player, whether they stand at the moment or not. */
 export function setBarred(meta: ServiceMeta, playerId: string, barred: boolean): ServiceMeta | null {
   const election = electionOf(meta);
   const list = election.barred ?? [];
-  if (!has(election.candidates, playerId) || list.includes(playerId) === barred) return null;
+  if (list.includes(playerId) === barred) return null;
   const next = barred ? [...list, playerId] : list.filter((other) => other !== playerId);
   return { ...meta, election: { ...election, barred: next } };
-}
-
-/**
- * Who has a seat by this election, null when it changes nothing about the council: it is not counted yet, or nobody
- * was elected. A seat ends when its holder is out of the tournament, left the server, or the council took it.
- */
-export function seatHolders(meta: ServiceMeta, takesPart: (playerId: string) => boolean): string[] | null {
-  const { result, barred, left } = electionOf(meta);
-  if (!result || result.winners.length === 0) return null;
-  return result.winners
-    .map((winner) => winner.playerId)
-    .filter((playerId) => takesPart(playerId) && !barred?.includes(playerId) && !left?.includes(playerId));
 }

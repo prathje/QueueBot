@@ -8,11 +8,11 @@
  */
 import { Guild, GuildMember, PermissionFlagsBits } from 'discord.js';
 import type { TournamentRecord } from '../storage/types';
-import { candidatesOf, elect, stand, standDown } from './election';
+import { elect, stand, standDown } from './election';
 import { isActive, markNotified } from './enrolment';
-import { proposeMap, voteMaps } from './map_vote';
+import { mapMenus, proposeMap, voteMaps } from './map_vote';
 import type { ServiceMeta } from './meta';
-import { electionPanel, mapPanel, PLAYER_TEXT, teamNameForm, teamPanel } from './player_render';
+import { candidatePage, electionPanel, mapPanel, PLAYER_TEXT, teamNameForm, teamPanel } from './player_render';
 import { capacityRulesOf, settingsOf, signUpOpen, TEXT } from './render';
 import { RunSettings, runSettingsOf } from './running';
 import type { ButtonAction, ButtonContext, ButtonReply } from './service';
@@ -71,7 +71,10 @@ export class PlayerDesk {
     const maps = (step: (context: ButtonContext, playerId: string) => Promise<string | null>): ButtonAction =>
       any(async (context) => this.mapPanel(context, await step(context, context.interaction.user.id)));
     const election = (step: (context: ButtonContext, playerId: string) => Promise<string | null>): ButtonAction =>
-      any(async (context) => this.electionPanel(context, await step(context, context.interaction.user.id)));
+      any(async (context) => {
+        const notice = await step(context, context.interaction.user.id);
+        return this.electionPanel(context, notice, /^\d{1,4}$/.test(context.arg ?? '') ? Number(context.arg) : 0);
+      });
     return {
       mm: maps(async () => null),
       mp: maps(async (context, playerId) => {
@@ -89,7 +92,12 @@ export class PlayerDesk {
       mv: maps(async (context, playerId) => {
         const wanted = picked(context);
         if (!wanted) return TEXT.unknownAction;
-        const change = (meta: ServiceMeta) => voteMaps(meta, playerId, wanted);
+        const change = (meta: ServiceMeta) => {
+          const menus = mapMenus(meta);
+          const offered =
+            menus.length > 1 ? menus.find(({ from }) => String(from) === (context.arg ?? '0')) : undefined;
+          return voteMaps(meta, playerId, wanted, offered?.maps);
+        };
         return this.decide(context, 'mapVoting', change, PLAYER_TEXT.mapRefusal, PLAYER_TEXT.votedMaps(wanted.length));
       }),
       em: election(async () => null),
@@ -248,14 +256,16 @@ export class PlayerDesk {
     return mapPanel(context.tournamentId, found.meta, context.interaction.user.id, known, mapPoolSize, notice);
   }
 
-  private async electionPanel(context: ButtonContext, notice: string | null): Promise<ButtonReply> {
+  private async electionPanel(context: ButtonContext, notice: string | null, page: number): Promise<ButtonReply> {
     const found = await this.host.read(context.tournamentId);
     if (!found) return TEXT.unknownTournament;
     const refusal = this.refusal(found.meta, found.record, 'councilElection');
     if (refusal) return refusal;
-    const names = new Map(Object.entries(await this.host.lookUpNames(candidatesOf(found.meta))));
+    const { shown } = candidatePage(found.meta, page);
+    const names = new Map(Object.entries(await this.host.lookUpNames(shown)));
     const { councilSeats } = runSettingsOf(settingsOf(found.record));
-    return electionPanel(context.tournamentId, found.meta, context.interaction.user.id, councilSeats, notice, names);
+    const playerId = context.interaction.user.id;
+    return electionPanel(context.tournamentId, found.meta, playerId, councilSeats, notice, names, page);
   }
 
   private async changeTeam(

@@ -8,9 +8,9 @@ import type { StatusPayload } from './render';
 import { discordTime, discordTimeWithRelative } from './time';
 import { countVoters, votersOf } from './weekly';
 
-const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
+const plural = (count: number, word: string, many = `${word}s`): string => `${count} ${count === 1 ? word : many}`;
 
-export const playersNeeded = (poll: Poll): number => poll.minTeams * poll.teamSize;
+export const playersNeeded = (poll: Pick<Poll, 'minTeams' | 'teamSize'>): number => poll.minTeams * poll.teamSize;
 
 /** One line per time: at most 25 of them, some 60 characters each. */
 function slotLines(poll: Poll): string {
@@ -34,6 +34,11 @@ export function renderPoll(poll: Poll, mode: string, now: number): StatusPayload
       `Pick **every** time you could play (${size}). You can change your picks until the poll closes ` +
         `${discordTimeWithRelative(poll.closesAt)}.`,
       `The time with the most players wins if at least **${needed} players** picked it.`,
+      ...(poll.minMatches
+        ? [
+            `Only votes of players with at least ${plural(poll.minMatches, 'rated queue match', 'rated queue matches')} here count.`,
+          ]
+        : []),
     );
   } else if (poll.state === 'open') {
     lines.push(
@@ -143,6 +148,9 @@ export const POLL_TEXT = {
   notMember: 'Only members of this server can vote.',
   malformed: 'That is not one of the times of this poll.',
   notStored: '⚠️ Your vote may not have been saved (the storage failed). Please try again in a moment.',
+  tooNew: (played: number, needed: number): string =>
+    `⚠️ They do not count yet: you have ${played} of the ${needed} rated queue matches in this gamemode that a vote ` +
+    'needs. They count if you have them when the poll closes.',
   picks(poll: Poll, playerId: string): string {
     const picks = Object.prototype.hasOwnProperty.call(poll.votes, playerId) ? poll.votes[playerId] : {};
     const times = Object.keys(picks)

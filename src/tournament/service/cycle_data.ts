@@ -3,6 +3,7 @@
  * weekly tournament. Plain JSON with string ids and epoch milliseconds, versioned like the meta of a tournament.
  */
 import { MetaVersionError } from './meta';
+import type { PostRecord } from './seat_record';
 import type { Ballots } from './weekly';
 
 export const CYCLE_VERSION = 1;
@@ -17,7 +18,13 @@ export interface PollAction {
   by: string;
   /** When the poll was to close and to be decided. */
   before: { closesAt: number; decidesAt: number };
-  undoneBy?: { by: string; at: number };
+  /** ... and when it was decided instead. */
+  decidesAt?: number;
+  /** `best`: by the bot, because the most popular time had only so many votes. */
+  undoneBy?: { by: string; at: number; best?: number };
+  /** The posts in the council channel about it and about its undo. */
+  post?: PostRecord;
+  undoPost?: PostRecord;
 }
 
 /**
@@ -43,6 +50,8 @@ export interface Poll extends Ballots {
   slots: number[];
   teamSize: number;
   minTeams: number;
+  /** Rated queue matches a player needs for their vote to count. Absent: none. */
+  minMatches?: number;
   messageId: string | null;
   consoleId: string | null;
   actions: PollAction[];
@@ -52,6 +61,9 @@ export interface Poll extends Ballots {
   /** What is left to do once it is over; the poll is done with when all of it is. */
   told?: { players?: boolean; channel?: boolean; message?: boolean };
 }
+
+/** What is left of a poll for the posts about the council's decisions. */
+export type ClosedPoll = Pick<Poll, 'id' | 'minTeams' | 'teamSize' | 'actions'>;
 
 /**
  * What is left to do after a decision about a tournament that is over (and stays over). No tick looks at such a
@@ -69,6 +81,8 @@ export interface CycleData {
   poll: Poll | null;
   /** Ids of the polls before. */
   past: string[];
+  /** Polls before that were closed early, as long as a post about that is missing. */
+  unposted?: ClosedPoll[];
   /** By tournament. */
   followUps?: Record<string, FollowUp>;
   /** Whatever else is stored (by other parts of the layer) stays. */
@@ -84,11 +98,27 @@ export function parseCycle(data: Record<string, unknown> | null): CycleData {
   return data as unknown as CycleData;
 }
 
-export const withPoll = (data: CycleData, poll: Poll): CycleData => ({
-  ...data,
-  poll,
-  past: data.poll && data.poll.id !== poll.id ? [...data.past, data.poll.id].slice(-PAST_POLLS) : data.past,
-});
+/** Whether something about these actions is not posted yet. */
+export const hasPostsLeft = (actions: readonly PollAction[]): boolean =>
+  actions.some(
+    ({ post, undoneBy, undoPost }) =>
+      !post || (undoneBy !== undefined && (!undoPost || (post.id !== null && !post.undone))),
+  );
+
+/** Replaces the poll by a new one. */
+export function withPoll(data: CycleData, poll: Poll): CycleData {
+  const old = data.poll;
+  if (!old || old.id === poll.id) return { ...data, poll };
+  const { id, minTeams, teamSize, actions } = old;
+  return {
+    ...data,
+    poll,
+    past: [...data.past, id].slice(-PAST_POLLS),
+    ...(hasPostsLeft(actions)
+      ? { unposted: [...(data.unposted ?? []), { id, minTeams, teamSize, actions }].slice(-3) }
+      : {}),
+  };
+}
 
 export const pollIsDone = ({ state, told }: Poll): boolean =>
   state !== 'open' && told?.players === true && told.channel === true && told.message === true;

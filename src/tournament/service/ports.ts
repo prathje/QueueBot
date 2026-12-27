@@ -113,6 +113,10 @@ export interface TournamentPorts {
   /** Rating ordinal of each player in this gamemode; a player without a rating is left out. */
   ratingOrdinals(playerIds: readonly string[]): Promise<Map<string, number>>;
   /**
+   * How many rated queue matches (no tournament games) the player played in this gamemode; counting stops at `atMost`.
+   */
+  ratedQueueMatches(playerId: string, atMost: number): Promise<number>;
+  /**
    * The stored results of this tournament's games that were not settled yet, oldest first. Used to recover after a
    * crash. A result that was accepted or refused once is never in here again, whatever happens to the log later.
    */

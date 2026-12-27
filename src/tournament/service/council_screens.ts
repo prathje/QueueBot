@@ -57,12 +57,26 @@ import {
   warningLines,
 } from './council_render';
 import { applyEffect, CouncilEffect, isBeforeStartOnly } from './effects';
-import { electionOf, seatHolders, standings } from './election';
+import { electionOf, standings } from './election';
+import type { CycleData } from './cycle_data';
+import { cycleDecisions } from './cycle_decisions';
 import { activeEnrolments, applyEnrolment, CapacityRules } from './enrolment';
 import { openProposals, rankMaps } from './map_vote';
 import { MAX_START_AHEAD_MS } from './limits';
 import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
 import { participantsOf, RunSettings, runSettingsOf, standbyInUse } from './running';
+import {
+  changeLines,
+  electionViewOf,
+  holdersOf,
+  isCurrentElection,
+  SeatAction,
+  seatActionsOf,
+  seatsOf,
+  takeSeatBack,
+  withElection,
+  withSeatAction,
+} from './seat_record';
 import { beforeStart, MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './start_times';
 import { allTeams, membersOf, teamById } from './teams';
 import { discordTime, discordTimeWithRelative, parseLocalDateTime, START_FORMAT } from './time';
@@ -82,7 +96,15 @@ export interface FlowContext {
   live: ReadonlyMap<string, { matchId: string; gameNumber: number; state: string }>;
   /** Display names for the menus (they cannot show mentions). */
   names: ReadonlyMap<string, string>;
+  /** What is stored for the gamemode: the seats of the council outlive the tournament. */
+  cycle: CycleData;
 }
+
+/** Everything the council decided: about this tournament, the poll and the seats of the council. Oldest first. */
+export const allDecisionsOf = (ctx: Pick<FlowContext, 'state' | 'meta' | 'cycle'>): Decision[] =>
+  [...decisionsOf(ctx.state, ctx.meta), ...cycleDecisions(ctx.cycle).map(({ decision }) => decision)].sort(
+    (a, b) => a.at - b.at,
+  );
 
 export interface Option {
   value: string;
@@ -106,7 +128,11 @@ export type Execution =
         'type' | 'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'target' | 'effect' | 'checkins'
       >;
       change(meta: ServiceMeta, now: number): ServiceMeta | null;
+      /** It still matters when the tournament is over. */
+      whenOver?: boolean;
     }
+  /** A decision about a seat in the council, recorded with the gamemode as a SeatAction. */
+  | { kind: 'seat'; action: Pick<SeatAction, 'type' | 'target' | 'playerId' | 'tournamentId'> }
   | { kind: 'force'; matchId: string; team: 1 | 2 }
   | { kind: 'restart'; matchId: string; title: string }
   | { kind: 'cancel' };
@@ -396,28 +422,66 @@ function votesScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const [key] = path;
   const open = beforeStart(meta, ctx.now);
   const election = electionOf(meta);
+  const counted = election.result !== undefined || meta.phase === 'cancelled' || meta.phase === 'completed';
+  const seats = seatsOf(ctx.cycle);
   if (key === undefined) {
-    const candidates = election.result
-      ? (seatHolders(meta, () => true) ?? []).map((playerId) => ({ playerId, votes: null }))
-      : standings(meta);
+    // Who was taken out and can come back: by the decision that stands about them.
+    const out = [
+      ...(meta.council?.actions ?? []).flatMap(({ id, effect, type, undoneBy }) =>
+        type === 'effect' && !undoneBy && effect?.kind === 'candidateOut' && (!counted || currentElection(ctx))
+          ? [{ id, playerId: effect.playerId }]
+          : [],
+      ),
+      ...seatActionsOf(ctx.cycle)
+        .filter(
+          ({ type, undoneBy, tournamentId }) => type === 'out' && !undoneBy && tournamentId === seats?.tournamentId,
+        )
+        .map(({ id, playerId }) => ({ id, playerId })),
+    ];
+    const own = seats?.tournamentId === ctx.record.id;
     return menu(
-      '**Maps & election** — pick a map to take it out of the vote, or a player to take them out of the election' +
-        `${election.result ? ' (they lose their seat in the council)' : ''}.`,
+      counted
+        ? '**Council seats** — pick a player to take away the seat they were elected into, or to give it back.'
+        : '**Maps & election** — pick a map to take it out of the vote, or a player to take them out of the election.',
       [
         ...(open && !election.closed ? [{ value: 'close', label: 'Close the election now' }] : []),
-        ...candidates.map(({ playerId, votes }) => ({
+        ...(counted ? [] : standings(meta)).map(({ playerId, votes }) => ({
           value: `out:${playerId}`,
           label: nameOf(ctx, playerId),
-          description: votes === null ? 'elected' : `candidate, votes: ${votes}`,
+          description: `candidate, votes: ${votes}`,
         })),
         ...(open ? rankMaps(meta) : []).map((proposal) => ({
           value: `map:${proposal.map}`.slice(0, 100),
           label: `Map ${plainName(proposal.map, 60)}`,
           description: `votes: ${proposal.votes}`,
         })),
+        ...holdersOf(ctx.cycle).map((playerId) => ({
+          value: `seat:${playerId}`,
+          label: `${own ? '' : 'Seat: '}${nameOf(ctx, playerId)}`,
+          description: own ? 'elected, has a seat in the council' : 'has a seat in the council since the last election',
+        })),
+        ...out.map(({ id, playerId }) => ({
+          value: `back:${id}`,
+          label: `Bring back ${nameOf(ctx, playerId)}`,
+          description: 'taken out by the council',
+        })),
       ],
-      'Pick a map or a player',
+      counted ? 'Pick a player' : 'Pick a map or a player',
     );
+  }
+  if (key.startsWith('back:')) return undoScreen(ctx, key.slice(5));
+  if (key.startsWith('seat:')) {
+    const playerId = key.slice(5);
+    if (!seats || !holdersOf(ctx.cycle).includes(playerId)) return text(STALE);
+    const action = { type: 'out' as const, playerId, tournamentId: seats.tournamentId };
+    return confirm({
+      title: `Take <@${playerId}> out of the council election: they lose their seat`,
+      lines: changeLines(ctx.cycle, withSeatAction(ctx.cycle, { ...action, at: 0, by: '' }), playerId),
+      undo: 'Undo gives the seat back, until the next election. Access an administrator took away is not given back.',
+      danger: true,
+      fingerprint: `seat:${playerId}:${seats.tournamentId}`,
+      execute: { kind: 'seat', action },
+    });
   }
   if (key === 'close') {
     return effectProposal(
@@ -437,11 +501,7 @@ function votesScreen(ctx: FlowContext, path: readonly string[]): Screen {
       { kind: 'candidateOut', playerId },
       {
         title: `Take <@${playerId}> out of the council election`,
-        lines: [
-          election.result
-            ? 'The access the bot gave them is taken back. Access given by an administrator stays.'
-            : 'They cannot stand again. The votes for them do not count.',
-        ],
+        lines: ['They cannot stand again. The votes for them do not count.'],
         undo: 'Undo lets them back in, with their votes.',
         danger: true,
       },
@@ -461,6 +521,12 @@ function votesScreen(ctx: FlowContext, path: readonly string[]): Screen {
   );
 }
 
+/** Whether the seats go by the election of this tournament (or would, if it gave somebody one). */
+const currentElection = ({ meta, record, cycle }: FlowContext): boolean => {
+  const { result } = electionOf(meta);
+  return result !== undefined && isCurrentElection(cycle, record.id, result.at);
+};
+
 /** A decision about what the players decide themselves, see effects.ts. */
 function effectProposal(
   ctx: FlowContext,
@@ -468,7 +534,7 @@ function effectProposal(
   shown: Pick<Proposal, 'title' | 'lines' | 'undo' | 'danger'>,
 ): Screen {
   const possible = (meta: ServiceMeta, now: number): boolean =>
-    beforeStart(meta, now) || (!isBeforeStartOnly(effect) && (meta.phase === 'checkin' || meta.phase === 'running'));
+    beforeStart(meta, now) || (!isBeforeStartOnly(effect) && meta.phase === 'checkin');
   if (!possible(ctx.meta, ctx.now)) {
     return text('The tournament has started (or is over): this cannot be changed any more.');
   }
@@ -1143,11 +1209,21 @@ const alreadyUndone = (decision: Decision): string =>
   `\`${decision.id}\` was undone already by <@${decision.undone?.by}> (\`${decision.undone?.id}\`). To bring it back, undo ` +
   `\`${decision.undone?.id}\`.`;
 
+/** What the undo of a decision about a candidate does to the seats, once the votes are counted. */
+function seatLines(ctx: FlowContext, after: ServiceMeta, effect: CouncilEffect | undefined): string[] {
+  if (effect?.kind !== 'candidateOut' && effect?.kind !== 'candidateBack') return [];
+  const view = electionViewOf(ctx.record.id, after, ctx.state);
+  if (!view) return [];
+  return changeLines(ctx.cycle, withElection(ctx.cycle, view, '', () => false) ?? ctx.cycle, effect.playerId);
+}
+
 function undoScreen(ctx: FlowContext, id: string): Screen {
   const { state, meta, rules, now } = ctx;
-  const decision = findDecision(decisionsOf(state, meta), id);
+  const decision = findDecision(allDecisionsOf(ctx), id);
   if (!decision) return text(`There is no decision \`${inlineName(id, 20)}\` in this tournament that could be undone.`);
   if (decision.undone) return text(alreadyUndone(decision).replace('<@system>', 'the bot'));
+  if (/^p\d/.test(decision.id))
+    return text('This is undone (or done again) with the button on the message of the poll.');
   if (!decision.undoable) return text(`\`${decision.id}\` cannot be undone: the match it ended is gone.`);
   const who =
     decision.actor === 'system' ? 'the bot' : /^\d+$/.test(decision.actor) ? `<@${decision.actor}>` : 'somebody';
@@ -1182,11 +1258,24 @@ function undoScreen(ctx: FlowContext, id: string): Screen {
     });
   }
 
-  const taken = takeBack(meta, decision.id, rules, now);
+  if (/^s\d/.test(decision.id)) {
+    const back = takeSeatBack(ctx.cycle, decision.id);
+    if ('refusal' in back) return text(back.refusal);
+    return confirm({
+      title,
+      lines: back.lines,
+      undo: 'This undo can be undone itself.',
+      fingerprint,
+      execute: { kind: 'seat', action: back.action },
+    });
+  }
+
+  const inForce = currentElection(ctx);
+  const taken = takeBack(meta, decision.id, rules, now, inForce);
   if ('refusal' in taken) return text(taken.refusal);
   return confirm({
     title,
-    lines: taken.lines,
+    lines: [...taken.lines, ...seatLines(ctx, taken.meta, taken.action.effect)],
     undo: 'This undo can be undone itself.',
     // What it does has to be what was shown; the minutes until the start are not.
     fingerprint: `${fingerprint}:${JSON.stringify([taken.lines.length, taken.action.effect, meta.startAt, taken.action.enrolment?.status])}`,
@@ -1194,9 +1283,10 @@ function undoScreen(ctx: FlowContext, id: string): Screen {
       kind: 'meta',
       action: { type: 'undo', target: decision.id, ...taken.action },
       change: (current, at) => {
-        const fresh = takeBack(current, decision.id, rules, at);
+        const fresh = takeBack(current, decision.id, rules, at, inForce);
         return 'refusal' in fresh ? null : fresh.meta;
       },
+      ...(inForce ? { whenOver: true } : {}),
     },
   });
 }

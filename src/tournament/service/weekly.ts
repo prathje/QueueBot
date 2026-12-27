@@ -35,6 +35,8 @@ export interface WeeklySettings {
   lockDelayMs: number;
   /** So many full teams must have picked a time for it to take place. */
   minTeams: number;
+  /** Rated queue matches a player needs for their vote to count; 0: none. */
+  minMatches: number;
   autoEnrolVoters: boolean;
   checkinMinutes: number;
   nameTemplate: string;
@@ -55,6 +57,7 @@ export function weeklySetupOf(gamemode: GamemodeConfig): WeeklySetup {
     slots: [...(config.slots ?? DEFAULT_SLOTS)],
     lockDelayMs: (config.lockDelayMinutes ?? 0) * 60_000,
     minTeams: config.minTeams ?? 4,
+    minMatches: config.minRatedMatchesToVote ?? 0,
     autoEnrolVoters: config.autoEnrolVoters ?? gamemode.tournament?.settings?.base?.autoEnrollVoters ?? true,
     checkinMinutes: config.checkInMinutes ?? gamemode.tournament?.checkinMinutes ?? DEFAULT_CHECKIN_MINUTES,
     nameTemplate: config.nameTemplate ?? DEFAULT_WEEKLY_NAME,
@@ -73,6 +76,7 @@ export function weeklySetupOf(gamemode: GamemodeConfig): WeeklySetup {
   }
   if (!whole(settings.lockDelayMs / 60_000, 0, 24 * 60)) issues.push('lockDelayMinutes must be from 0 to 1440');
   if (!whole(settings.minTeams, 2, 64)) issues.push('minTeams must be from 2 to 64');
+  if (!whole(settings.minMatches, 0, 1000)) issues.push('minRatedMatchesToVote must be from 0 to 1000');
   if (!whole(settings.checkinMinutes, 1, MAX_CHECKIN_MINUTES)) issues.push('checkInMinutes is out of range');
   if (!settings.nameTemplate.includes('{number}')) issues.push('nameTemplate has to contain {number}');
   if (weeklyName(settings.nameTemplate, 'x'.repeat(20), 9999).length > MAX_NAME_LENGTH) {
@@ -94,9 +98,11 @@ export function nextMoment(moment: WeeklyMoment, after: number, timezone: string
     if (WEEKDAYS[day.getUTCDay()] !== moment.weekday) continue;
     const date = day.toISOString().slice(0, 10);
     const two = (value: number): string => String(value).padStart(2, '0');
-    // The hour that is skipped in spring does not exist: then it is an hour later.
+    // The hour that is skipped in spring does not exist: then it is an hour later, which can be the next day.
     const exact = parseLocalDateTime(`${date} ${two(hour)}:${two(minute)}`, timezone);
-    const at = exact.ok ? exact : parseLocalDateTime(`${date} ${two((hour + 1) % 24)}:${two(minute)}`, timezone);
+    const tomorrow = new Date(day.getTime() + DAY_MS).toISOString().slice(0, 10);
+    const later = hour === 23 ? `${tomorrow} 00:${two(minute)}` : `${date} ${two(hour + 1)}:${two(minute)}`;
+    const at = exact.ok ? exact : parseLocalDateTime(later, timezone);
     if (at.ok && at.at > after) return at.at;
   }
   throw new Error(`no ${moment.weekday} ${moment.time} in ${timezone}`);

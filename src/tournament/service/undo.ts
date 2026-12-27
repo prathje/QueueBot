@@ -46,7 +46,8 @@ export type TakenBack =
 
 const STARTED = 'The tournament has started (or is over): this cannot be undone any more.';
 
-export function takeBack(meta: ServiceMeta, id: string, rules: CapacityRules, now: number): TakenBack {
+/** `inForce`: the votes for the council are counted, and the seats go by this election: who is in it still matters. */
+export function takeBack(meta: ServiceMeta, id: string, rules: CapacityRules, now: number, inForce = false): TakenBack {
   const actions = [...(meta.council?.actions ?? [])];
   const target = actions.find((action) => action.id === id);
   if (!target || target.undoneBy) return { refusal: 'There is nothing to undo here (any more).' };
@@ -58,7 +59,7 @@ export function takeBack(meta: ServiceMeta, id: string, rules: CapacityRules, no
   }
   const after = [...actions];
   toggle(after, id, 'next');
-  if (root.effect) return takeBackEffect(meta, root.effect, after, rules, now);
+  if (root.effect) return takeBackEffect(meta, root.effect, after, rules, now, inForce);
   if (root.playerId !== undefined) return takeBackRemoval(meta, target, root, after, rules, now);
   if (root.before) return takeBackMove(meta, target, actions, after, now);
   return { refusal: 'This cannot be undone: the match it ended is gone.' };
@@ -109,6 +110,7 @@ function applies(meta: ServiceMeta, effect: CouncilEffect): boolean {
 const INSTEAD: Partial<Record<CouncilEffect['kind'], string>> = {
   teamDissolved: 'The teams are made: change them with **Players & teams** on the console.',
   mapRemoved: 'The maps of the tournament are fixed.',
+  candidateOut: 'The votes were never counted, or another election has replaced this one.',
   electionClosed: 'The votes are counted. An administrator can give somebody access to this channel.',
 };
 
@@ -118,10 +120,11 @@ function takeBackEffect(
   after: readonly CouncilAction[],
   rules: CapacityRules,
   now: number,
+  inForce: boolean,
 ): TakenBack {
   const key = keyOf(decided);
   const early = beforeStart(meta, now);
-  if (!early && (isBeforeStartOnly(decided) || (meta.phase !== 'checkin' && meta.phase !== 'running'))) {
+  if (!early && (isBeforeStartOnly(decided) || !(inForce || meta.phase === 'checkin'))) {
     return { refusal: `${STARTED} ${INSTEAD[decided.kind] ?? ''}`.trim() };
   }
   const standing = after.filter(

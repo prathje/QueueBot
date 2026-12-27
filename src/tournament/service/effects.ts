@@ -83,6 +83,9 @@ export function applyEffect(effect: CouncilEffect, meta: ServiceMeta, rules: { t
   }
 }
 
-/** A seat in the council can be taken and given back until the tournament is over, everything else until it starts. */
+/**
+ * Who is in the election still matters when the votes are counted, for as long as its seats last (see seat_record.ts).
+ * Everything else is settled at the start.
+ */
 export const isBeforeStartOnly = (effect: CouncilEffect): boolean =>
   effect.kind !== 'candidateOut' && effect.kind !== 'candidateBack';

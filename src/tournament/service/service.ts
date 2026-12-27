@@ -127,9 +127,12 @@ import {
   TEXT,
   withdrawConfirmRow,
 } from './render';
-import { countElection, electionOf, seatHolders } from './election';
+import { countElection, electionOf } from './election';
 import { chosenMaps, mapVoteOf } from './map_vote';
-import { syncSeats } from './seats';
+import { customIdsOf, OwnPosts } from './own_posts';
+import { ElectionView, electionViewOf, seatsOf, withElection } from './seat_record';
+import { buttonId } from './ids';
+import { looksOurs, SeatAccess } from './seats';
 import { PlayerDesk } from './player_desk';
 import { PLAYER_TEXT } from './player_render';
 import type { TournamentPorts } from './ports';
@@ -267,8 +270,8 @@ const MAX_ATTEMPTS = 5;
 export const CLICK_TURN_MS = 2500;
 /** Looking up the display names of the players: this many at a time, and no longer than this in total. */
 const NAME_LOOKUPS = 8;
-/** How often it is looked up whether the elected council members are still in the server. */
-const SEATS_CHECK_MS = 5 * 60 * 1000;
+/** The newest election is among the last so many tournaments, or it is stored already. */
+const ELECTIONS_BACK = 5;
 const NAME_LOOKUP_MS = 5 * 1000;
 /** While check-in is open the bot notes this often that it is there, see CheckinRecord. */
 const CHECKIN_NOTE_MS = 60 * 1000;
@@ -421,8 +424,12 @@ export class TournamentService {
    * looked up yet (after a start of the bot).
    */
   private deskId: string | null | undefined = undefined;
-  /** When it was last looked up whether the elected council members are still in the server. */
-  private seatsChecked = 0;
+  /** The access of the elected council members, see seats.ts. */
+  private readonly seatAccess = new SeatAccess();
+  /** What a tournament that is over says about its election may have changed (or is not known, after a start). */
+  private electionsStale = true;
+  /** For finding posts whose ids got lost when the bot went down. */
+  private readonly own: OwnPosts;
   /** The length of the log whose settings are known to be in the meta, see syncSettings. */
   private settingsChecked: { tournamentId: string; events: number } | null = null;
   /** The time poll of the weekly tournament and what comes of it, see weekly_cycle.ts. */
@@ -448,6 +455,7 @@ export class TournamentService {
       this.lock.detached(() => this.kick());
     });
 
+    this.own = new OwnPosts(() => this.client.user?.id);
     this.actions.set('enrol', { run: (context) => this.handleSignUp(context, 'enrol') });
     this.actions.set('withdraw', { run: (context) => this.handleSignUp(context, 'withdraw') });
     this.actions.set('refresh', { run: (context) => this.handleRefresh(context) });
@@ -534,6 +542,9 @@ export class TournamentService {
       teamSize: () => defaultTeamSize(this.gamemode),
       weeklyChannel: () => this.permanentWeekly(),
       councilChannel: () => this.councilChannel(),
+      own: this.own,
+      postDecisions: () => this.desk.requestCycle(),
+      ratedQueueMatches: (playerId, atMost) => this.ports.ratedQueueMatches(playerId, atMost),
       mayDecide: (interaction) => isCouncilMember(this.councilChannel(), memberOf(this.guild, interaction)),
       locked: (work) => this.lock.runExclusive(work),
       detached: (start) => this.lock.detached(start),
@@ -553,6 +564,14 @@ export class TournamentService {
       store: this.store,
       now: () => this.clock.now(),
       channel: () => this.councilChannel(),
+      own: this.own,
+      readCycle: () => this.weekly.read(),
+      changeCycle: (change) => this.lock.runExclusive(() => this.weekly.mutate(change)),
+      decideAboutSeats: (change) =>
+        this.lock.runExclusive(async () => {
+          await this.weekly.mutate(change);
+          await this.runTick();
+        }),
       access: () => this.councilAccess(),
       mayDecide: (member) => isCouncilMember(this.councilChannel(), member),
       lookUpNames: (playerIds) => this.lookUpNames(playerIds),
@@ -577,6 +596,7 @@ export class TournamentService {
         isInMatch: (playerId) => this.ports.isInMatch(playerId),
         syncQueueBlock: (tournament, playerIds) => this.ports.syncQueueBlock(tournament, playerIds),
         ratingOrdinals: (playerIds) => this.ports.ratingOrdinals(playerIds),
+        ratedQueueMatches: (playerId, atMost) => this.ports.ratedQueueMatches(playerId, atMost),
         storedResults: (tournamentId) => this.ports.storedResults(tournamentId),
         // The rating update that follows goes on in the background, after the step.
         settleResult: (matchId, verdict) => this.lock.detached(() => this.ports.settleResult(matchId, verdict)),
@@ -626,7 +646,9 @@ export class TournamentService {
    * whose check-in is far away and where nothing happened for a while: registration can be open for days.
    */
   wantsFrequentTicks(): boolean {
-    if (this.tickFailed || this.followUpsLeft || this.weekly.wantsFrequentTicks()) return true;
+    if (this.tickFailed || this.followUpsLeft || this.weekly.wantsFrequentTicks() || this.desk.isCycleBehind()) {
+      return true;
+    }
     return this.active !== null && !this.isQuiet(this.active.meta);
   }
 
@@ -816,12 +838,13 @@ export class TournamentService {
 
   /** /tournament_log. The caller has checked who asks. */
   async councilLog(page: number): Promise<Panel> {
-    const id = await this.councilTournament();
+    const id = (await this.councilTournament()) ?? (await this.weekly.read()).poll?.id;
     return id ? this.desk.log(id, page) : 'This gamemode has had no tournament yet.';
   }
 
   /** /tournament_undo. The caller has checked who asks. */
   async councilUndo(userId: string, eventId: string): Promise<Panel> {
+    if (/^\s*p\d/.test(eventId)) return this.weekly.undoPanel(eventId.trim());
     const id = await this.councilTournament();
     return id ? this.desk.startUndo(userId, id, eventId) : 'This gamemode has had no tournament yet.';
   }
@@ -1628,6 +1651,7 @@ export class TournamentService {
       if (this.deskId) this.desk.request(this.deskId);
       // Also about a tournament that is over, while another one is active.
       this.desk.requestBehind();
+      this.desk.requestCycle();
     } catch (error) {
       this.tickFailed = true;
       this.busyAt = this.clock.now();
@@ -1642,6 +1666,7 @@ export class TournamentService {
     // Before anything else: an update of the ratings that failed is overdue.
     this.ports.refreshRatings();
     await steps.run('tournament', () => this.tickSteps());
+    await steps.run('council seats', () => this.syncSeats());
     await steps.run('follow-ups', () => this.followUp());
     let created = false;
     await steps.run('weekly', async () => {
@@ -1732,7 +1757,6 @@ export class TournamentService {
     }
     await step('status message', () => this.ensureStatusMessage(current));
     if (current.meta.phase === 'running') {
-      await step('council seats', () => this.syncElected(current));
       // The teams are announced before the first round is.
       await step('announcements', () => this.postAnnouncements(current));
       await step('play', () => this.play(current, (error) => steps.note(error)));
@@ -2321,6 +2345,8 @@ export class TournamentService {
       ...new Set([...Object.keys(mapVoteOf(meta).votes), ...Object.entries(electionOf(meta).votes).flat()]),
     ]);
     const known = knownMapsOf(this.gamemode, settings.teamSize);
+    // From the log: the same after a crash. Who only waits as a substitute has no say in who gets a seat.
+    const admitted = new Set(state.teams.flatMap((team) => team.players));
     const started = await this.mutate(record.id, (current) => {
       if (current.phase !== 'checkin') return null;
       const mapPool = run.mapVoting ? chosenMaps(current, run.mapPoolSize, known, goneVoters) : null;
@@ -2328,7 +2354,9 @@ export class TournamentService {
         ...current,
         phase: 'running',
         run: { startedAt: now, names, announced: {}, ...(mapPool ? { mapPool } : {}) },
-        ...(run.councilElection ? { election: countElection(current, run.councilSeats, goneVoters, now) } : {}),
+        ...(run.councilElection
+          ? { election: countElection(current, run.councilSeats, admitted, goneVoters, now) }
+          : {}),
       };
     });
     if (started.meta.phase !== 'running') return started;
@@ -2399,33 +2427,54 @@ export class TournamentService {
     return gone;
   }
 
-  /** Gives those who were elected their access to the council channel, and takes it from who has no seat any more. */
-  private async syncElected(snapshot: TournamentSnapshot): Promise<TournamentSnapshot | void> {
-    let { meta } = snapshot;
-    const channel = this.permanent?.council;
-    if (!meta.election?.result?.winners.length || !channel) return;
-    const loaded = this.runState?.tournamentId === snapshot.record.id ? this.runState : null;
-    const state = loaded?.state ?? (await loadLog(this.store, snapshot.record.id))?.state;
-    if (!state) return;
-    const present = new Set(participantsOf(state));
-    const holders = (): string[] => seatHolders(meta, (playerId) => present.has(playerId)) ?? [];
+  /**
+   * Whom the newest election gave a seat, and their access to the council channel. In every tick, whether there is a
+   * tournament or not: a seat lasts until the next election.
+   */
+  private async syncSeats(): Promise<void> {
+    const channel = this.councilChannel();
+    const botId = this.client.user?.id;
+    if (!channel || !botId) return;
+    let known: ReturnType<typeof seatsOf>;
+    try {
+      known = seatsOf(await this.weekly.read());
+    } catch (error) {
+      // Written by a newer bot: hands off. The weekly cycle tells the administrators.
+      if (error instanceof MetaVersionError) return;
+      throw error;
+    }
 
-    // An overwrite outlives its member: who left would have the access again when they come back.
-    if (this.clock.now() - this.seatsChecked >= SEATS_CHECK_MS) {
-      this.seatsChecked = this.clock.now();
-      const gone = await this.goneOf(holders());
-      if (gone.size > 0) {
-        snapshot = await this.mutate(snapshot.record.id, (current) =>
-          current.election
-            ? { ...current, election: { ...current.election, left: [...(current.election.left ?? []), ...gone] } }
-            : null,
-        );
-        meta = snapshot.meta;
+    const views: ElectionView[] = [];
+    const active = this.active;
+    if (active?.meta.election?.result) {
+      const { id } = active.record;
+      const run = this.runState?.tournamentId === id ? this.runState : await loadLog(this.store, id);
+      const view = run && electionViewOf(id, active.meta, run.state);
+      if (view) views.push(view);
+    }
+    if (this.electionsStale) {
+      const recent = (await this.store.listRecent(this.gamemode.id, ELECTIONS_BACK)).map((record) => record.id);
+      for (const id of new Set([...recent, ...(known ? [known.tournamentId] : [])])) {
+        const loaded = id === active?.record.id ? null : await this.loadQuietly(id);
+        if (!loaded?.meta.election?.result) continue;
+        const run = await loadLog(this.store, id);
+        const view = run && electionViewOf(id, loaded.meta, run.state);
+        if (view) views.push(view);
       }
     }
-    const host = { channel, now: () => this.clock.now(), mutate: this.weekly.mutate.bind(this.weekly) };
-    await syncSeats(host, snapshot.record.id, holders());
-    return snapshot;
+    // The newest last: that is the one that stays.
+    for (const view of views.sort((a, b) => a.at - b.at)) {
+      await this.weekly.mutate((data) =>
+        withElection(data, view, channel.id, (playerId) => looksOurs(channel, playerId)),
+      );
+    }
+    this.electionsStale = false;
+    await this.seatAccess.sync({
+      channel,
+      botId,
+      now: () => this.clock.now(),
+      mutate: (change) => this.weekly.mutate(change),
+    });
   }
 
   /** Keeps `record.phase` (the store's cache, which lists read) equal to the phase in the meta. */
@@ -2483,9 +2532,15 @@ export class TournamentService {
       }
       // Text only: the pictures follow in a moment, drawn outside the lock.
       const payload = renderStatus(record, meta, this.clock.now(), this.runViewFor(snapshot));
-      message = await channel.send({ ...payload });
+      const prefix = buttonId(record.id, '');
+      const earlier = await this.own.find(
+        channel,
+        (post) => post.embeds.length > 0 && customIdsOf(post).some((customId) => customId.startsWith(prefix)),
+        record.createdAt,
+      );
+      message = earlier ?? (await channel.send({ ...payload }));
       this.unsavedStatusMessage = { tournamentId: record.id, message };
-      this.status.attach(message, payload);
+      this.status.attach(message, earlier ? null : payload);
     }
     const messageId = message.id;
     const stored = await this.mutate(record.id, (current) => ({ ...current, statusMessageId: messageId }));
@@ -2573,6 +2628,13 @@ export class TournamentService {
     if (meta.phase === 'running' && state) due.push('started');
     if (meta.phase === 'completed' && state) due.push('completed');
 
+    /** From when on a post of this kind can be about this occasion: a tournament can be cancelled (or end) twice. */
+    const since = (kind: AnnouncementKind): number => {
+      if (kind === 'cancelled') return meta.cancellation?.at ?? record.createdAt;
+      if (kind === 'completed') return meta.run?.completion?.at ?? record.createdAt;
+      return record.createdAt;
+    };
+
     const posted: Partial<Record<AnnouncementKind, AnnouncementState>> = {};
     const post = async (
       kind: AnnouncementKind,
@@ -2594,8 +2656,13 @@ export class TournamentService {
       // A picture that Discord did not take is left out the next time.
       const files = extra.files && !this.attempts.has(postKey) ? extra.files : null;
       try {
+        // The first line says what it is about; what follows (who is signed up) may have changed since.
+        const text = content();
+        const [line] = text.split('\n');
+        const earlier = await this.own.find(channel, (message) => message.content.split('\n')[0] === line, since(kind));
+        if (earlier) return note(earlier.id);
         const message = await channel.send({
-          content: content(),
+          content: text,
           allowedMentions: extra.roleId ? { roles: [extra.roleId] } : { parse: [] },
           ...(files ? uploadOf(files) : {}),
         });
@@ -2723,7 +2790,10 @@ export class TournamentService {
       this.active = snapshot;
       this.deskId = snapshot.record.id;
       if (appeared) this.stir();
-    } else if (this.active?.record.id === snapshot.record.id) this.active = null;
+    } else if (this.active?.record.id === snapshot.record.id) {
+      this.active = null;
+      this.electionsStale = true;
+    }
     return snapshot;
   }
 
@@ -2770,6 +2840,7 @@ export class TournamentService {
       const result = await this.store.updateMeta(tournamentId, record.metaVersion, stored, this.clock.now());
       if (result.ok) {
         if (record.status === 'active') this.stir();
+        else this.electionsStale = true;
         return this.remember({
           record: { ...record, meta: stored, metaVersion: result.value.metaVersion },
           meta: parseMeta(stored),
@@ -2887,7 +2958,12 @@ export class TournamentService {
       const key = `corrected:${record.id}:${state.events.length}:${where}`;
       if (!this.postedIds.has(key)) {
         try {
-          const message = await channels[where]?.send({ content, allowedMentions: { parse: [] } });
+          const channel = channels[where];
+          const [line] = content.split('\n');
+          // The newest one is what everybody reads: if it says the same, it is there.
+          const newest = channel && (await this.own.find(channel, (post) => post.content.split('\n')[0] === line));
+          const message =
+            newest?.content === content ? newest : await channel?.send({ content, allowedMentions: { parse: [] } });
           this.postedIds.set(key, message?.id ?? null);
         } catch (error) {
           console.error('Could not post the corrected ranking:', error);
@@ -3027,6 +3103,8 @@ export class TournamentService {
     } else if (done.isOver) {
       // Another tournament is active, or it stays cancelled: only the results (and the ranking) are corrected.
       await this.followUp();
+      this.electionsStale = true;
+      await this.syncSeats();
     } else if (state.cancelled && !before.cancelled) {
       // A cancellation that had been undone is back.
       snapshot = await this.mutate(id, (meta) =>
@@ -3108,7 +3186,9 @@ export class TournamentService {
       let snapshot: TournamentSnapshot;
       try {
         snapshot = await this.mutate(id, (meta, record) => {
-          if (record.status !== 'active') throw new RefusedError(TEXT.over(record.name, record.status));
+          if (record.status !== 'active' && !decision.whenOver) {
+            throw new RefusedError(TEXT.over(record.name, record.status));
+          }
           attempted = decision.change(meta);
           return attempted;
         });

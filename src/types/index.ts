@@ -283,6 +283,11 @@ export interface WeeklyConfig {
   lockDelayMinutes?: number;
   /** A time needs enough voters for this many teams, otherwise the week is skipped. Defaults to 4. */
   minTeams?: number;
+  /**
+   * Only the votes of players with at least this many rated queue matches in this gamemode count (games of tournaments
+   * do not). Against accounts that are only there to vote. Defaults to 0: every vote counts.
+   */
+  minRatedMatchesToVote?: number;
   /** Whether the voters of the winning time are enrolled right away. Defaults to true. */
   autoEnrolVoters?: boolean;
   /** How long before the start check-in opens. Defaults to `tournament.checkinMinutes`, else 30. */

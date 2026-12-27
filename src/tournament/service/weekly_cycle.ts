@@ -4,21 +4,25 @@
  * service's lock, so votes, the council and the tick follow each other.
  *
  * `step()` is the tick: it looks at what is stored and at the clock and does what is due, so it is also what happens
- * after a restart at any point. The two things that must not happen twice do not depend on what this class remembers:
+ * after a restart at any point. What must not happen twice does not depend on what this class remembers:
  *  - the tournament of a poll has an id that is stored with the poll from its start, so it can only be created once;
- *  - its number is only consumed once the tournament exists (see TournamentService.createInLock).
+ *  - its number is only consumed once the tournament exists (see TournamentService.createInLock);
+ *  - a post whose id is not stored is looked for in the channel before it is made (own_posts.ts).
  */
-import type { Client, Guild, GuildMember, TextChannel } from 'discord.js';
+import type { Client, Guild, GuildMember, Message, TextChannel } from 'discord.js';
 import { v4 as uuidv4 } from 'uuid';
 import { alertAdmins } from '../../services/admin_alerts';
 import type { GamemodeConfig } from '../../types';
 import type { TournamentStore } from '../storage';
 import type { TournamentRecord } from '../storage/types';
-import { NOT_COUNCIL } from './council';
+import { inlineName } from '../format';
+import { NOT_COUNCIL, Panel } from './council';
 import { CycleData, emptyCycle, parseCycle, Poll, PollAction, pollIsDone, withPoll } from './cycle_data';
+import { buttonId } from './ids';
 import type { ServiceMeta } from './meta';
+import { customIdsOf, OwnPosts } from './own_posts';
 import type { StatusPayload } from './render';
-import type { ButtonContext, ButtonReply } from './service';
+import type { ButtonContext } from './service';
 import { isGone, StatusMessage } from './status_message';
 import { discordTime, discordTimeWithRelative } from './time';
 import { forEachBounded } from './timeout';
@@ -43,6 +47,9 @@ const MAX_WRITE_ATTEMPTS = 6;
 const MAX_ATTEMPTS = 5;
 const LOOKUPS = 8;
 const LOOKUP_MS = 15 * 1000;
+const DECIDED =
+  'The time is decided and the tournament exists. To take that back, cancel the tournament on its console: a new poll ' +
+  'opens then.';
 
 export interface WeeklyOrder {
   tournamentId: string;
@@ -63,6 +70,9 @@ export interface CycleHost {
   teamSize(): number;
   weeklyChannel(): TextChannel | null;
   councilChannel(): TextChannel | null;
+  own: OwnPosts;
+  /** Something the council decided is stored: its post is due. */
+  postDecisions(): void;
   /** Whether whoever clicked is in the council at this moment. */
   mayDecide(interaction: ButtonContext['interaction']): boolean;
   locked<T>(work: () => Promise<T>): Promise<T>;
@@ -70,6 +80,8 @@ export interface CycleHost {
   lookUpMember(playerId: string): Promise<GuildMember | 'gone' | 'unknown'>;
   /** Creates the tournament of a poll (under the lock, which the caller holds). Rejects when that did not work. */
   createWeekly(order: WeeklyOrder): Promise<{ record: TournamentRecord; meta: ServiceMeta }>;
+  /** How many rated queue matches the player played in this gamemode, counted up to `atMost`. */
+  ratedQueueMatches(playerId: string, atMost: number): Promise<number>;
   loadTournament(id: string): Promise<{ record: TournamentRecord; meta: ServiceMeta } | null>;
   dmLater(playerIds: readonly string[], content: string): void;
   /** Something became due: the tick should come soon (and often). */
@@ -126,6 +138,11 @@ export class WeeklyCycle {
     await this.console.shutdown();
   }
 
+  /** The data of the gamemode as it is stored now. Rejects with a MetaVersionError when a newer bot wrote it. */
+  async read(): Promise<CycleData> {
+    return (await this.load()).data;
+  }
+
   // --- the store ---------------------------------------------------------------------------------------------------
 
   private async load(): Promise<{ data: CycleData; version: number }> {
@@ -172,9 +189,9 @@ export class WeeklyCycle {
       this.brokenReported = true;
       const issues = setup.issues.join('; ');
       console.error(`The weekly settings of ${this.host.gamemode.id} do not work: ${issues}`);
-      alertAdmins(`WEEKLY TOURNAMENT OFF: the settings of gamemode ${this.host.gamemode.id} do not work: ${issues}`);
+      alertAdmins(`WEEKLY TOURNAMENT PAUSED: the settings of gamemode ${this.host.gamemode.id} do not work: ${issues}`);
     }
-    if (setup.state !== 'on' && this.offChecked) return false;
+    if (setup.state === 'off' && this.offChecked) return false;
     if (!this.host.weeklyChannel()) return false;
 
     let data: CycleData;
@@ -190,7 +207,13 @@ export class WeeklyCycle {
     }
 
     let { poll } = data;
-    if (setup.state !== 'on') {
+    if (setup.state === 'broken') {
+      // Probably a typo: nothing is opened, decided or thrown away until it is corrected. The poll goes on.
+      if (poll?.state === 'open') await this.show(poll);
+      else if (poll && !pollIsDone(poll)) await this.finish(poll);
+      return false;
+    }
+    if (setup.state === 'off') {
       if (poll?.state === 'open') {
         poll = await this.mutatePoll(poll.id, (current) => ({
           ...current,
@@ -233,6 +256,7 @@ export class WeeklyCycle {
       timezone: settings.timezone,
       teamSize: this.host.teamSize(),
       minTeams: settings.minTeams,
+      ...(settings.minMatches > 0 ? { minMatches: settings.minMatches } : {}),
       votes: {},
       nextSeq: 0,
       messageId: null,
@@ -274,7 +298,7 @@ export class WeeklyCycle {
     if (active && poll.slots.some((at) => at >= earliest)) {
       if (poll.waitingFor === active.id) return poll;
       const waiting = await this.mutatePoll(poll.id, (current) => ({ ...current, waitingFor: active.id }));
-      await this.post(host.weeklyChannel(), waitingPost(host.mode, active.name));
+      await this.post(host.weeklyChannel(), waitingPost(host.mode, active.name), poll.decidesAt);
       return waiting;
     }
 
@@ -287,10 +311,20 @@ export class WeeklyCycle {
         if ((await host.lookUpMember(playerId)) === 'gone') left.add(playerId);
       },
     );
+    // When it cannot be looked up nothing is decided: the next tick asks again.
+    const { minMatches = 0 } = poll;
+    const tooNew = new Set<string>();
+    if (minMatches > 0) {
+      for (const playerId of Object.keys(poll.votes)) {
+        if (!left.has(playerId) && (await host.ratedQueueMatches(playerId, minMatches)) < minMatches) {
+          tooNew.add(playerId);
+        }
+      }
+    }
     const result = decidePoll(poll, poll.slots, {
       needed: playersNeeded(poll),
       earliest,
-      isHere: (playerId) => !left.has(playerId),
+      isHere: (playerId) => !left.has(playerId) && !tooNew.has(playerId),
     });
 
     if (result.result === 'slot') {
@@ -312,14 +346,10 @@ export class WeeklyCycle {
         ...current,
         ...early.before,
         actions: current.actions.map((action) =>
-          action.id === early.id ? { ...action, undoneBy: { by: 'system', at: now } } : action,
+          action.id === early.id ? { ...action, undoneBy: { by: 'system', at: now, best: result.best } } : action,
         ),
       }));
-      await this.post(
-        host.councilChannel(),
-        `🗳️ Too few votes to fix the time of the weekly early (${result.best} of ${playersNeeded(poll)}): the poll is ` +
-          `open again until ${discordTimeWithRelative(early.before.closesAt)}.`,
-      );
+      host.postDecisions();
       return reopened;
     }
     console.log(`Weekly poll of ${host.gamemode.id} (${poll.id}): skipped, ${JSON.stringify(result)}`);
@@ -354,7 +384,7 @@ export class WeeklyCycle {
       }
     }
     if (!current.told?.channel) {
-      const posted = await this.post(host.weeklyChannel(), skippedPost(current, host.mode));
+      const posted = await this.post(host.weeklyChannel(), skippedPost(current, host.mode), current.closesAt);
       if (posted || this.giveUp(`skip:${poll.id}`)) await note('channel');
     }
     if (!current.told?.message) {
@@ -385,15 +415,13 @@ export class WeeklyCycle {
 
   // --- the messages ------------------------------------------------------------------------------------------------
 
-  /** Best effort; returns whether it was posted. */
-  private async post(
-    channel: TextChannel | null,
-    content: string,
-    extra: Partial<StatusPayload> = {},
-  ): Promise<boolean> {
+  /** Best effort; returns whether it is there. Not made again when it was posted since `since`. */
+  private async post(channel: TextChannel | null, content: string, since: number): Promise<boolean> {
+    if (!channel) return false;
     try {
-      await channel?.send({ content, ...extra, allowedMentions: { parse: [] } });
-      return channel !== null;
+      const earlier = await this.host.own.find(channel, (message) => message.content === content, since);
+      if (!earlier) await channel.send({ content, allowedMentions: { parse: [] } });
+      return true;
     } catch (error) {
       console.error(`Could not post about the weekly of ${this.host.gamemode.id}:`, error);
       return false;
@@ -432,8 +460,12 @@ export class WeeklyCycle {
       if (found === 'failed' || !channel) return;
       let stored = id;
       if (found === 'gone') {
-        const posted = await channel.send({ ...payload, allowedMentions: { parse: [] } });
-        message.attach(posted, payload);
+        const prefix = buttonId(poll.id, '');
+        const isIt = (post: Message): boolean =>
+          post.embeds.length > 0 && customIdsOf(post).some((customId) => customId.startsWith(prefix));
+        const earlier = await host.own.find(channel, isIt, poll.openedAt);
+        const posted = earlier ?? (await channel.send({ ...payload, allowedMentions: { parse: [] } }));
+        message.attach(posted, earlier ? null : payload);
         stored = posted.id;
       }
       if (stored && stored !== poll[key]) {
@@ -502,12 +534,40 @@ export class WeeklyCycle {
     }
     if (found.answer !== null) return found.answer;
     this.render();
-    return this.data.poll?.id === pollId ? POLL_TEXT.picks(this.data.poll, playerId) : POLL_TEXT.over;
+    const { poll } = this.data;
+    if (poll?.id !== pollId) return POLL_TEXT.over;
+    return POLL_TEXT.picks(poll, playerId) + (await this.tooNewNote(poll, playerId));
+  }
+
+  /** Says so when the vote of the player does not count (yet), see `minMatches`. */
+  private async tooNewNote({ votes, minMatches = 0 }: Poll, playerId: string): Promise<string> {
+    if (minMatches === 0 || !Object.prototype.hasOwnProperty.call(votes, playerId)) return '';
+    try {
+      const played = await this.host.ratedQueueMatches(playerId, minMatches);
+      return played < minMatches ? `\n${POLL_TEXT.tooNew(played, minMatches)}` : '';
+    } catch (error) {
+      console.error(`Could not count the matches of ${playerId}:`, error);
+      return '';
+    }
   }
 
   // --- the council -------------------------------------------------------------------------------------------------
 
-  async handleClose(context: ButtonContext): Promise<ButtonReply> {
+  /** /tournament_undo with the id of a decision about the poll: the button that takes it back. */
+  async undoPanel(id: string): Promise<Panel> {
+    const { poll } = await this.read();
+    const action = poll?.actions.find((candidate) => candidate.id === id);
+    if (!poll || !action)
+      return `There is no decision \`${inlineName(id, 20)}\` about the current poll that could be undone.`;
+    if (action.undoneBy) return 'That was undone already.';
+    if (poll.state !== 'open') return DECIDED;
+    return {
+      content: `Undo \`${action.id}\`: <@${action.by}> closed the weekly poll early. It then closes at its regular time.`,
+      components: [undoRow(poll.id, 'pu', action.id)],
+    };
+  }
+
+  async handleClose(context: ButtonContext): Promise<string> {
     const { interaction, tournamentId: pollId } = context;
     const by = interaction.user.id;
     return this.council(interaction, pollId, (poll, now) => {
@@ -519,19 +579,16 @@ export class WeeklyCycle {
         at: now,
         by,
         before: { closesAt: poll.closesAt, decidesAt: poll.decidesAt },
+        decidesAt,
       };
       return {
         poll: { ...poll, closesAt: now, decidesAt, actions: [...poll.actions, action] },
-        post:
-          `🗳️ <@${by}> closed the weekly poll early. The time is decided ${discordTimeWithRelative(decidesAt)}; until ` +
-          'then this can be undone. With too few votes the poll opens again until its regular end.',
-        undo: action.id,
         answer: `The poll is closed. The time is decided ${discordTimeWithRelative(decidesAt)}.`,
       };
     });
   }
 
-  async handleUndo(context: ButtonContext): Promise<ButtonReply> {
+  async handleUndo(context: ButtonContext): Promise<string> {
     const { interaction, tournamentId: pollId, arg } = context;
     const by = interaction.user.id;
     return this.council(interaction, pollId, (poll, now) => {
@@ -546,9 +603,6 @@ export class WeeklyCycle {
             candidate.id === action.id ? { ...candidate, undoneBy: { by, at: now } } : candidate,
           ),
         },
-        post:
-          `↩️ <@${by}> took back that <@${action.by}> closed the weekly poll early: it closes ` +
-          `${discordTimeWithRelative(action.before.closesAt)}. To close it early again, use the poll's message here.`,
         answer: 'Undone: the poll closes at its regular time.',
       };
     });
@@ -558,10 +612,13 @@ export class WeeklyCycle {
   private async council(
     interaction: ButtonContext['interaction'],
     pollId: string,
-    change: (poll: Poll, now: number) => string | { poll: Poll; post: string; undo?: string; answer: string },
+    change: (poll: Poll, now: number) => string | { poll: Poll; answer: string },
   ): Promise<string> {
     const found: { outcome: ReturnType<typeof change> } = { outcome: POLL_TEXT.over };
     await this.host.locked(async () => {
+      // Its tournament may exist although the poll does not say so yet: that note could not be stored.
+      const { poll: current } = await this.read();
+      const exists = current?.id === pollId && (await this.host.loadTournament(current.tournamentId)) !== null;
       await this.mutate((data) => {
         found.outcome = POLL_TEXT.over;
         const { poll } = data;
@@ -570,12 +627,8 @@ export class WeeklyCycle {
           return null;
         }
         if (poll?.id !== pollId) return null;
-        if (poll.state !== 'open') {
-          found.outcome =
-            poll.state === 'decided'
-              ? 'The time is decided and the tournament exists. To take that back, cancel the tournament on its console: ' +
-                'a new poll opens then.'
-              : POLL_TEXT.over;
+        if (poll.state !== 'open' || exists) {
+          found.outcome = poll.state === 'decided' || exists ? DECIDED : POLL_TEXT.over;
           return null;
         }
         found.outcome = change(poll, this.host.now());
@@ -584,11 +637,7 @@ export class WeeklyCycle {
     });
     const { outcome } = found;
     if (typeof outcome === 'string') return outcome;
-    await this.post(
-      this.host.councilChannel(),
-      outcome.post,
-      outcome.undo ? { components: [undoRow(pollId, 'pu', outcome.undo)] } : {},
-    );
+    this.host.postDecisions();
     this.render();
     this.host.detached(() => this.host.kick());
     return outcome.answer;

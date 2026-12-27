@@ -25,13 +25,22 @@ export interface MapVote {
 
 /** A pool of fewer maps is not worth a ban or a vote: the pool of the queue is played then. */
 export const MIN_POOL = 3;
-/** Discord's limit for the options of a menu, which is what the players vote with. */
+/** So many proposals that count can be made, see `countingProposals`. */
 export const MAX_PROPOSALS = 25;
+
+/** Discord's limit for the options of a menu. */
+const MENU_SIZE = 25;
 
 const has = (object: object, key: string): boolean => Object.prototype.hasOwnProperty.call(object, key);
 export const mapVoteOf = (meta: ServiceMeta): MapVote => meta.mapVote ?? { proposals: [], votes: {} };
 export const openProposals = (meta: ServiceMeta): MapProposal[] =>
   mapVoteOf(meta).proposals.filter((proposal) => !proposal.removed);
+/**
+ * The proposals that are worth a place: open, and by somebody who is signed up or with a vote that counts. Whoever
+ * proposes a map and withdraws (and takes the vote back) keeps nobody else from proposing one.
+ */
+export const countingProposals = (meta: ServiceMeta): MapProposal[] =>
+  rankMaps(meta).filter((proposal) => proposal.votes > 0 || signedUp(meta, proposal.by));
 export const mapVotesOf = (meta: ServiceMeta, playerId: string): string[] => {
   const { votes } = mapVoteOf(meta);
   const open = new Set(openProposals(meta).map((proposal) => proposal.map));
@@ -58,7 +67,7 @@ export function proposeMap(
   if (vote.proposals.some((proposal) => proposal.by === playerId)) return refuse('proposedAlready');
   const same = vote.proposals.find((proposal) => proposal.map === map);
   if (same) return refuse(same.removed ? 'takenOut' : 'known');
-  if (vote.proposals.length >= MAX_PROPOSALS) return refuse('tooMany');
+  if (countingProposals(meta).length >= MAX_PROPOSALS) return refuse('tooMany');
   const mapVote: MapVote = {
     proposals: [...vote.proposals, { map, by: playerId, at }],
     votes: { ...vote.votes, [playerId]: [...mapVotesOf(meta, playerId), map] },
@@ -66,15 +75,24 @@ export function proposeMap(
   return { ok: true, meta: { ...meta, mapVote } };
 }
 
-/** Replaces the votes of the player. */
-export function voteMaps(meta: ServiceMeta, playerId: string, maps: readonly string[]): MapResult {
+/**
+ * Replaces the votes of the player. `offered`: the menu held only these maps; the votes for others stay. (More
+ * proposals than one menu takes are possible when the council puts some back.)
+ */
+export function voteMaps(
+  meta: ServiceMeta,
+  playerId: string,
+  maps: readonly string[],
+  offered?: readonly string[],
+): MapResult {
   if (!signedUp(meta, playerId)) return refuse('notEnrolled');
   const open = openProposals(meta).map((proposal) => proposal.map);
   if (maps.some((map) => !open.includes(map))) return refuse('stale');
   const vote = mapVoteOf(meta);
+  const kept = offered ? mapVotesOf(meta, playerId).filter((map) => !offered.includes(map)) : [];
   return {
     ok: true,
-    meta: { ...meta, mapVote: { ...vote, votes: { ...vote.votes, [playerId]: [...new Set(maps)] } } },
+    meta: { ...meta, mapVote: { ...vote, votes: { ...vote.votes, [playerId]: [...new Set([...kept, ...maps])] } } },
   };
 }
 
@@ -92,6 +110,20 @@ export function rankMaps(
     .map((proposal) => ({ ...proposal, votes: wanted.filter((maps) => maps.has(proposal.map)).length }))
     .sort((a, b) => b.votes - a.votes); // stable: the earlier proposal first
 }
+
+/**
+ * The proposals in portions of what one menu takes, by their place among all that were ever made. That place never
+ * changes, so a menu that was opened before the council took a map out still means the same maps.
+ */
+export const mapMenus = (meta: ServiceMeta): Array<{ from: number; maps: string[] }> => {
+  const { proposals } = mapVoteOf(meta);
+  const menus: Array<{ from: number; maps: string[] }> = [];
+  for (let from = 0; from < proposals.length; from += MENU_SIZE) {
+    const open = proposals.slice(from, from + MENU_SIZE).filter((proposal) => !proposal.removed);
+    menus.push({ from, maps: open.map((proposal) => proposal.map) });
+  }
+  return menus;
+};
 
 /** The pool the players chose, null when the pool of the queue is played. */
 export function chosenMaps(

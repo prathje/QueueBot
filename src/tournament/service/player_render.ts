@@ -17,7 +17,16 @@ import { inlineName, plainName } from '../format';
 import { buttonId } from './ids';
 import { candidatesOf, ElectionRefusal, electionOf, standings, voteOf } from './election';
 import { isActive } from './enrolment';
-import { MAX_PROPOSALS, MapRefusal, mapVoteOf, mapVotesOf, MIN_POOL, openProposals, rankMaps } from './map_vote';
+import {
+  countingProposals,
+  mapMenus,
+  MapRefusal,
+  mapVoteOf,
+  mapVotesOf,
+  MAX_PROPOSALS,
+  MIN_POOL,
+  rankMaps,
+} from './map_vote';
 import type { ServiceMeta } from './meta';
 import {
   allTeams,
@@ -194,7 +203,7 @@ export function mapPanel(
   const enrolled = isActive(meta.enrolments[playerId]);
   const own = mapVotesOf(meta, playerId);
   const free = known.filter((map) => !proposals.some((proposal) => proposal.map === map));
-  const propose = enrolled && !mine && free.length > 0 && proposals.length < MAX_PROPOSALS;
+  const propose = enrolled && !mine && free.length > 0 && countingProposals(meta).length < MAX_PROPOSALS;
   return panel(
     notice,
     [
@@ -209,23 +218,25 @@ export function mapPanel(
         : 'Enrol to propose a map and to vote.',
     ],
     [
-      ...(enrolled && ranked.length > 0
-        ? [
-            menuRow(
-              menu(
-                id,
-                'mv',
-                'Vote: pick all maps you like',
-                // In the order they were proposed: it does not jump while somebody picks.
-                openProposals(meta).map(({ map }) => option(map, map, own.includes(map))),
-              )
-                .setMinValues(0)
-                .setMaxValues(ranked.length),
-            ),
-          ]
-        : []),
-      // A row takes one menu of 25 maps; three rows are more maps than any gamemode has.
-      ...(propose ? [0, 25, 50].filter((from) => from < free.length) : []).map((from) =>
+      // In the order they were proposed: it does not jump while somebody picks.
+      ...(enrolled ? mapMenus(meta) : [])
+        .filter(({ maps }) => maps.length > 0)
+        .slice(0, 2)
+        .map(({ from, maps }) =>
+          menuRow(
+            menu(
+              id,
+              'mv',
+              from === 0 ? 'Vote: pick all maps you like' : 'Vote (more maps)',
+              maps.map((map) => option(map, map, own.includes(map))),
+            )
+              .setCustomId(buttonId(id, 'mv', from === 0 ? undefined : String(from)))
+              .setMinValues(0)
+              .setMaxValues(maps.length),
+          ),
+        ),
+      // Five rows are all there is: 50 maps to vote for and 50 to propose are more than any gamemode has.
+      ...(propose ? [0, 25].filter((from) => from < free.length) : []).map((from) =>
         menuRow(
           menu(
             id,
@@ -242,6 +253,21 @@ export function mapPanel(
 
 // --- the council election ----------------------------------------------------------------------------------------
 
+/** A menu holds this many candidates; the others are on the next pages. */
+const CANDIDATES_SHOWN = 25;
+
+/** The candidates in the order they stood, one page of them. */
+export function candidatePage(meta: ServiceMeta, page: number): { shown: string[]; page: number; pages: number } {
+  const all = candidatesOf(meta);
+  const pages = Math.max(1, Math.ceil(all.length / CANDIDATES_SHOWN));
+  const current = Math.min(Math.max(0, page), pages - 1);
+  return {
+    shown: all.slice(current * CANDIDATES_SHOWN, (current + 1) * CANDIDATES_SHOWN),
+    page: current,
+    pages,
+  };
+}
+
 export function electionPanel(
   id: string,
   meta: ServiceMeta,
@@ -249,8 +275,10 @@ export function electionPanel(
   seats: number,
   notice: string | null,
   names: ReadonlyMap<string, string>,
+  wantedPage = 0,
 ): PlayerPanel {
   const list = standings(meta);
+  const { shown, page, pages } = candidatePage(meta, wantedPage);
   const closed = electionOf(meta).closed === true;
   const enrolled = isActive(meta.enrolments[playerId]);
   const stands = candidatesOf(meta).includes(playerId);
@@ -261,9 +289,15 @@ export function electionPanel(
       `**Council election** — ${seats === 1 ? 'one seat' : `${seats} seats`}. The council settles disputes and can ` +
         'change results. The votes are counted when check-in closes; **only who has checked in counts**, voters and ' +
         'candidates. A candidate needs a vote of somebody else.',
-      ...list.map((entry) =>
-        tally(entry.votes, `${mention(entry.playerId)}${entry.playerId === vote ? ' ✅ your vote' : ''}`),
-      ),
+      ...list
+        .slice(0, CANDIDATES_SHOWN)
+        .map((entry) =>
+          tally(entry.votes, `${mention(entry.playerId)}${entry.playerId === vote ? ' ✅ your vote' : ''}`),
+        ),
+      ...(list.length > CANDIDATES_SHOWN
+        ? [`… and ${list.length - CANDIDATES_SHOWN} more. The menu has ${pages} pages, this is page ${page + 1}.`]
+        : []),
+      ...(vote !== null && !shown.includes(vote) ? [`You vote for ${mention(vote)}, who is on another page.`] : []),
       ...(list.length === 0 ? ['*Nobody stands. If it stays so, the council does not change.*'] : []),
       ...(closed ? ['The council has closed the election.'] : enrolled ? [] : ['Enrol to stand and to vote.']),
     ],
@@ -275,10 +309,9 @@ export function electionPanel(
                 id,
                 'ev',
                 'Your one vote',
-                candidatesOf(meta).map((candidate) =>
-                  option(candidate, names.get(candidate) || candidate, candidate === vote),
-                ),
+                shown.map((candidate) => option(candidate, names.get(candidate) || candidate, candidate === vote)),
               )
+                .setCustomId(buttonId(id, 'ev', page === 0 ? undefined : String(page)))
                 .setMinValues(0)
                 .setMaxValues(1),
             ),
@@ -288,6 +321,8 @@ export function electionPanel(
         ...(enrolled && !closed
           ? [stands ? button(id, 'ew', 'Do not stand any more') : button(id, 'es', 'Stand', ButtonStyle.Primary)]
           : []),
+        ...(page > 0 ? [button(id, 'em', '◀ Candidates', ButtonStyle.Secondary, String(page - 1))] : []),
+        ...(page < pages - 1 ? [button(id, 'em', 'More candidates ▶', ButtonStyle.Secondary, String(page + 1))] : []),
         button(id, 'em', '🔄 Refresh'),
       ),
     ],
@@ -309,7 +344,6 @@ const ELECTION_REFUSALS: Record<ElectionRefusal, string> = {
   barred: 'The council has taken you out of this election.',
   standsAlready: 'You stand already.',
   standsNot: 'You do not stand.',
-  tooMany: 'There are enough candidates. Vote for one of them.',
   stale: 'This player does not stand any more. Please pick again.',
 };
 
@@ -319,7 +353,7 @@ const TEAM_REFUSALS: Record<TeamRefusal, string> = {
   noTeam: 'You are in no team.',
   notCaptain: 'Only the captain of the team can do that.',
   badName: `The name needs at least one letter or digit and at most ${MAX_TEAM_NAME} characters.`,
-  nameTaken: 'Another team has this name. Pick another one.',
+  nameTaken: 'Another team has this name, or the council dissolved one with it. Pick another one.',
   tooManyTeams: `You have made ${MAX_TEAMS_MADE} teams for this tournament, that is the limit.`,
   tooManyInvitations: `You have sent ${MAX_INVITATIONS} invitations for this tournament, that is the limit.`,
   self: 'You are in the team already.',
