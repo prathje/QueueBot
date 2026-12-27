@@ -65,8 +65,11 @@ export const DEFAULT_GAMEMODE_CONFIGS: GamemodeConfig[] = [
     displayName: 'gCTF - Grenade Capture the Flag',
     tournament: {
       enabled: true,
+      // Sign-up is for 2v2; with enough players at check-in the weekly is played 3v3.
+      teamSizeMode: 'auto',
       weekly: {
         enabled: true,
+        pollClose: { weekday: 'tuesday', time: '20:00' },
         // Friday after work; on the weekend from the morning to the late evening.
         slots: [
           { weekday: 'friday', time: '19:00' },
