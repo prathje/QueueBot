@@ -367,7 +367,7 @@ describe('MatchHandler', () => {
       expect(fieldValues(t.client.getUser('p1').sentMessages[0].edits[0])).toMatchObject({ Red: '—', Blue: '<@p1>' });
     });
 
-    it('cuts the lists of very large teams at a whole mention and ends them with an ellipsis', async () => {
+    it('cuts the lists of very large teams at a whole mention and says how many are missing', async () => {
       // 300 players: every team list, and the list of players who are not ready, is far beyond 1024 characters.
       const t = await setup(300);
       const check = (payload: any, names: string[]) => {
@@ -376,8 +376,9 @@ describe('MatchHandler', () => {
           expect(values[name].length).toBeLessThanOrEqual(1024);
           expect(values[name].length).toBeGreaterThan(900);
           const lines = values[name].split('\n');
-          expect(lines[lines.length - 1]).toBe('…');
           const mentions = lines.slice(0, -1).filter((line) => line.startsWith('<@'));
+          const all = name === 'Ready Status' ? 300 : 150;
+          expect(lines[lines.length - 1]).toBe(`… +${all - mentions.length} more`);
           expect(mentions.length).toBeGreaterThan(100);
           mentions.forEach((line) => expect(line).toMatch(/^<@p\d+>$/));
         }

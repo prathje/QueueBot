@@ -52,11 +52,24 @@ import {
   tallyMapVotes,
   trimMapPool,
 } from './map_selection';
-import { randomElement } from '../utils';
+import { clickTime, randomElement } from '../utils';
 import { Mutex } from '../utils/mutex';
-import { MessageUpdater } from '../utils/message_updater';
+import { MessageUpdater, repostIn } from '../utils/message_updater';
 import { alertAdmins } from './admin_alerts';
 import { postMatchResultToWebhook } from './results_webhook';
+import { Clicks } from '../utils/clicks';
+import { claimInteraction } from '../utils/interactions';
+import {
+  inlineMap,
+  inlineName,
+  inlineReason,
+  listed,
+  plainName,
+  plural,
+  safeCut,
+  titleName,
+  wholeLines,
+} from '../utils/text';
 
 /** How a match behaves. The defaults are what the queues use. */
 export interface MatchHandlerOptions {
@@ -345,24 +358,15 @@ const EMBED_FIELD_VALUE_LIMIT = 1024;
 /** Shown for a team without players (the one-player test queue has one), as a field value must not be empty. */
 const EMPTY_TEAM_PLACEHOLDER = '—';
 
-/**
- * Makes a multi-line text fit into an embed field: a text that is too long is cut after its last line that fits and
- * ends with an ellipsis, so that a mention is never cut in half.
- */
-function fitFieldValue(value: string): string {
-  if (value.length <= EMBED_FIELD_VALUE_LIMIT) return value;
-  const ellipsis = '\n…';
-  const head = value.slice(0, EMBED_FIELD_VALUE_LIMIT - ellipsis.length + 1);
-  const lastLineBreak = head.lastIndexOf('\n');
-  // A single line that is too long has no line to cut at.
-  const kept = lastLineBreak > 0 ? head.slice(0, lastLineBreak) : head.slice(0, -1);
-  return kept + ellipsis;
+/** Makes lines fit into an embed field: whole lines only, and how many more there are. */
+function fitFieldValue(lines: readonly string[]): string {
+  return wholeLines(lines, EMBED_FIELD_VALUE_LIMIT, (left) => `… +${left} more`);
 }
 
 /** The players of a team as an embed field value, one mention per line: never empty, never too long. */
 function formatPlayerList(playerIds: string[]): string {
   if (playerIds.length === 0) return EMPTY_TEAM_PLACEHOLDER;
-  return fitFieldValue(playerIds.map((id) => `<@${id}>`).join('\n'));
+  return fitFieldValue(playerIds.map((id) => `<@${id}>`));
 }
 
 /** Discord rejects a button whose label is longer than this. */
@@ -371,7 +375,7 @@ const BUTTON_LABEL_LIMIT = 80;
 const BUTTONS_PER_ROW = 5;
 
 function fitButtonLabel(label: string): string {
-  return label.length <= BUTTON_LABEL_LIMIT ? label : `${label.slice(0, BUTTON_LABEL_LIMIT - 1)}…`;
+  return safeCut(label, BUTTON_LABEL_LIMIT);
 }
 
 /** How Discord is asked to show a point in time (ms) as "in 20 seconds". */
@@ -381,7 +385,7 @@ function relativeTimestamp(at: number): string {
 
 function durationText(ms: number): string {
   const seconds = Math.round(ms / 1000);
-  return seconds === 1 ? '1 second' : `${seconds} seconds`;
+  return plural(seconds, 'second');
 }
 
 /** Discord rejects a message whose content is longer than this. */
@@ -397,7 +401,7 @@ export function matchFoundContent(playerIds: string[]): string {
   const full = [prefix, ...playerIds.map((id) => `<@${id}>`)].join(' ');
   if (full.length <= MESSAGE_CONTENT_LIMIT) return full;
 
-  const suffix = (left: number) => ` and ${left} more ${left === 1 ? 'player' : 'players'}`;
+  const suffix = (left: number) => ` and ${plural(left, 'more player')}`;
   let content = prefix;
   let mentioned = 0;
   for (const id of playerIds) {
@@ -408,6 +412,12 @@ export function matchFoundContent(playerIds: string[]): string {
     mentioned++;
   }
   return content + suffix(playerIds.length - mentioned);
+}
+
+/** A click on a button of the match: when it was made, and what to call as soon as its effect is decided. */
+interface Click {
+  at: number;
+  decided: () => void;
 }
 
 export class MatchHandler {
@@ -428,6 +438,11 @@ export class MatchHandler {
   private mapTimeout: NodeJS.Timeout | null = null;
   /** When `mapTimeout` fires (ms), for the players to see. */
   private mapDeadline: number | null = null;
+  /** The clicks on the buttons of this match that are not dealt with yet; a timeout waits for those made before it. */
+  private readonly clicks = new Clicks();
+  /** A click made after this is too late, whatever the state is by the time it is its turn. */
+  private readyDeadline = Infinity;
+  private voteDeadline = Infinity;
   /** Counts the arming of `mapTimeout`: a timer callback that is not the latest one does nothing. */
   private mapTimerToken = 0;
   /** The state of the map selection (see map_selection.ts) once the phase has started; null before and without. */
@@ -467,6 +482,12 @@ export class MatchHandler {
   /** Players who left while the match goes on, see retirePlayer. */
   private readonly retired = new Set<string>();
   private endReported = false;
+  /** Whether the message with the result (and the reason) got into the match channel. */
+  private resultAnnounced = false;
+  /** Why an administrator cancelled the match, for the players to read: their channel is gone by then. */
+  private cancelReason: string | null = null;
+  /** The players who were told `cancelReason` by DM. */
+  private toldReason = 0;
   private interactionListener: ((interaction: any) => Promise<void>) | null = null;
   private playerNotificationMessages: Map<string, Message> = new Map();
 
@@ -509,18 +530,19 @@ export class MatchHandler {
   /** "Red", or "Red (<team name>)": the winner in an announcement. */
   private winnerText(team: 1 | 2): string {
     const name = this.display.teamNames?.[team - 1];
-    return name ? `${getTeamName(team)} (${name})` : getTeamName(team);
+    return name ? `${getTeamName(team)} (${inlineName(name, 60)})` : getTeamName(team);
   }
 
   /** "Match <id8>", or the title the match was given (a tournament game). */
   private matchTitle(): string {
-    return this.display.title ?? `Match ${this.match.id.slice(0, 8)}`;
+    const { title } = this.display;
+    return title ? safeCut(titleName(title, 200), 256) : `Match ${this.match.id.slice(0, 8)}`;
   }
 
   /** "Red", or "Red · <team name>" for a match whose teams have names. */
   private teamLabel(team: 1 | 2): string {
     const name = this.display.teamNames?.[team - 1];
-    return name ? `${getTeamName(team)} · ${name}`.slice(0, 256) : getTeamName(team);
+    return name ? safeCut(`${getTeamName(team)} · ${titleName(name)}`, 256) : getTeamName(team);
   }
 
   private textOverwrites(extraAccess: readonly MatchExtraAccess[] = this.extraAccess): OverwriteResolvable[] {
@@ -870,7 +892,7 @@ export class MatchHandler {
 
   private createMatchEmbed(): EmbedBuilder {
     const embed = new EmbedBuilder()
-      .setTitle(this.matchTitle().slice(0, 256))
+      .setTitle(this.matchTitle())
       .setDescription(this.mapDescription())
       .setColor(0x0099ff)
       .setTimestamp();
@@ -886,9 +908,12 @@ export class MatchHandler {
       const readyStatusValue =
         notReadyPlayers.length === 0
           ? `✅ All players ready! (${this.match.players.length}/${this.match.players.length})`
-          : fitFieldValue(
-              `${this.match.readyPlayers.length}/${this.match.players.length}\n\n**Waiting for:**\n${notReadyPlayers.map((id) => `<@${id}>`).join('\n')}`,
-            );
+          : fitFieldValue([
+              `${this.match.readyPlayers.length}/${this.match.players.length}`,
+              '',
+              '**Waiting for:**',
+              ...notReadyPlayers.map((id) => `<@${id}>`),
+            ]);
 
       embed.addFields(
         { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
@@ -951,13 +976,13 @@ export class MatchHandler {
   private mapDescription(): string {
     const selection = this.match.mapSelection;
     if (this.match.map) {
-      const decided = `Map: **${this.match.map}**`;
+      const decided = `Map: **${inlineMap(this.match.map)}**`;
       if (!selection) return decided;
       const summary = this.mapSelectionSummary();
       return summary ? `${decided}\n${summary}` : decided;
     }
     // A match can only be without a map while (or because) its map selection has not finished.
-    const pool = `Map pool: ${(this.match.mapPool ?? []).join(', ')}`;
+    const pool = `Map pool: ${listed((this.match.mapPool ?? []).map(inlineMap), 3500)}`;
     if (this.match.state === MatchState.MAP_SELECTION) return `Map: *being decided*\n${pool}`;
     if (this.hasEnded() || this.match.state === MatchState.CLOSED) return 'Map: *not decided*';
     return selection?.mode === 'vote'
@@ -972,15 +997,17 @@ export class MatchHandler {
     if (selection.mode === 'ban') {
       if (selection.bans.length === 0) return '';
       const bans = selection.bans.map(
-        (ban) => `~~${ban.map}~~ (${getTeamName(ban.team)}${ban.auto ? ', timed out' : ''})`,
+        (ban) => `~~${inlineMap(ban.map)}~~ (${getTeamName(ban.team)}${ban.auto ? ', timed out' : ''})`,
       );
-      return fitFieldValue(`Banned: ${bans.join(', ')}`);
+      return `Banned: ${listed(bans, 1000)}`;
     }
     if (selection.votes.length === 0) return 'Nobody voted for a map: it was drawn at random.';
     const counts = new Map<string, number>();
     for (const vote of selection.votes) counts.set(vote.map, (counts.get(vote.map) ?? 0) + 1);
-    const tally = (this.match.mapPool ?? []).filter((map) => counts.has(map)).map((map) => `${map} ${counts.get(map)}`);
-    return fitFieldValue(`Map votes: ${tally.join(', ')}`);
+    const tally = (this.match.mapPool ?? [])
+      .filter((map) => counts.has(map))
+      .map((map) => `${inlineMap(map)} ${counts.get(map)}`);
+    return `Map votes: ${listed(tally, 1000)}`;
   }
 
   /** The embed field of the running map selection: whose turn it is, until when, and what happened so far. */
@@ -997,10 +1024,12 @@ export class MatchHandler {
       if (state.bans.length > 0) {
         lines.push('', '**Banned:**');
         for (const ban of state.bans) {
-          lines.push(`~~${ban.map}~~ by ${getTeamName(ban.team)} (${ban.by ? `<@${ban.by}>` : 'timed out'})`);
+          lines.push(
+            `~~${inlineMap(ban.map)}~~ by ${getTeamName(ban.team)} (${ban.by ? `<@${ban.by}>` : 'timed out'})`,
+          );
         }
       }
-      return { name: 'Map Ban', value: fitFieldValue(lines.join('\n')), inline: true };
+      return { name: 'Map Ban', value: fitFieldValue(lines), inline: true };
     }
     if (state?.mode === 'vote') {
       const voted = new Set(state.votes.map((vote) => vote.player));
@@ -1008,9 +1037,9 @@ export class MatchHandler {
         `Vote for the map you want to play. The vote closes ${deadline}.`,
         '',
         `${this.match.players.filter((id) => voted.has(id)).length}/${this.match.players.length} voted`,
-        ...tallyMapVotes(state).map((entry) => `${entry.map}: ${entry.votes}`),
+        ...tallyMapVotes(state).map((entry) => `${inlineMap(entry.map)}: ${entry.votes}`),
       ];
-      return { name: 'Map Vote', value: fitFieldValue(lines.join('\n')), inline: true };
+      return { name: 'Map Vote', value: fitFieldValue(lines), inline: true };
     }
     return { name: 'Map', value: 'The map is being decided.', inline: true };
   }
@@ -1027,7 +1056,7 @@ export class MatchHandler {
         new ButtonBuilder()
           // The position in the pool, not the name: a map name can be anything, a custom id cannot.
           .setCustomId(`map_pick_${this.match.id}_${index}`)
-          .setLabel(fitButtonLabel(state.mode === 'ban' ? `Ban ${map}` : map))
+          .setLabel(fitButtonLabel(state.mode === 'ban' ? `Ban ${plainName(map, 64)}` : plainName(map, 64)))
           .setStyle(state.mode === 'ban' ? ButtonStyle.Danger : ButtonStyle.Primary),
       );
     const rows: ActionRowBuilder<ButtonBuilder>[] = [];
@@ -1103,14 +1132,16 @@ export class MatchHandler {
       // Map customId → handler. Match BEFORE acking so we don't defer on
       // buttons that aren't ours.
       let handler: (() => Promise<void>) | null = null;
+      // `decided` is filled in below, once the click is known to be one of ours.
+      const click: Click = { at: clickTime(interaction.createdTimestamp, Date.now()), decided: () => undefined };
       if (customId === `ready_${this.match.id}`) {
-        handler = () => this.handleReady(interaction);
+        handler = () => this.handleReady(interaction, click);
       } else if (customId === `vote_team1_${this.match.id}`) {
-        handler = () => this.handleVote(interaction, 'team1');
+        handler = () => this.handleVote(interaction, 'team1', click);
       } else if (customId === `vote_team2_${this.match.id}`) {
-        handler = () => this.handleVote(interaction, 'team2');
+        handler = () => this.handleVote(interaction, 'team2', click);
       } else if (customId === `vote_cancel_${this.match.id}`) {
-        handler = () => this.handleVote(interaction, 'cancel');
+        handler = () => this.handleVote(interaction, 'cancel', click);
       } else if (customId === `autojoin_queue_${this.match.id}`) {
         handler = () => this.handleAutojoinRegistration(interaction);
       } else if (customId === `refresh_match_${this.match.id}`) {
@@ -1119,10 +1150,14 @@ export class MatchHandler {
         // The rest is the position of the map in the pool. Anything else is not a button of ours.
         const position = customId.slice(`map_pick_${this.match.id}_`.length);
         if (/^\d{1,2}$/.test(position)) {
-          handler = () => this.handleMapPick(interaction, Number(position));
+          handler = () => this.handleMapPick(interaction, Number(position), click);
         }
       }
       if (!handler) return;
+      claimInteraction(interaction);
+      // Its place among the clicks, and what a timeout waits for: see Clicks.
+      const place = this.clicks.arrive(click.at);
+      click.decided = place.done;
 
       // Ack within Discord's 3s window BEFORE the mutex, so mutex contention
       // can never expire the interaction token. Handlers use editReply.
@@ -1130,15 +1165,21 @@ export class MatchHandler {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       } catch (error) {
         console.error('Failed to ack interaction:', error);
+        place.done();
         return;
       }
 
       try {
-        await m.runExclusive(handler);
+        await place.turn;
+        const handled = m.runExclusive(handler);
+        place.leave();
+        await handled;
       } catch (error) {
         // The handlers catch their own errors; this only keeps a bug in one of them from becoming an unhandled
         // rejection of the event listener.
         console.error(`Error handling interaction ${customId}:`, error);
+      } finally {
+        place.done();
       }
     };
 
@@ -1211,13 +1252,17 @@ export class MatchHandler {
     // Ended while the message was being posted (a shutdown, an administrator): nothing to time.
     if (this.match.state !== MatchState.READY_UP) return;
 
+    const deadline = Date.now() + this.options.readyTimeoutMs;
+    // Whoever is late in a match that waits can still ready up.
+    if (this.options.onReadyTimeout === 'cancel') this.readyDeadline = deadline;
     this.readyTimeout = setTimeout(() => {
       this.readyTimeout = null;
-      if (this.options.onReadyTimeout === 'wait') {
-        this.runGuarded('ready timeout', () => this.stall('ready_timeout'));
-        return;
-      }
-      this.runGuarded('ready timeout', () => this.cancelMatch('Ready timeout exceeded', 'ready_timeout'));
+      this.runGuarded('ready timeout', async () => {
+        await this.clicks.settled(deadline, Date.now);
+        if (this.match.state !== MatchState.READY_UP) return;
+        if (this.options.onReadyTimeout === 'wait') await this.stall('ready_timeout');
+        else await this.cancelMatch('Ready timeout exceeded', 'ready_timeout');
+      });
     }, this.options.readyTimeoutMs);
   }
 
@@ -1245,10 +1290,14 @@ export class MatchHandler {
   private armMapTimer(ms: number): void {
     if (this.mapTimeout) clearTimeout(this.mapTimeout);
     const token = ++this.mapTimerToken;
-    this.mapDeadline = Date.now() + ms;
+    const deadline = Date.now() + ms;
+    this.mapDeadline = deadline;
     this.mapTimeout = setTimeout(() => {
       this.mapTimeout = null;
-      this.runGuarded('map selection timeout', () => this.handleMapTimeout(token));
+      this.runGuarded('map selection timeout', async () => {
+        await this.clicks.settled(deadline, Date.now);
+        await this.handleMapTimeout(token);
+      });
     }, ms);
   }
 
@@ -1377,7 +1426,7 @@ export class MatchHandler {
   }
 
   /** A click on a map button: a ban (ban mode) or a vote (vote mode) for the map at this position of the pool. */
-  private async handleMapPick(interaction: ButtonInteraction, position: number): Promise<void> {
+  private async handleMapPick(interaction: ButtonInteraction, position: number, click: Click): Promise<void> {
     try {
       const { user } = interaction;
 
@@ -1395,6 +1444,14 @@ export class MatchHandler {
               : 'The map selection of this match is over!',
         });
         await this.updateMatchMessage();
+        return;
+      }
+
+      // The time is up, and the timeout only waits for the clicks from before.
+      if (this.mapDeadline !== null && click.at >= this.mapDeadline) {
+        await interaction.editReply({
+          content: state.mode === 'ban' ? 'The time for this ban is over!' : 'The map vote is over!',
+        });
         return;
       }
 
@@ -1419,7 +1476,7 @@ export class MatchHandler {
           await interaction.editReply({
             content:
               banned.error === 'map_unavailable'
-                ? `**${map}** is already banned!`
+                ? `**${inlineMap(map)}** is already banned!`
                 : banned.error === 'not_your_turn'
                   ? `It is ${getTeamName(turn)}'s turn to ban a map!`
                   : 'The map is already decided!',
@@ -1433,8 +1490,9 @@ export class MatchHandler {
         this.mapState = banned.state;
         this.continueBans();
         const startedMatch = this.isInProgress();
+        click.decided();
 
-        await this.answer(interaction, `You banned **${map}** for ${getTeamName(team)}.`);
+        await this.answer(interaction, `You banned **${inlineMap(map)}** for ${getTeamName(team)}.`);
         await this.reportMapSelection(startedMatch);
         return;
       }
@@ -1451,14 +1509,15 @@ export class MatchHandler {
         this.finishMapSelection(drawMapFromVotes(voted.state, this.options.mapSelection.voteResolution, Math.random));
       }
       const startedMatch = this.isInProgress();
+      click.decided();
 
       await this.answer(
         interaction,
         !voted.changed
-          ? `You already voted for **${map}**.`
+          ? `You already voted for **${inlineMap(map)}**.`
           : voted.previous !== null
-            ? `You changed your vote to **${map}**.`
-            : `You voted for **${map}**. You can change your vote until the vote closes.`,
+            ? `You changed your vote to **${inlineMap(map)}**.`
+            : `You voted for **${inlineMap(map)}**. You can change your vote until the vote closes.`,
       );
       await this.reportMapSelection(startedMatch);
     } catch (error) {
@@ -1495,19 +1554,21 @@ export class MatchHandler {
   }
 
   /** Sends to the match channel; a failure (channel deleted, missing access) is logged and never thrown. */
-  private async sendToChannel(payload: any): Promise<void> {
-    if (!this.channel) return;
+  private async sendToChannel(payload: any): Promise<boolean> {
+    if (!this.channel) return false;
     try {
       // Some of it was typed by somebody (a reason, the name of a team): it mentions nobody.
       await this.channel.send({ allowedMentions: { parse: [] }, ...payload });
+      return true;
     } catch (error) {
       console.error(`Error sending to the channel of match ${this.match.id}:`, error);
+      return false;
     }
   }
 
   private closeDelayText(): string {
     const seconds = Math.round(this.options.closeDelayMs / 1000);
-    return seconds === 1 ? '1 second' : `${seconds} seconds`;
+    return plural(seconds, 'second');
   }
 
   /** Schedules the one and only close of this match. Safe to call more than once. */
@@ -1554,7 +1615,7 @@ export class MatchHandler {
     this.releaseTimeout = null;
   }
 
-  private async handleReady(interaction: ButtonInteraction): Promise<void> {
+  private async handleReady(interaction: ButtonInteraction, click: Click): Promise<void> {
     try {
       const { user } = interaction;
 
@@ -1563,7 +1624,7 @@ export class MatchHandler {
         return;
       }
 
-      if (this.match.state !== MatchState.READY_UP) {
+      if (this.match.state !== MatchState.READY_UP || click.at >= this.readyDeadline) {
         await interaction.editReply({ content: 'Ready-up is no longer available for this match!' });
         await this.updateMatchMessage();
         return;
@@ -1587,6 +1648,7 @@ export class MatchHandler {
       // Read off here, not after the answer: see reportMapSelection.
       const selectionOverAtOnce = selectsMap && this.isInProgress();
 
+      click.decided();
       await this.answer(interaction, 'You are ready!');
 
       if (selectsMap) {
@@ -1629,13 +1691,16 @@ export class MatchHandler {
     this.match.startedAt = new Date();
 
     // Armed before anything is awaited, so that a match can never be left in progress without its timeout.
+    const deadline = Date.now() + this.options.voteTimeoutMs;
+    if (this.options.onVoteTimeout === 'cancel') this.voteDeadline = deadline;
     this.voteTimeout = setTimeout(() => {
       this.voteTimeout = null;
-      if (this.options.onVoteTimeout === 'wait') {
-        this.runGuarded('vote timeout', () => this.stall('vote_timeout'));
-        return;
-      }
-      this.runGuarded('vote timeout', () => this.cancelMatch('Vote timeout exceeded', 'vote_timeout'));
+      this.runGuarded('vote timeout', async () => {
+        await this.clicks.settled(deadline, Date.now);
+        if (this.match.state !== MatchState.IN_PROGRESS) return;
+        if (this.options.onVoteTimeout === 'wait') await this.stall('vote_timeout');
+        else await this.cancelMatch('Vote timeout exceeded', 'vote_timeout');
+      });
     }, this.options.voteTimeoutMs);
   }
 
@@ -1684,7 +1749,7 @@ export class MatchHandler {
     if (this.mapState && this.match.map) {
       const summary = this.mapSelectionSummary();
       await this.sendToChannel({
-        content: `🗺️ **The map is ${this.match.map}!**` + (summary ? `\n${summary}` : ''),
+        content: `🗺️ **The map is ${inlineMap(this.match.map)}!**` + (summary ? `\n${summary}` : ''),
         embeds: [],
       });
       if (this.match.state !== MatchState.IN_PROGRESS) return;
@@ -1692,7 +1757,11 @@ export class MatchHandler {
     await this.sendToChannel({ content: '🎮 **Match started!** Good luck and have fun!', embeds: [] });
   }
 
-  private async handleVote(interaction: ButtonInteraction, voteType: 'team1' | 'team2' | 'cancel'): Promise<void> {
+  private async handleVote(
+    interaction: ButtonInteraction,
+    voteType: 'team1' | 'team2' | 'cancel',
+    click: Click,
+  ): Promise<void> {
     try {
       const { user } = interaction;
 
@@ -1707,7 +1776,7 @@ export class MatchHandler {
         return;
       }
 
-      if (this.match.state !== MatchState.IN_PROGRESS) {
+      if (this.match.state !== MatchState.IN_PROGRESS || click.at >= this.voteDeadline) {
         await interaction.editReply({ content: 'Voting is no longer available for this match!' });
         await this.updateMatchMessage();
         return;
@@ -1734,6 +1803,7 @@ export class MatchHandler {
       // Decided before anything is awaited: a vote that decides the match ends it right here, so neither the vote
       // timeout nor a forced result or cancel can get in between the vote and its consequence.
       const ending = this.applyVotes();
+      click.decided();
 
       const voteLabels = { team1: TeamName.TEAM1, team2: TeamName.TEAM2, cancel: 'Cancel' };
       await this.answer(interaction, `You voted for ${voteLabels[voteType]}!`);
@@ -1913,13 +1983,13 @@ export class MatchHandler {
     const announcement =
       source === 'forced'
         ? `🏆 **Match result set by ${this.decidedBy()}:** ${this.winnerText(winningTeam)} wins!` +
-          (detail ? `\nReason: ${detail}` : '')
+          (detail ? `\nReason: ${inlineReason(detail)}` : '')
         : `🏆 **Match completed!** ${this.winnerText(winningTeam)} wins!`;
     const closingNote =
       this.closeDelay() > this.options.closeDelayMs
         ? 'GG! This channel is deleted in a few minutes, or earlier when one of you has to play again.'
         : `GG! The match will be closed in ${this.closeDelayText()}.`;
-    await this.sendToChannel({
+    this.resultAnnounced = await this.sendToChannel({
       content: announcement,
       embeds: [
         new EmbedBuilder()
@@ -2184,7 +2254,10 @@ export class MatchHandler {
       if (!this.channel) throw new Error(`Match ${this.match.id} has no channel to post its message to`);
       try {
         this.matchMessage = await this.channel.send(this.matchMessageOptions());
-        this.messageUpdater = new MessageUpdater(this.matchMessage);
+        const channel = this.channel;
+        this.messageUpdater = new MessageUpdater(this.matchMessage, undefined, (options) =>
+          repostIn(channel, options, (message) => this.isMatchMessage(message)),
+        );
         return;
       } catch (error) {
         console.error(`Error posting the message of match ${this.match.id} (attempt ${attempt + 1}):`, error);
@@ -2192,6 +2265,11 @@ export class MatchHandler {
         await new Promise<void>((resolve) => setTimeout(resolve, FIRST_MESSAGE_RETRY_MS[attempt]));
       }
     }
+  }
+
+  /** The message with the state and the buttons of the match: the only one of the bot that has this title. */
+  private isMatchMessage(message: Message): boolean {
+    return message.author.id === this.client.user?.id && message.embeds[0]?.title === this.matchTitle();
   }
 
   private matchMessageOptions(): any {
@@ -2228,6 +2306,16 @@ export class MatchHandler {
     }
   }
 
+  /** Whether the players could read the result (and the reason) in the match channel. */
+  wasResultAnnounced(): boolean {
+    return this.resultAnnounced;
+  }
+
+  /** How many players the reason of forceCancel has reached. */
+  playersToldReason(): number {
+    return this.toldReason;
+  }
+
   getMatch(): IMatch {
     return this.match;
   }
@@ -2247,11 +2335,18 @@ export class MatchHandler {
    * If the end of the match is still being reported (the result is being saved, onMatchResult is running, another
    * forceCancel is in flight), that is finished first, in the usual callback order, and the match is closed right
    * after it. The returned promise resolves once the match is closed, so a shutdown can wait for it.
+   *
+   * The match channel is deleted right away, so nobody gets to read a reason there: with `tellPlayers` every player
+   * gets it by DM (see playersToldReason).
    */
-  async forceCancel(reason: string = 'Force cancelled by administrator'): Promise<void> {
+  async forceCancel(
+    reason: string = 'Force cancelled by administrator',
+    options: { tellPlayers?: boolean } = {},
+  ): Promise<void> {
     console.log(`Force cancelling match ${this.match.id}: ${reason}`);
 
     if (!this.isTerminal()) {
+      if (options.tellPlayers) this.cancelReason = reason;
       this.clearTimers();
       // The state changes before anything is awaited: from here on no other transition can get in between.
       this.match.state = MatchState.CANCELLED;
@@ -2267,7 +2362,7 @@ export class MatchHandler {
         await this.updateMatch();
 
         await this.sendToChannel({
-          content: `❌ **Match force cancelled:** ${reason}`,
+          content: `❌ **Match force cancelled:** ${inlineReason(reason)}`,
           embeds: [
             {
               description: this.isTournamentMatch()
@@ -2330,8 +2425,8 @@ export class MatchHandler {
           .setDescription(`Your match is ready! Click the link above to join the match channel.`)
           .addFields(
             { name: 'Match ID', value: this.match.id.slice(0, 8), inline: true },
-            { name: 'Map', value: this.match.map ?? this.undecidedMapText(), inline: true },
-            { name: 'Players', value: `${this.match.players.length} players`, inline: true },
+            { name: 'Map', value: this.match.map ? inlineMap(this.match.map) : this.undecidedMapText(), inline: true },
+            { name: 'Players', value: plural(this.match.players.length, 'player'), inline: true },
           )
           .setColor(0x00ff00)
           .setTimestamp();
@@ -2360,7 +2455,29 @@ export class MatchHandler {
     return this.match.mapSelection?.mode === 'vote' ? 'Decided by a map vote' : 'Decided by map bans';
   }
 
+  /** DMs the reason of a cancelled match to every player. Best effort; one who takes no DMs is not counted as told. */
+  private async tellCancelReason(reason: string): Promise<void> {
+    const content = `❌ **${this.matchTitle()} was cancelled by an administrator.**\nReason: ${inlineReason(reason)}`;
+    const told = await Promise.all(
+      this.match.players.map(async (playerId) => {
+        try {
+          const user = await this.client.users.fetch(playerId);
+          await user.send({ content, allowedMentions: { parse: [] } });
+          return true;
+        } catch (error) {
+          console.log(
+            `Could not tell player ${playerId} why match ${this.match.id} was cancelled:`,
+            error instanceof Error ? error.message : String(error),
+          );
+          return false;
+        }
+      }),
+    );
+    this.toldReason = told.filter(Boolean).length;
+  }
+
   private async updatePlayerNotifications(): Promise<void> {
+    if (this.cancelReason !== null) await this.tellCancelReason(this.cancelReason);
     if (this.playerNotificationMessages.size === 0) {
       return;
     }
@@ -2454,7 +2571,7 @@ export class MatchHandler {
       .setDescription(statusDescription)
       .addFields(
         { name: 'Match ID', value: this.match.id.slice(0, 8), inline: true },
-        { name: 'Map', value: this.match.map ?? this.undecidedMapText(), inline: true },
+        { name: 'Map', value: this.match.map ? inlineMap(this.match.map) : this.undecidedMapText(), inline: true },
         { name: 'Result', value: result, inline: true },
         { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
         { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
@@ -2478,7 +2595,7 @@ export class MatchHandler {
 
     try {
       const messageData = await this.buildMatchNotificationMessage(null);
-      await this.resultsChannel.send(messageData);
+      await this.resultsChannel.send({ ...messageData, allowedMentions: { parse: [] } });
       console.log(`Posted match result to results channel for match ${this.match.id}`);
     } catch (error) {
       console.error(`Error posting result to results channel for match ${this.match.id}:`, error);
