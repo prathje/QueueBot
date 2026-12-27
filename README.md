@@ -145,6 +145,8 @@ The time players see everywhere, and vote for in the poll, is the start. An exam
 | 19:00 | The start. Check-in stays open for five more minutes, and so do sign-up, teams and votes |
 | 19:05 | Check-in closes: votes are counted, teams are drawn, the first matches start |
 
+When the council moves the start while check-in is open, check-in closes and opens again 15 minutes before the new start: everybody checks in anew, and the vote on the maps starts anew (new maps can be proposed until then). The confirm step names who loses their check-in, and Undo brings everything back. Only when the new start is so near that check-in would be open already, it stays open.
+
 Who has direct messages closed gets no reminder. A reminder is sent once; those that were due while the bot was down are left out.
 
 ### Team size

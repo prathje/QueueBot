@@ -3884,13 +3884,21 @@ export class TournamentService {
           `⏰ **${inlineName(record.name, 100)}** now starts ${discordTimeWithRelative(meta.startAt)}. ` +
             (open
               ? `Check-in is open${closing(meta)}: press **Check in** on the tournament message.`
-              : `Check-in opens ${discordTime(meta.checkinOpensAt, 'f')}.`),
+              : action.checkins
+                ? `Check-in is closed until ${discordTime(meta.checkinOpensAt, 'f')}: everybody checks in then, also who has already.`
+                : `Check-in opens ${discordTime(meta.checkinOpensAt, 'f')}.`),
         );
         this.dmLater(
           activeEnrolments(meta).map((enrolment) => enrolment.playerId),
           open
             ? TEXT.startMovedDm(record.name, meta, meta.channels.weeklyChannelId, '')
-            : TEXT.startMovedLaterDm(record.name, meta.startAt, meta.checkinOpensAt),
+            : (playerId) =>
+                TEXT.startMovedLaterDm(
+                  record.name,
+                  meta.startAt,
+                  meta.checkinOpensAt,
+                  (action.checkins?.[playerId] ?? 0) > 0,
+                ),
         );
       } else if (action?.effect?.kind === 'graceSet') {
         this.postLater(

@@ -79,7 +79,7 @@ import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment, viewRoster 
 import { openProposals, rankMaps } from './map_vote';
 import { MAX_START_AHEAD_MS, MAX_START_GRACE_MINUTES } from './limits';
 import { holdOf, keptOutOf } from './queue_hold';
-import { closesAt, CouncilAction, graceMinutesOf, ServiceMeta, StartTimes } from './meta';
+import { closesAt, CouncilAction, graceMinutesOf, ServiceMeta } from './meta';
 import {
   hasSomethingLeft,
   MAX_COUNCIL_MIN_VOTES,
@@ -101,7 +101,7 @@ import {
   withElection,
   withSeatAction,
 } from './seat_record';
-import { beforeStart, graceFrom, MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './start_times';
+import { beforeStart, closedBy, graceFrom, MIN_NOTICE_MINUTES, moveStart, startTimesOf, timesFor } from './start_times';
 import {
   AUTO_LARGE,
   AUTO_SMALL,
@@ -1508,33 +1508,49 @@ function postponeScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const parsed = parsePostponement(meta, path[0], now);
   if ('error' in parsed) return text(`That does not work: ${parsed.error}.`);
   const open = meta.phase === 'checkin';
-  const after: StartTimes = {
-    startAt: parsed.at,
-    checkinOpensAt: open ? meta.checkinOpensAt : Math.max(now, parsed.at - meta.checkinMinutes * MINUTE),
-    checkinMinutes: meta.checkinMinutes,
-  };
+  const after = timesFor(meta, parsed.at, now);
+  const moved = moveStart(meta, after, now);
+  const closes = open && moved.phase === 'registration';
+  const out = activeEnrolments(meta).filter(({ checkedInAt }) => checkedInAt != null);
+  const { mapVoting } = runSettingsOf(resolveSettings(settingsLevels(ctx.state)));
   return confirm({
     title: `Move the start to ${discordTimeWithRelative(after.startAt)}`,
     lines: [
       `It was ${discordTime(meta.startAt)}.`,
-      open
-        ? 'Check-in stays open; who has checked in stays checked in.'
-        : after.checkinOpensAt <= now
-          ? 'Check-in opens at once.'
-          : `Check-in opens ${discordTime(after.checkinOpensAt, 'f')}.`,
+      closes
+        ? `**Check-in closes now** and opens again ${discordTime(after.checkinOpensAt, 'f')}: everybody has to check in then.`
+        : open
+          ? 'Check-in stays open; who has checked in stays checked in.'
+          : after.checkinOpensAt <= now
+            ? 'Check-in opens at once.'
+            : `Check-in opens ${discordTime(after.checkinOpensAt, 'f')}.`,
+      ...(closes && out.length > 0
+        ? [
+            `Checked in now, and not any more then: ${out
+              .slice(0, 20)
+              .map(({ playerId }) => mention(playerId))
+              .join(' ')}${out.length > 20 ? ` and ${out.length - 20} more` : ''}`,
+          ]
+        : []),
+      ...(closes && mapVoting
+        ? ['The vote on the maps closes with it: the votes are cleared, and maps can be proposed until check-in opens.']
+        : []),
       ...(graceMinutesOf(meta) > 0
         ? [
-            `Check-in closes ${discordTime(closesAt({ ...after, graceMinutes: meta.graceMinutes }), 't')}, ` +
+            `${closes ? 'Check-in then' : 'Check-in'} closes ${discordTime(closesAt({ ...after, graceMinutes: meta.graceMinutes }), 't')}, ` +
               `${plural(graceMinutesOf(meta), 'minute')} after the start: then the first matches start.`,
           ]
         : []),
       'It is announced in the weekly channel, and everybody who signed up gets a DM.',
     ],
-    undo: `Undo restores the old start; if that has passed by then, it starts ${plural(MIN_NOTICE_MINUTES, 'minute')} later.`,
-    fingerprint: `start:${meta.startAt}`,
+    undo:
+      `Undo restores the old start${closes ? ', the check-ins and the votes' : ''}; if that has passed by then, it ` +
+      `starts ${plural(MIN_NOTICE_MINUTES, 'minute')} later.`,
+    danger: closes && out.length > 0,
+    fingerprint: `start:${meta.startAt}:${open}:${closes}`,
     execute: {
       kind: 'meta',
-      action: { type: 'startMoved', before: startTimesOf(meta), after },
+      action: { type: 'startMoved', before: startTimesOf(meta), after, ...closedBy(meta, moved) },
       change: (current, at) => (beforeStart(current, at) ? moveStart(current, after, at) : null),
     },
   });

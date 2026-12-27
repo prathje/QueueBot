@@ -5,14 +5,22 @@
  * back what its decision replaced (that may hold what another decision did): what applies follows from the decisions
  * that still stand after it, and what the players did themselves in the meantime stays.
  */
-import { checkinState, decidedState, setCheckin, settleCheckins, checkinEffect } from './check_ins';
+import {
+  checkinState,
+  countsNow,
+  decidedState,
+  setCheckin,
+  settleCheckins,
+  checkinEffect,
+  withCheckinState,
+} from './check_ins';
 import { applyEffect, CouncilEffect, describeEffect, inverseOf, isBeforeStartOnly } from './effects';
 import { electionOf } from './election';
 import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment, isActive, resettle } from './enrolment';
 import { mapVoteOf } from './map_vote';
 import { closesAt, CouncilAction, graceMinutesOf, ServiceMeta, StartTimes } from './meta';
 import { holdOf } from './queue_hold';
-import { beforeStart, checkinsOf, graceFrom, moveStart, startTimesOf, withCheckins, withGrace } from './start_times';
+import { beforeStart, checkinsOf, closedBy, graceFrom, moveStart, startTimesOf, withGrace } from './start_times';
 import { modeOf, sizeTakenBack } from './team_size';
 import {
   membersOf,
@@ -106,7 +114,7 @@ export function takeBack(
     return 'refusal' in taken || !beforeStart(meta, now) ? taken : withRejoined(meta, taken, after, rules, now);
   }
   if (root.effect) return takeBackEffect(meta, root.effect, after, rules, now, inForce);
-  if (root.before) return takeBackMove(meta, target, actions, after, now);
+  if (root.before) return takeBackMove(meta, actions, after, now);
   return { refusal: 'This cannot be undone: the match it ended is gone.' };
 }
 
@@ -376,15 +384,16 @@ function takeBackCheckin(
     return nothing(`Nothing changes for now: ${mention(playerId)} is not signed up.`);
   }
   const from = checkinState(enrolment);
-  const to = decidedState(from, playerId, after);
-  const changed = to === from ? null : setCheckin(meta, playerId, to);
+  const to = checkinState(settleCheckins(meta, after, (id) => id === playerId).enrolments[playerId]);
+  const changed = setCheckin(meta, playerId, to);
   if (!changed) {
     const last = standing[standing.length - 1];
     return nothing(last ? stillStands(last) : 'Nothing changes: what the player did themselves in the meantime stays.');
   }
+  const isEarlier = to !== 0 && to !== decidedState(from, playerId, after);
   return {
     meta: changed,
-    action: { effect: checkinEffect(playerId, from, to) },
+    action: { effect: { ...checkinEffect(playerId, from, to), ...(isEarlier ? { earlier: true } : {}) } },
     lines: [`${mention(playerId)} is ${to > 0 ? 'checked in' : 'not checked in'} then, and gets a DM.`],
   };
 }
@@ -653,15 +662,13 @@ function takeBackRemoval(
     }
     restored = { ...restored, seq: had.seq, signedUpAt: had.signedUpAt };
   }
-  // Checked in for a start that was moved away.
-  if (meta.phase === 'registration') {
-    const { checkedInAt: _checkedInAt, uncheckedAt: _uncheckedAt, ...rest } = restored;
-    restored = rest;
-  }
+  // Not a check-in for a start that was moved away.
+  restored = withCheckinState(restored, countsNow(meta, checkinState(restored), after));
   const team = teamToRejoin(meta, playerId, own, after);
   const back = restoreWithTeam(meta, playerId, restored, team, rules, now);
+  const anew = own.index === after.length;
   return {
-    meta: settleCheckins(team ? withFirstCaptain(back, team.id, after) : back, after),
+    meta: settleCheckins(team ? withFirstCaptain(back, team.id, after) : back, after, (id) => id === playerId && !anew),
     action,
     lines: [isActive(restored) ? 'They get back the place in the list that they had.' : 'They can sign up again.'],
   };
@@ -698,7 +705,6 @@ function teamToRejoin(
 
 function takeBackMove(
   meta: ServiceMeta,
-  target: CouncilAction,
   before: readonly CouncilAction[],
   after: readonly CouncilAction[],
   now: number,
@@ -719,30 +725,33 @@ function takeBackMove(
     return { meta, action: {}, lines: [stillStands(lastOf(after))] };
   }
   let moved = moveStart(meta, is, now);
-  const checkins = checkinsOf(meta);
-  const lost = moved.phase === 'registration' && Object.keys(checkins).length > 0;
-  const cleared = lost && Object.values(checkins).some((state) => state > 0);
-  if (moved.phase === 'checkin' && target.checkins) {
-    moved = settleCheckins(withCheckins(moved, target.checkins), after);
+  const closed = closedBy(meta, moved);
+  const cleared = Object.values(closed.checkins ?? {}).some((state) => state > 0);
+  const opensAgain =
+    moved.phase === 'checkin' && (meta.phase !== 'checkin' || meta.checkinOpensAt !== is.checkinOpensAt);
+  if (opensAgain) {
+    // Whichever decision closed it: the moves can be undone in any order.
+    const closings = before.filter((known) => known.checkins && known.before?.checkinOpensAt === is.checkinOpensAt);
+    const votes = { ...closings[closings.length - 1]?.mapVotes, ...mapVoteOf(moved).votes };
+    moved = settleCheckins(moved, after, () => true);
+    if (Object.keys(votes).length > 0) moved = { ...moved, mapVote: { ...mapVoteOf(moved), votes } };
   }
-  if (moved.phase === 'checkin' && target.mapVotes) {
-    const vote = mapVoteOf(moved);
-    moved = { ...moved, mapVote: { ...vote, votes: { ...target.mapVotes, ...vote.votes } } };
-  }
-  const mapVotes = moved.phase === 'registration' && meta.phase === 'checkin' ? mapVoteOf(meta).votes : {};
+  const restored = Object.keys(checkinsOf(moved)).length > 0;
   return {
     meta: moved,
     action: {
       before: startTimesOf(meta),
       after: startTimesOf(moved),
-      ...(lost ? { checkins } : {}),
-      ...(Object.keys(mapVotes).length > 0 ? { mapVotes } : {}),
+      ...closed,
     },
     lines: [
       `The start is then ${discordTimeWithRelative(moved.startAt)}` +
         (moved.startAt !== is.startAt ? ' (the old time has passed).' : '.'),
       ...(cleared
         ? ['Check-in closes until then: everybody has to check in again, and the votes for the maps start anew.']
+        : []),
+      ...(restored && meta.phase !== 'checkin'
+        ? ['Check-in is open again then, with the check-ins and the votes for the maps that were there.']
         : []),
       'It is announced in the weekly channel, and everybody who signed up gets a DM.',
     ],

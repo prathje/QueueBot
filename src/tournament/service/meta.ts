@@ -157,12 +157,12 @@ export interface CouncilAction {
   /** startMoved. */
   before?: StartTimes;
   after?: StartTimes;
-  /** undo of a move that opened check-in: who had checked in, for when it is undone. */
+  /** A move of the start (or its undo) that closed check-in: who had checked in, for when it is undone. */
   checkins?: Record<string, number>;
   /** ... and what the players had voted for (map_vote.ts), which ends with check-in. */
+  mapVotes?: Record<string, string[]>;
   /** An undo: who got back into a premade team with it. */
   joined?: string[];
-  mapVotes?: Record<string, string[]>;
   /** restarted: the game. */
   title?: string;
   /** undo: the action it takes back. */
@@ -208,6 +208,11 @@ export interface ServiceMetaV1 extends Roster {
   /** When check-in opens: `startAt - checkinMinutes`. Stored so that it can be moved on its own. */
   checkinOpensAt: number;
   checkinMinutes: number;
+  /**
+   * How long before a start check-in opens, as the tournament was created. `checkinMinutes` is what it came to: more
+   * or less than this when the start was moved while check-in was open. Absent in older ones: as `checkinMinutes`.
+   */
+  plannedCheckinMinutes?: number;
   /** The time zone the start was typed in; used to show wall-clock times in the debug summary. */
   timezone: string;
   /** User id of the administrator who created it, or 'system' for the weekly cycle. */
@@ -352,6 +357,9 @@ export function parseMeta(stored: TournamentMeta): ServiceMeta {
   if (meta.size !== undefined && !isSizeMeta(meta.size)) delete meta.size;
   if (meta.sims !== undefined && !(isObject(meta.sims) && isTime(meta.sims.gameSeconds))) delete meta.sims;
   if (meta.reminded !== undefined && !isObject(meta.reminded)) delete meta.reminded;
+  if (meta.plannedCheckinMinutes !== undefined && !isTime(meta.plannedCheckinMinutes)) {
+    delete meta.plannedCheckinMinutes;
+  }
   if (meta.graceMinutes !== undefined && !(isTime(meta.graceMinutes) && meta.graceMinutes >= 0)) {
     delete meta.graceMinutes;
   }
@@ -379,6 +387,7 @@ export function newMeta(input: NewMetaInput): ServiceMeta {
     startAt: input.startAt,
     checkinOpensAt: input.startAt - input.checkinMinutes * 60_000,
     checkinMinutes: input.checkinMinutes,
+    plannedCheckinMinutes: input.checkinMinutes,
     ...(input.graceMinutes !== undefined ? { graceMinutes: input.graceMinutes } : {}),
     timezone: input.timezone,
     createdBy: input.createdBy,

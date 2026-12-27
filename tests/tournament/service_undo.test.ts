@@ -8,7 +8,7 @@ import { stand } from '../../src/tournament/service/election';
 import { applyEnrolment, CapacityRules } from '../../src/tournament/service/enrolment';
 import { proposeMap } from '../../src/tournament/service/map_vote';
 import { CouncilAction, newMeta, ServiceMeta } from '../../src/tournament/service/meta';
-import { moveStart, startTimesOf } from '../../src/tournament/service/start_times';
+import { closedBy, moveStart, startTimesOf, timesFor } from '../../src/tournament/service/start_times';
 import {
   acceptInvite,
   createTeam,
@@ -97,10 +97,12 @@ const dissolve = (meta: ServiceMeta, at: number): ServiceMeta | null => {
   const members = membersOf(meta, 'p1').map((member) => member.playerId);
   return team && effect(meta, { kind: 'teamDissolved', team, members }, at);
 };
-const move = (meta: ServiceMeta, startAt: number, at: number, opensAt = startAt - 30 * MINUTE): ServiceMeta => {
+const move = (meta: ServiceMeta, startAt: number, at: number, checkinOpensAt?: number): ServiceMeta => {
   const before = startTimesOf(meta);
-  const moved = moveStart(meta, { ...before, startAt, checkinOpensAt: opensAt }, at);
-  return withAction(moved, { ...by, at, type: 'startMoved', before, after: startTimesOf(moved) });
+  const times = checkinOpensAt === undefined ? timesFor(meta, startAt, at) : { ...before, startAt, checkinOpensAt };
+  const moved = moveStart(meta, times, at);
+  const after = startTimesOf(moved);
+  return withAction(moved, { ...by, at, type: 'startMoved', before, after, ...closedBy(meta, moved) });
 };
 function undo(meta: ServiceMeta, id: string, at: number): ServiceMeta | string {
   const taken = takeBack(meta, id, rulesOf(meta), at);
@@ -164,6 +166,9 @@ it.each(Array.from({ length: Number(process.env.EVENINGS ?? 300) }, (_, index) =
       ...(open
         ? [
             () => move(meta, meta.startAt + 30 * MINUTE, now, meta.checkinOpensAt),
+            // Far enough away that check-in closes, or (when it is closed) so near that it opens at once.
+            () => move(meta, meta.startAt + 1440 * MINUTE, now),
+            () => move(meta, now + 10 * MINUTE, now),
             () => council(meta, pick(PLAYERS), true, now),
             () => council(meta, pick(PLAYERS), false, now),
             () => council(meta, pick(['1', '6']), rng() < 0.5, now),
@@ -261,6 +266,48 @@ describe('what the players did in the meantime stays', () => {
     expect(meta.phase).toBe('registration');
     expect(meta.enrolments['5']).toMatchObject({ status: 'enrolled' });
     expect(meta.enrolments['5'].checkedInAt).toBeUndefined();
+  });
+
+  it('nor when check-in is open for the new start by the time the removal is undone', () => {
+    let meta = move(signedUp(), now + 10 * MINUTE, now);
+    meta = must(setCheckin(meta, '5', now + 1));
+    meta = must(council(meta, '6', true, now + 2));
+    meta = must(remove(meta, 'removed', '5', now + 3));
+    meta = must(remove(meta, 'removed', '6', now + 4));
+    // The council's check-in is taken back and stands again: that is on record, too.
+    meta = undone(meta, ['m4', 'm2', 'm6', 'm1'], now + 5);
+    const opens = meta.checkinOpensAt;
+    meta = { ...meta, phase: 'checkin', checkin: { openedAt: opens + 1, seenAt: opens + 1, downMs: 0 } };
+    meta = undone(meta, ['m3'], opens + 2);
+    expect(meta.enrolments['5']).toMatchObject({ status: 'enrolled' });
+    expect(PLAYERS.map((id) => checkinState(meta.enrolments[id]))).toEqual([0, 0, 0, 0, 0, 0, 0]);
+    // The move itself undone: that check-in is open again, and theirs count again.
+    meta = undone(meta, ['m8'], opens + 3);
+    expect(['5', '6'].map((id) => checkinState(meta.enrolments[id]))).toEqual([now + 1, now + 2]);
+  });
+
+  it('a check-in stays while check-in is open: over a removal, a short move and a postponed start', () => {
+    let meta = move(signedUp(), now + 10 * MINUTE, now);
+    meta = must(setCheckin(meta, '5', now + 1));
+    meta = must(remove(meta, 'removed', '5', now + 2));
+    meta = move(meta, now + 20 * MINUTE, now + 3);
+    // As postponeStart does it: how long check-in was open is counted anew.
+    const before = startTimesOf(meta);
+    const after = { ...before, startAt: before.startAt + 10 * MINUTE };
+    const checkin = { openedAt: now + 4, seenAt: now + 4, downMs: 0 };
+    meta = withAction({ ...meta, ...after, checkin }, { at: now + 4, by: 'system', type: 'startMoved', before, after });
+    meta = undone(meta, ['m2'], now + 5);
+    expect(meta.enrolments['5'].checkedInAt).toBe(now + 1);
+  });
+
+  it('who signed up anew while check-in was closed has not checked in when it opens again', () => {
+    let meta = move(checkingIn(), START + 1440 * MINUTE, now);
+    expect(meta.phase).toBe('registration');
+    meta = must(act(must(act(meta, 'withdraw', '1', now + 1)), 'enrol', '1', now + 2));
+    meta = must(act(meta, 'withdraw', '2', now + 3));
+    meta = undone(meta, ['m1'], now + 4);
+    expect(['1', '2', '5'].map((id) => checkinState(meta.enrolments[id]) !== 0)).toEqual([false, false, true]);
+    expect(meta.enrolments['2'].status).toBe('withdrawn');
   });
 
   it('the undo of the undo brings the check-ins back', () => {

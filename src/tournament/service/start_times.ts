@@ -1,7 +1,7 @@
 /** Moving the start of a tournament, as the council can. Pure. */
 import { checkinState, withCheckinState } from './check_ins';
 import { activeEnrolments } from './enrolment';
-import { closesAt, graceMinutesOf, ServiceMeta, StartTimes } from './meta';
+import { closesAt, CouncilAction, graceMinutesOf, ServiceMeta, StartTimes } from './meta';
 import { decideAgain } from './team_size';
 
 const MINUTE = 60_000;
@@ -26,17 +26,6 @@ export const checkinsOf = (meta: ServiceMeta): Record<string, number> =>
       return state !== 0 ? [[enrolment.playerId, state]] : [];
     }),
   );
-
-/** The check-ins of those who are signed up and have none. */
-export function withCheckins(meta: ServiceMeta, checkins: Record<string, number>): ServiceMeta {
-  const enrolments = { ...meta.enrolments };
-  for (const enrolment of activeEnrolments(meta)) {
-    const { playerId } = enrolment;
-    if (checkinState(enrolment) !== 0 || !Object.prototype.hasOwnProperty.call(checkins, playerId)) continue;
-    enrolments[playerId] = withCheckinState(enrolment, checkins[playerId]);
-  }
-  return { ...meta, enrolments };
-}
 
 function withoutCheckins(meta: ServiceMeta): ServiceMeta {
   const { checkin: _checkin, ...rest } = meta;
@@ -78,6 +67,24 @@ export function moveStart(meta: ServiceMeta, to: StartTimes, now: number): Servi
         }
       : { announcements }),
   };
+}
+
+/**
+ * The times for a start the council moves to `startAt`. Check-in opens as long before it as planned, also when it is
+ * open now: then it closes until that moment. Only when that moment has passed (a short move) it stays open.
+ */
+export function timesFor(meta: ServiceMeta, startAt: number, now: number): StartTimes {
+  const checkinMinutes = meta.plannedCheckinMinutes ?? meta.checkinMinutes;
+  const opensAt = startAt - checkinMinutes * MINUTE;
+  if (meta.phase === 'checkin' && opensAt <= now) return { ...startTimesOf(meta), startAt };
+  return { startAt, checkinOpensAt: Math.max(now, opensAt), checkinMinutes };
+}
+
+/** What a move of the start took away by closing check-in, for the record: an undo brings it back. */
+export function closedBy(before: ServiceMeta, after: ServiceMeta): Pick<CouncilAction, 'checkins' | 'mapVotes'> {
+  if (before.phase !== 'checkin' || after.phase !== 'registration') return {};
+  const votes = before.mapVote?.votes ?? {};
+  return { checkins: checkinsOf(before), ...(Object.keys(votes).length > 0 ? { mapVotes: votes } : {}) };
 }
 
 /** The least time between a decision about when check-in closes and that moment. */

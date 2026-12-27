@@ -1051,9 +1051,10 @@ export const TEXT = {
     `**Check in** in <#${weeklyChannelId}>, who has not checked in ${whenOut(times)} is out. If you have checked in ` +
     'already, you do not have to do it again.',
   /** The council moved the start while the sign-up is open and check-in is not. */
-  startMovedLaterDm: (name: string, start: number, checkinOpensAt: number): string =>
+  startMovedLaterDm: (name: string, start: number, checkinOpensAt: number, wasCheckedIn = false): string =>
     `⏰ **${inlineName(name, 100)}** now starts ${discordTimeWithRelative(start)}. Check-in opens ` +
-    `${discordTimeWithRelative(checkinOpensAt)}; you get another DM then.`,
+    `${discordTimeWithRelative(checkinOpensAt)}; you get another DM then.` +
+    (wasCheckedIn ? ' **You have to check in again**: your check-in was for the old time.' : ''),
   goesOnDm: (name: string, weeklyChannelId: string): string =>
     `▶️ **${inlineName(name, 100)} goes on after all**: the council has taken the cancellation back. See ` +
     `<#${weeklyChannelId}>.`,

@@ -390,7 +390,6 @@ describe('the maps', () => {
     await startNow(world, 60);
     await checkIn(world, players);
     await pick(players[0], 'mv', 'ctf_one');
-    // While check-in is open the council moves only the start; check-in goes back to later when an early start is undone.
     await undo(world, judge, postWith(world, 'moved the start'));
     expect(activeTournament(world).meta.phase).toBe('registration');
     expect(activeTournament(world).meta.mapVote?.votes).toEqual({});
@@ -400,6 +399,116 @@ describe('the maps', () => {
     expect(meta.phase).toBe('checkin');
     expect(meta.mapVote).toMatchObject({ votes: { [players[0].id]: ['ctf_one'] } });
     expect(meta.mapVote?.proposals).toHaveLength(2);
+  });
+});
+
+describe('the council moves the start while check-in is open', () => {
+  const meta = () => activeTournament(world).meta;
+  const checkedIn = (): string[] =>
+    players.filter(({ id: playerId }) => meta().enrolments[playerId].checkedInAt != null).map(({ name }) => name);
+  const about = (player: ScriptedPlayer, text: string): number =>
+    dmTexts(player).filter((dm) => dm.includes(text)).length;
+  let judge: ScriptedPlayer;
+  const open = async (): Promise<void> => {
+    await begin();
+    judge = appoint(world, 'judge');
+    await pick(players[0], 'mp', 'ctf_one');
+    await advanceTo(world, CHECKIN_AT + TICK_MS);
+    await checkIn(world, players.slice(0, 3));
+    await pick(players[0], 'mv', 'ctf_one');
+  };
+
+  it('to another day: it closes, opens 15 minutes before the new start, and everybody is told once', async () => {
+    await open();
+    const panel = await openMenu(world, judge, 'Move the start', '=2026-01-18 19:30');
+    const moved = START_AT + 24 * 60 * MINUTE;
+    expect(panel.content).toContain(`Check-in closes now** and opens again <t:${(moved - 15 * MINUTE) / 1000}:f>`);
+    expect(panel.content).toMatch(/not any more then: (<@\d+> ?){3}\n/);
+    expect(panel.content).toContain('The vote on the maps closes with it');
+    expect(panel.content).toContain('Undo restores the old start, the check-ins and the votes');
+    await judge.click(panel.message!, 'Confirm');
+    expect(meta()).toMatchObject({ phase: 'registration', startAt: moved, checkinOpensAt: moved - 15 * MINUTE });
+    expect(meta().mapVote).toMatchObject({ votes: {}, proposals: [{ map: 'ctf_one' }] });
+    expect(checkedIn()).toEqual([]);
+    expect(dmTexts(players[0]).at(-1)).toContain('You have to check in again');
+    expect(dmTexts(players[4]).at(-1)).not.toContain('again');
+    expect(weeklyChannel(world).history.some((post) => post.content.includes('also who has already'))).toBe(true);
+    // The two parts of the map pool follow check-in.
+    expect((await pick(players[0], 'mv', 'ctf_one')).content).toContain('Voting is open while check-in is');
+    expect((await pick(players[1], 'mp', 'dm_two')).content).toContain('You proposed');
+    expect((await press(players[0], 'checkin')).content).toContain('opens');
+
+    await world.restartBot({ kill: true });
+    await advanceTo(world, moved - 16 * MINUTE);
+    expect(phase()).toBe('registration');
+    expect(players.map((player) => about(player, 'Check-in is open'))).toEqual([1, 1, 1, 1, 1]);
+    await advanceTo(world, moved - 15 * MINUTE + TICK_MS);
+    expect(phase()).toBe('checkin');
+    expect(checkedIn()).toEqual([]);
+    expect(players.map((player) => about(player, 'Check-in is open'))).toEqual([2, 2, 2, 2, 2]);
+    await checkIn(world, players.slice(1));
+    await advanceTo(world, moved + 5 * MINUTE + TICK_MS);
+    expect(playing()).toEqual(['bob', 'cat', 'dan', 'eve']);
+    // For each of the two starts those of its own: 60 and 30 minutes before, and what came up to the move or the check-in.
+    expect(players.map((player) => reminders(player).length)).toEqual([8, 4, 4, 4, 4]);
+    expect(world.logs.error).toEqual([]);
+  });
+
+  it('undo: check-in is open again with the check-ins and votes, also of who was removed and is back', async () => {
+    await open();
+    await decide(world, judge, 'Players & teams', ['bob', 'Remove: banned']);
+    await decide(world, judge, 'Move the start', ['=+1440']);
+    await decide(world, judge, 'Move the start', ['=+60']);
+    await undo(world, judge, postWith(world, /removed .* from the sign-up list/));
+    expect(checkedIn()).toEqual([]);
+    // The older move first: the newer one still stands.
+    const posts = ['m2', 'm3'];
+    for (const event of posts) {
+      const panel = await judge.slash('tournament_undo', {
+        in: world.channel('duel-weekly-council'),
+        options: { event },
+      });
+      if (event === 'm3') expect(panel.content).toContain('Check-in is open again then, with the check-ins');
+      await judge.click(panel.message!, 'Confirm');
+    }
+    expect(meta()).toMatchObject({ phase: 'checkin', startAt: START_AT, checkinOpensAt: CHECKIN_AT });
+    expect(checkedIn()).toEqual(['ann', 'bob', 'cat']);
+    expect(meta().mapVote?.votes).toEqual({ [players[0].id]: ['ctf_one'] });
+    // The undo undone: closed again, and taking that back brings them back once more.
+    await undo(world, judge, postWith(world, /undid `m3`/));
+    expect(phase()).toBe('registration');
+    expect(checkedIn()).toEqual([]);
+    await undo(world, judge, postWith(world, /the undo of `m3`/));
+    expect(checkedIn()).toEqual(['ann', 'bob', 'cat']);
+    await checkIn(world, [players[3]]);
+    await advanceTo(world, FIRST_MATCHES_AT + TICK_MS);
+    expect(playing()).toEqual(['ann', 'bob', 'cat', 'dan']);
+  });
+
+  it('by a few minutes, so that check-in would be open already: it stays open, and so do check-ins and votes', async () => {
+    await open();
+    await advanceTo(world, START_AT - 5 * MINUTE);
+    const panel = await openMenu(world, judge, 'Move the start', '=+10');
+    expect(panel.content).toContain('Check-in stays open; who has checked in stays checked in.');
+    await judge.click(panel.message!, 'Confirm');
+    expect(phase()).toBe('checkin');
+    expect(checkedIn()).toEqual(['ann', 'bob', 'cat']);
+    expect(meta().mapVote?.votes).toEqual({ [players[0].id]: ['ctf_one'] });
+    // Again: check-in still opens 15 minutes before a start, not as long as it is open by now.
+    await decide(world, judge, 'Move the start', ['=+120']);
+    expect(meta().checkinOpensAt).toBe(START_AT + 115 * MINUTE);
+    expect(phase()).toBe('registration');
+  });
+
+  it('shown before check-in opened and confirmed after: it is asked again, now that somebody has something to lose', async () => {
+    await begin();
+    judge = appoint(world, 'judge');
+    await advanceTo(world, CHECKIN_AT - MINUTE);
+    const panel = await openMenu(world, judge, 'Move the start', '=+1440');
+    await advanceTo(world, CHECKIN_AT + TICK_MS);
+    await checkIn(world, players);
+    expect((await judge.click(panel.message!, 'Confirm')).content).toContain('Nothing was changed');
+    expect(checkedIn()).toHaveLength(5);
   });
 });
 

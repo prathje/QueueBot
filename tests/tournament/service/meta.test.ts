@@ -33,6 +33,7 @@ describe('newMeta', () => {
       startAt: START,
       checkinOpensAt: START - 30 * 60 * 1000,
       checkinMinutes: 30,
+      plannedCheckinMinutes: 30,
       timezone: 'Europe/Berlin',
       createdBy: 'admin',
       channels: CHANNELS,
