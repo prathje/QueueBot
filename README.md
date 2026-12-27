@@ -63,6 +63,11 @@ The bot requires the following permissions:
 - Manage Channels
 - Send Messages
 - View Channels
-- Connect (Voice)
-- Move Members (Voice)
+- Manage Roles (to set channel permissions)
+- Manage Messages
+- Embed Links, Attach Files, Read Message History
+- Create Public Threads, Create Private Threads
+- Connect, Speak (Voice)
+- Move Members (Voice; tournament players between the lounge and their match)
+- View Audit Log (optional; names who changed the tournament council)
 - Use Slash Commands
