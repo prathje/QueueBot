@@ -183,6 +183,38 @@ describe('a rated 2v2 tournament with 8 players', () => {
     }
   });
 
+  it('the council gets into matches that are made later, and in by a role; whoever is taken out of it loses all of that', async () => {
+    const [byRole, ousted, late] = [world.player('byRole'), world.player('ousted'), world.player('late')];
+    const role = world.discord.guild.addRole('referees', 0n);
+    for (const member of [byRole, ousted]) member.member!.roles.cache.set(role.id, role);
+    const { ViewChannel } = PermissionFlagsBits;
+    world.discord.setOverwriteManually(councilChannel(world), role, { allow: ViewChannel });
+    await runTournament(world, players, { options: { rated: false } });
+    // In the middle of a game somebody joins the council, and somebody is taken out although their role stays in.
+    for (const match of liveMatches(world)) await readyMatch(world, match);
+    expect(ousted.canSee(liveMatches(world)[0].channel)).toBe(true);
+    world.discord.setOverwriteManually(councilChannel(world), late.user, { allow: ViewChannel });
+    world.discord.setOverwriteManually(councilChannel(world), ousted.user, { deny: ViewChannel });
+    await world.advance(TICK_MS);
+    const check = (): void => {
+      for (const match of liveMatches(world)) {
+        expect([byRole, late, ousted].map((member) => member.canSee(match.channel))).toEqual([true, true, false]);
+        for (const id of [match.doc().discordVoiceChannel1Id, match.doc().discordVoiceChannel2Id]) {
+          const voice = world.voiceChannels().find((candidate) => candidate.id === id)!;
+          expect([byRole, late, ousted].map((member) => voice.connectableBy(member.user))).toEqual([true, true, false]);
+        }
+      }
+    };
+    expect(liveMatches(world)).toHaveLength(2);
+    check();
+    const old = liveMatches(world).map((match) => match.id);
+    for (const match of liveMatches(world)) await playMatch(world, match, 'red');
+    await world.advance(CLOSE_MS + 5 * MINUTE + TICK_MS);
+    expect(liveMatches(world)).toHaveLength(2);
+    expect(liveMatches(world).filter((match) => old.includes(match.id))).toEqual([]);
+    check();
+  });
+
   it('keeps the players out of the queues while it runs: they are taken out at the start and cannot join', async () => {
     const queue = world.channel('duel-1v1');
     await createTournament(world, { name: 'Test Cup' });

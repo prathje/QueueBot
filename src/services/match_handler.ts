@@ -178,6 +178,8 @@ export interface MatchStalledEvent {
 export interface MatchExtraAccess {
   id: string;
   type: 'member' | 'role';
+  /** Kept out instead, although a role in the list would let them in. */
+  denied?: true;
 }
 
 /**
@@ -523,7 +525,9 @@ export class MatchHandler {
       ...extraAccess.map((extra) => ({
         id: extra.id,
         type: extra.type === 'role' ? (OverwriteType.Role as const) : (OverwriteType.Member as const),
-        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
+        ...(extra.denied
+          ? { deny: [PermissionFlagsBits.ViewChannel] }
+          : { allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages] }),
       })),
     ];
   }
@@ -553,7 +557,9 @@ export class MatchHandler {
         .map((extra) => ({
           id: extra.id,
           type: extra.type === 'role' ? (OverwriteType.Role as const) : (OverwriteType.Member as const),
-          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+          ...(extra.denied
+            ? { deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect] }
+            : { allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect] }),
         })),
     ];
   }
@@ -565,7 +571,11 @@ export class MatchHandler {
     for (const entry of extra) {
       if (!entry || typeof entry.id !== 'string' || seen.has(entry.id)) continue;
       seen.add(entry.id);
-      cleaned.push({ id: entry.id, type: entry.type === 'role' ? 'role' : 'member' });
+      cleaned.push({
+        id: entry.id,
+        type: entry.type === 'role' ? 'role' : 'member',
+        ...(entry.denied ? { denied: true } : {}),
+      });
     }
     return cleaned;
   }
@@ -588,7 +598,7 @@ export class MatchHandler {
     const next = this.cleanExtraAccess(extra);
     const keyOf = (list: MatchExtraAccess[]): string =>
       list
-        .map((entry) => `${entry.type}:${entry.id}`)
+        .map((entry) => `${entry.type}:${entry.id}${entry.denied ? ':denied' : ''}`)
         .sort()
         .join('|');
     const wanted = keyOf(next);

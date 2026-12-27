@@ -1966,8 +1966,13 @@ export class TournamentService {
     const access: MatchExtraAccess[] = [];
     for (const overwrite of channel.permissionOverwrites.cache.values()) {
       if (overwrite.id === this.guild.roles.everyone.id || overwrite.id === this.client.user?.id) continue;
-      if (!overwrite.allow.has(PermissionFlagsBits.ViewChannel)) continue;
-      access.push({ id: overwrite.id, type: overwrite.type === OverwriteType.Role ? 'role' : 'member' });
+      const isRole = overwrite.type === OverwriteType.Role;
+      if (overwrite.allow.has(PermissionFlagsBits.ViewChannel)) {
+        access.push({ id: overwrite.id, type: isRole ? 'role' : 'member' });
+      } else if (!isRole && overwrite.deny.has(PermissionFlagsBits.ViewChannel)) {
+        // Somebody a role would make a member of the council, and who was taken out of it by hand.
+        access.push({ id: overwrite.id, type: 'member', denied: true });
+      }
     }
     return access.sort((a, b) => a.id.localeCompare(b.id));
   }

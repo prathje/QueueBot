@@ -207,6 +207,12 @@ describe('the council election', () => {
     // Three seats; ann, bob and cat are equal and stood in this order.
     expect(winners()).toEqual([dan.id, ann.id, bob.id]);
     expect(players.filter(inCouncil)).toEqual([ann, bob, dan]);
+    // Whoever was elected sees every match, also those that were made in the same moment.
+    await world.advance(TICK_MS);
+    expect(liveMatches(world).length).toBeGreaterThan(0);
+    for (const match of liveMatches(world)) {
+      for (const member of [dan, ann, bob]) expect(member.canSee(match.channel)).toBe(true);
+    }
     expect(startedPost()).toContain(`Elected into the council: ${dan.mention} ${ann.mention} ${bob.mention}`);
     // They really are the council.
     await decide(world, dan, 'Pause');

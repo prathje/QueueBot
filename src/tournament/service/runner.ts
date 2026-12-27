@@ -1250,10 +1250,10 @@ export class TournamentRunner {
       await this.endMatch(entry, fits ? 'The match channel was deleted' : 'The tournament moved on');
     }
 
-    // 2. Who sees the match channels follows the council channel.
+    // 2. Who sees the match channels follows the council channel, also while a match that is over still shows its result.
     const access = this.host.councilAccess();
     for (const entry of this.live.values()) {
-      if (entry.tournamentId !== tournamentId || entry.ended || !entry.handle) continue;
+      if (entry.tournamentId !== tournamentId || !entry.handle) continue;
       try {
         await entry.handle.setExtraAccess(access);
       } catch (error) {

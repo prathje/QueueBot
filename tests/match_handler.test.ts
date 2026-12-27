@@ -2944,6 +2944,29 @@ describe('MatchHandler running a tournament game', () => {
       expect(t.sets[2]).toHaveBeenCalledTimes(1);
     });
 
+    it('keeps somebody out whom a role of the list would let in, but no player of the match', async () => {
+      const t = await withOverwrites();
+
+      await t.handler.setExtraAccess([
+        COUNCIL,
+        { id: 'out', type: 'member', denied: true },
+        { id: 'p1', type: 'member', denied: true },
+      ]);
+
+      const deny = [PermissionFlagsBits.ViewChannel];
+      t.sets.forEach((set, i) => {
+        const overwrites = set.mock.calls[0][0];
+        expect(overwrites).toContainEqual({
+          id: 'out',
+          type: OverwriteType.Member,
+          deny: i === 0 ? deny : [...deny, PermissionFlagsBits.Connect],
+        });
+        expect(overwrites.filter(({ id, deny: denied }) => id === 'p1' && denied)).toEqual([]);
+      });
+      // Taken back: the list differs only in that.
+      await expect(t.handler.setExtraAccess([COUNCIL])).resolves.toBe(true);
+    });
+
     it('is left alone once the match is closed', async () => {
       const t = await withOverwrites();
       await t.handler.forceCancel('over');
