@@ -5,10 +5,12 @@
  *
  * A known bug is written as the DESIRED behaviour with `it.failing`; fixing it means dropping `.failing`.
  */
+import { OverwriteType, PermissionFlagsBits } from 'discord.js';
 import {
   DEFAULT_MATCH_HANDLER_OPTIONS,
   MatchEndEvent,
   MatchHandler,
+  MatchHandlerConfig,
   MatchHandlerOptions,
   matchFoundContent,
 } from '../src/services/match_handler';
@@ -84,6 +86,8 @@ async function setup(
     /** false: the players are unknown to the player service, like tournament players who never used a queue. */
     knownPlayers?: boolean;
     handlerOptions?: Partial<MatchHandlerOptions>;
+    /** Anything else of the handler's config, e.g. display or extraAccess. */
+    config?: Partial<MatchHandlerConfig>;
   } = {},
 ) {
   const client = createFakeClient();
@@ -131,6 +135,7 @@ async function setup(
     onMatchResult,
     onMatchEnd,
     options: options.handlerOptions,
+    ...options.config,
   });
   await handler.initialize();
 
@@ -1333,6 +1338,7 @@ describe('MatchHandler', () => {
         allowCancelVote: true,
         createVoiceChannels: true,
         onReadyTimeout: 'cancel',
+        onVoteTimeout: 'cancel',
         postCancelledToResultsChannel: false,
         mapSelection: {
           mode: 'random',
@@ -2625,5 +2631,360 @@ describe('matchFoundContent', () => {
     const content = matchFoundContent(['1', '2', '9'.repeat(3000)]);
 
     expect(content).toBe('Match found! <@1> <@2> and 1 more player');
+  });
+});
+
+describe('MatchHandler running a tournament game', () => {
+  type Setup = Awaited<ReturnType<typeof setup>>;
+  /** The embed of the match message as last posted or edited. */
+  const matchEmbed = (t: Setup) => {
+    const message = t.textChannel.sentMessages[0];
+    const payload = message.edits.length > 0 ? message.edits[message.edits.length - 1] : message.payload;
+    return payload.embeds[0].data;
+  };
+  const contents = (t: Setup): string[] => t.textChannel.sentMessages.map((message) => message.payload.content ?? '');
+
+  describe("onVoteTimeout: 'wait'", () => {
+    const start = async (onStalled: jest.Mock = jest.fn()) => {
+      const t = await setup(4, { handlerOptions: { onVoteTimeout: 'wait' }, config: { onStalled } });
+      await t.readyAll();
+      return { ...t, onStalled };
+    };
+
+    it('keeps the match open without a result and reports it exactly once', async () => {
+      const t = await start();
+      await advanceTime(VOTE_TIMEOUT - 1);
+      expect(t.onStalled).not.toHaveBeenCalled();
+
+      await advanceTime(1);
+      expect(t.onStalled).toHaveBeenCalledWith({ matchId: MATCH_ID, kind: 'vote_timeout' });
+      expect(contents(t).some((content) => content.includes('has no result yet'))).toBe(true);
+
+      await advanceTime(3 * VOTE_TIMEOUT);
+      expect(t.onStalled).toHaveBeenCalledTimes(1);
+      expect(t.handler.getState()).toBe(MatchState.IN_PROGRESS);
+      expect(t.onMatchEnd).not.toHaveBeenCalled();
+      expect(t.textChannel.deleted).toBe(false);
+    });
+
+    it('still lets the players vote the result afterwards', async () => {
+      const t = await start();
+      await advanceTime(VOTE_TIMEOUT);
+
+      await t.vote([
+        ['p1', 'team2'],
+        ['p2', 'team2'],
+        ['p3', 'team2'],
+      ]);
+
+      expect(t.onMatchEnd).toHaveBeenCalledWith(expect.objectContaining({ reason: 'votes', winningTeam: 2 }));
+      await advanceTime(CLOSE_DELAY);
+      expect(t.handler.getState()).toBe(MatchState.CLOSED);
+    });
+
+    it('still lets somebody else force the result or cancel the match', async () => {
+      const forced = await start();
+      await advanceTime(VOTE_TIMEOUT);
+      await expect(forced.handler.forceResult(1, 'council')).resolves.toBe(true);
+      expect(forced.onMatchEnd).toHaveBeenCalledWith(
+        expect.objectContaining({ winningTeam: 1, resultSource: 'forced' }),
+      );
+
+      const cancelled = await start();
+      await advanceTime(VOTE_TIMEOUT);
+      await cancelled.handler.forceCancel('council');
+      expect(cancelled.onMatchEnd).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'cancelled' }));
+      expect(cancelled.handler.getState()).toBe(MatchState.CLOSED);
+    });
+
+    it('does not report a match that got its result in time', async () => {
+      const t = await start();
+      await t.handler.forceResult(1);
+
+      await advanceTime(VOTE_TIMEOUT);
+
+      expect(t.onStalled).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        'throws',
+        () => {
+          throw new Error('broken');
+        },
+      ],
+      [
+        'rejects',
+        async () => {
+          throw new Error('broken');
+        },
+      ],
+      ['never settles', () => new Promise<void>(() => undefined)],
+    ])('stays open and tells the players when the callback %s', async (_what, callback) => {
+      const t = await start(jest.fn(callback));
+
+      await advanceTime(VOTE_TIMEOUT);
+
+      expect(t.handler.getState()).toBe(MatchState.IN_PROGRESS);
+      expect(contents(t).some((content) => content.includes('has no result yet'))).toBe(true);
+    });
+  });
+
+  describe("onReadyTimeout: 'wait'", () => {
+    const start = async () => {
+      const onStalled = jest.fn();
+      const t = await setup(4, { handlerOptions: { onReadyTimeout: 'wait' }, config: { onStalled } });
+      return { ...t, onStalled };
+    };
+
+    it('stays in the ready-up and reports once who was not ready, in match order', async () => {
+      const t = await start();
+      await t.click('ready', 'p3');
+
+      await advanceTime(READY_TIMEOUT);
+      expect(t.onStalled).toHaveBeenCalledWith({
+        matchId: MATCH_ID,
+        kind: 'ready_timeout',
+        notReadyPlayers: ['p1', 'p2', 'p4'],
+      });
+      expect(contents(t).some((content) => content.includes('You can still ready up'))).toBe(true);
+
+      await advanceTime(3 * READY_TIMEOUT);
+      expect(t.onStalled).toHaveBeenCalledTimes(1);
+      expect(t.handler.getState()).toBe(MatchState.READY_UP);
+      expect(t.onMatchEnd).not.toHaveBeenCalled();
+    });
+
+    it('starts the match when the missing players ready up after all', async () => {
+      const t = await start();
+      await t.click('ready', 'p1');
+      await advanceTime(READY_TIMEOUT);
+
+      for (const id of ['p2', 'p3', 'p4']) await t.click('ready', id);
+
+      expect(t.handler.getState()).toBe(MatchState.IN_PROGRESS);
+      expect(persistedState()).toBe(MatchState.IN_PROGRESS);
+    });
+
+    it('does not report a match that started in time', async () => {
+      const t = await start();
+      await t.readyAll();
+
+      await advanceTime(READY_TIMEOUT);
+
+      expect(t.onStalled).not.toHaveBeenCalled();
+    });
+  });
+
+  it("does not call onStalled where a timeout cancels the match ('cancel', the default)", async () => {
+    const onStalled = jest.fn();
+    const t = await setup(2, { config: { onStalled } });
+
+    await advanceTime(READY_TIMEOUT);
+
+    expect(t.handler.getState()).toBe(MatchState.CANCELLED);
+    expect(onStalled).not.toHaveBeenCalled();
+  });
+
+  describe('display', () => {
+    const display = {
+      title: 'Test Cup · Round 1 · Match 2',
+      textChannelName: 'test-cup-r1-m2',
+      voiceChannelNames: ['Test Cup R1 M2 Vex', 'Test Cup R1 M2 Moth'] as [string, string],
+      teamNames: ['Vex', 'Moth'] as [string, string],
+    };
+    const teamFields = (embed: any): string[] =>
+      embed.fields.map((field: any) => field.name).filter((name: string) => /^(Red|Blue)/.test(name));
+
+    it('names the channels, the match and its teams', async () => {
+      const t = await setup(2, { config: { display } });
+
+      expect(t.guild.createdChannels.map((channel) => channel.name)).toEqual([
+        'test-cup-r1-m2',
+        'Test Cup R1 M2 Vex',
+        'Test Cup R1 M2 Moth',
+      ]);
+      expect(matchEmbed(t).title).toBe('Test Cup · Round 1 · Match 2');
+      expect(teamFields(matchEmbed(t))).toEqual(['Red · Vex', 'Blue · Moth']);
+    });
+
+    it('keeps the names while the match runs and in the announcement and the results channel', async () => {
+      const t = await setup(2, { config: { display } });
+      await t.readyAll();
+      await advanceTime(1000);
+      expect(teamFields(matchEmbed(t))).toEqual(['Red · Vex', 'Blue · Moth']);
+
+      await t.vote([
+        ['p1', 'team2'],
+        ['p2', 'team2'],
+      ]);
+      expect(contents(t)).toContain('🏆 **Match completed!** Blue (Moth) wins!');
+
+      await advanceTime(CLOSE_DELAY);
+      const posted = t.resultsChannel.sentMessages[0].payload.embeds[0].data;
+      expect(posted.description).toContain('Test Cup · Round 1 · Match 2');
+      expect(teamFields(posted)).toEqual(['Red · Vex', 'Blue · Moth']);
+    });
+
+    it('is the match id and the plain colours without it', async () => {
+      const t = await setup(2);
+
+      expect(t.guild.createdChannels.map((channel) => channel.name)).toEqual([
+        'match-match-00',
+        'Match match-00 - Red',
+        'Match match-00 - Blue',
+      ]);
+      expect(matchEmbed(t).title).toBe('Match match-00');
+      expect(teamFields(matchEmbed(t))).toEqual(['Red', 'Blue']);
+    });
+
+    // BUG: matchNamesOf cuts to 100 code points, the handler then to 100 UTF-16 units (`slice(0, 100)`), which can
+    // leave half of a surrogate pair at the end: not valid text for Discord.
+    it('does not cut a voice channel name in the middle of a character', async () => {
+      const long = `x${'𝓥'.repeat(80)}`;
+      const t = await setup(2, { config: { display: { voiceChannelNames: [long, long] } } });
+
+      expect(t.voiceChannel1.name).not.toMatch(/[\ud800-\udbff]$/);
+    });
+  });
+
+  describe('extraAccess', () => {
+    const COUNCIL = { id: 'council-role', type: 'role' as const };
+    const HELPER = { id: 'helper', type: 'member' as const };
+    const TEXT = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages];
+    const VOICE = [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect];
+    const channelsOf = (t: Setup) => [t.textChannel, t.voiceChannel1, t.voiceChannel2];
+    const createdWith = (t: Setup): any[][] => channelsOf(t).map((channel) => channel.options.permissionOverwrites);
+    const idsIn = (overwrites: any[]): string[] => overwrites.map((overwrite) => overwrite.id);
+
+    /** A running match whose channels record permissionOverwrites.set (the shared fakes do not have it). */
+    const withOverwrites = async (extraAccess: MatchHandlerConfig['extraAccess'] = []) => {
+      const t = await setup(4, { config: { extraAccess } });
+      const sets = channelsOf(t).map((channel) => {
+        const set = jest.fn(async (_overwrites: any[]) => undefined);
+        Object.assign(channel, { permissionOverwrites: { set } });
+        return set;
+      });
+      return { ...t, sets };
+    };
+
+    it('opens the text channel and both voice channels to it when they are created', async () => {
+      const t = await setup(4, { config: { extraAccess: [COUNCIL, HELPER] } });
+
+      createdWith(t).forEach((overwrites, i) => {
+        const allow = i === 0 ? TEXT : VOICE;
+        expect(overwrites).toContainEqual({ id: 'council-role', type: OverwriteType.Role, allow });
+        expect(overwrites).toContainEqual({ id: 'helper', type: OverwriteType.Member, allow });
+      });
+      expect(t.handler.getExtraAccess()).toEqual([COUNCIL, HELPER]);
+    });
+
+    it('ignores duplicates, the players, @everyone and the bot, whose access is settled', async () => {
+      const t = await setup(4, {
+        config: {
+          extraAccess: [
+            HELPER,
+            HELPER,
+            { id: 'p1', type: 'member' },
+            { id: 'guild-1-everyone', type: 'role' },
+            { id: 'bot-user', type: 'member' },
+          ],
+        },
+      });
+
+      expect(t.handler.getExtraAccess()).toEqual([HELPER]);
+      for (const overwrites of createdWith(t)) {
+        expect(new Set(idsIn(overwrites)).size).toBe(overwrites.length);
+      }
+      // A player of team 1 does not get into the channel of team 2 this way.
+      expect(idsIn(createdWith(t)[2])).not.toContain('p1');
+    });
+
+    it('can be given while the match runs, on all three channels, and leaves the players their access', async () => {
+      const t = await withOverwrites();
+
+      await expect(t.handler.setExtraAccess([COUNCIL])).resolves.toBe(true);
+
+      t.sets.forEach((set, i) => {
+        expect(set).toHaveBeenCalledTimes(1);
+        expect(set.mock.calls[0][0]).toEqual([
+          ...createdWith(t)[i],
+          { id: 'council-role', type: OverwriteType.Role, allow: i === 0 ? TEXT : VOICE },
+        ]);
+      });
+    });
+
+    it('does nothing when the list is the same, in whatever order', async () => {
+      const t = await withOverwrites([COUNCIL, HELPER]);
+
+      await expect(t.handler.setExtraAccess([HELPER, COUNCIL, HELPER])).resolves.toBe(false);
+
+      for (const set of t.sets) expect(set).not.toHaveBeenCalled();
+    });
+
+    it('is taken from who is no longer listed', async () => {
+      const t = await withOverwrites([COUNCIL, HELPER]);
+
+      await expect(t.handler.setExtraAccess([HELPER])).resolves.toBe(true);
+
+      for (const set of t.sets) {
+        expect(idsIn(set.mock.calls[0][0])).toContain('helper');
+        expect(idsIn(set.mock.calls[0][0])).not.toContain('council-role');
+      }
+      expect(t.handler.getExtraAccess()).toEqual([HELPER]);
+    });
+
+    it('still updates the other channels when one cannot be updated', async () => {
+      const t = await withOverwrites();
+      failOnce(t.sets[0], new Error('Missing Permissions'));
+
+      await expect(t.handler.setExtraAccess([COUNCIL])).resolves.toBe(true);
+
+      expect(t.sets[1]).toHaveBeenCalledTimes(1);
+      expect(t.sets[2]).toHaveBeenCalledTimes(1);
+    });
+
+    it('is left alone once the match is closed', async () => {
+      const t = await withOverwrites();
+      await t.handler.forceCancel('over');
+
+      await expect(t.handler.setExtraAccess([COUNCIL])).resolves.toBe(false);
+
+      for (const set of t.sets) expect(set).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('rated', () => {
+    const storedResult = async (config: Partial<MatchHandlerConfig>) => {
+      MatchResultModel.fake.reset();
+      const t = await setup(2, { config });
+      await t.readyAll();
+      await t.vote([
+        ['p1', 'team1'],
+        ['p2', 'team1'],
+      ]);
+      expect(MatchResultModel.fake.docs).toHaveLength(1);
+      expect(t.onMatchResult).toHaveBeenCalledTimes(1);
+      return { stored: MatchResultModel.fake.docs[0], reported: t.onMatchResult.mock.calls[0][0] };
+    };
+
+    it('false is stored on the result and reported with it', async () => {
+      const { stored, reported } = await storedResult({ rated: false });
+
+      expect(stored.rated).toBe(false);
+      expect(reported.rated).toBe(false);
+    });
+
+    it('true, or left out, stores the result exactly as it always was: without the field', async () => {
+      const absent = await storedResult({});
+      const explicit = await storedResult({ rated: true });
+
+      expect(absent.stored).not.toHaveProperty('rated');
+      expect(JSON.stringify(explicit.stored)).toBe(JSON.stringify(absent.stored));
+      // Apart from the flag, an unrated result is the same as well.
+      const { rated, ...unrated } = (await storedResult({ rated: false })).stored;
+      expect(rated).toBe(false);
+      expect(unrated).toEqual(absent.stored);
+    });
   });
 });

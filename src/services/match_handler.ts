@@ -14,6 +14,7 @@ import {
   PermissionFlagsBits,
   MessageFlags,
   OverwriteType,
+  OverwriteResolvable,
 } from 'discord.js';
 import {
   IMatch,
@@ -74,8 +75,17 @@ export interface MatchHandlerOptions {
   allowCancelVote: boolean;
   /** Whether a voice channel is created per team. */
   createVoiceChannels: boolean;
-  /** What happens when not everyone is ready in time. 'cancel' (cancel the match) is the only behaviour so far. */
-  onReadyTimeout: 'cancel';
+  /**
+   * What happens when not everyone is ready in time. 'cancel': the match is cancelled (reason 'ready_timeout', with
+   * the players who were not ready). 'wait': the match stays in the ready-up, `onStalled` is called once and
+   * somebody else decides (forceResult / forceCancel); the players can still ready up.
+   */
+  onReadyTimeout: 'cancel' | 'wait';
+  /**
+   * What happens when a started match has no result after `voteTimeoutMs`. 'cancel': the match is cancelled (reason
+   * 'vote_timeout'). 'wait': the match stays open, `onStalled` is called once and somebody else decides.
+   */
+  onVoteTimeout: 'cancel' | 'wait';
   /**
    * Whether a match that was cancelled (ready timeout, vote timeout, cancel vote) is posted to the results channel
    * like a completed one. Off by default: the results channel shows results. A force-cancelled match is never posted.
@@ -108,6 +118,7 @@ export const DEFAULT_MATCH_HANDLER_OPTIONS: Readonly<MatchHandlerOptions> = Obje
   allowCancelVote: true,
   createVoiceChannels: true,
   onReadyTimeout: 'cancel',
+  onVoteTimeout: 'cancel',
   postCancelledToResultsChannel: false,
   mapSelection: DEFAULT_MAP_SELECTION_CONFIG,
 });
@@ -153,6 +164,35 @@ export interface MatchEndEvent {
   notReadyPlayers?: string[];
 }
 
+/** What onStalled is called with: a timeout ran out in a match that waits instead of cancelling. */
+export interface MatchStalledEvent {
+  matchId: string;
+  kind: 'ready_timeout' | 'vote_timeout';
+  /** Only for 'ready_timeout': the players who had not readied up, in match order. */
+  notReadyPlayers?: string[];
+}
+
+/** A user or a role that is given access to the channels of a match without playing in it. */
+export interface MatchExtraAccess {
+  id: string;
+  type: 'member' | 'role';
+}
+
+/**
+ * How a match that is not a plain queue match shows itself. Everything is optional; without it the match is named
+ * after its id (`match-<id8>`, "Match <id8> - Red") as every queue match is.
+ */
+export interface MatchDisplay {
+  /** The title of the match embed and how the match is called in the results channel, instead of "Match <id8>". */
+  title?: string;
+  /** Name of the text channel. */
+  textChannelName?: string;
+  /** Names of the voice channels of team 1 and team 2. */
+  voiceChannelNames?: [string, string];
+  /** Names of team 1 (Red) and team 2 (Blue), shown next to the colour. */
+  teamNames?: [string, string];
+}
+
 /** Everything a MatchHandler needs. Only client, guild, category and match are required. */
 export interface MatchHandlerConfig {
   client: Client;
@@ -187,8 +227,36 @@ export interface MatchHandlerConfig {
    * callback cannot delay the close.
    */
   onMatchEnd?: ((event: MatchEndEvent) => void | Promise<void>) | null;
+  /**
+   * Called (at most once per kind) when a timeout runs out in a match whose option says 'wait', see
+   * MatchHandlerOptions.onReadyTimeout / onVoteTimeout. Not awaited; what it throws is logged.
+   */
+  onStalled?: ((event: MatchStalledEvent) => void | Promise<void>) | null;
+  /** See MatchDisplay. */
+  display?: MatchDisplay;
+  /**
+   * Users and roles that are not players of the match but see its text channel and may join both voice channels
+   * (the tournament council). Can be changed while the match runs, see setExtraAccess.
+   */
+  extraAccess?: readonly MatchExtraAccess[];
+  /**
+   * false: the result does not count for the ratings (an unrated tournament). It is stored with `rated: false`,
+   * which everything that reads results for ratings honours. Absent/true: an ordinary rated result, stored exactly
+   * as it always was.
+   */
+  rated?: boolean;
   /** Overrides for DEFAULT_MATCH_HANDLER_OPTIONS. */
   options?: MatchHandlerOptionOverrides;
+}
+
+/** A channel name within Discord's 100 UTF-16 units, never cut in the middle of a character. */
+function cutChannelName(name: string): string {
+  let result = '';
+  for (const character of name) {
+    if (result.length + character.length > 100) break;
+    result += character;
+  }
+  return result;
 }
 
 /** setTimeout fires immediately for delays beyond a signed 32 bit integer. */
@@ -217,8 +285,10 @@ function resolveOptions(overrides: MatchHandlerOptionOverrides = {}): MatchHandl
       throw new Error(`MatchHandler option ${key} must be between ${min} and ${MAX_TIMER_MS} ms, got ${value}`);
     }
   }
-  if (options.onReadyTimeout !== 'cancel') {
-    throw new Error(`MatchHandler option onReadyTimeout: unsupported value ${options.onReadyTimeout}`);
+  for (const key of ['onReadyTimeout', 'onVoteTimeout'] as const) {
+    if (options[key] !== 'cancel' && options[key] !== 'wait') {
+      throw new Error(`MatchHandler option ${key}: unsupported value ${options[key]}`);
+    }
   }
   return options;
 }
@@ -329,6 +399,10 @@ export class MatchHandler {
   private onMatchClose: ((matchId: string) => void) | null = null;
   private onMatchResult: ((matchResult: IMatchResult) => Promise<void>) | null = null;
   private onMatchEnd: ((event: MatchEndEvent) => void | Promise<void>) | null = null;
+  private onStalled: ((event: MatchStalledEvent) => void | Promise<void>) | null = null;
+  private readonly display: MatchDisplay;
+  private extraAccess: MatchExtraAccess[];
+  private readonly rated: boolean;
   private endReported = false;
   private interactionListener: ((interaction: any) => Promise<void>) | null = null;
   private playerNotificationMessages: Map<string, Message> = new Map();
@@ -349,6 +423,133 @@ export class MatchHandler {
     this.onMatchClose = config.onMatchClose || null;
     this.onMatchResult = config.onMatchResult || null;
     this.onMatchEnd = config.onMatchEnd || null;
+    this.onStalled = config.onStalled || null;
+    this.display = config.display ?? {};
+    this.extraAccess = this.cleanExtraAccess(config.extraAccess ?? []);
+    this.rated = config.rated !== false;
+  }
+
+  private isTournamentMatch(): boolean {
+    return this.match.tournamentId != null || this.match.encounterId != null;
+  }
+
+  /** "Red", or "Red (<team name>)": the winner in an announcement. */
+  private winnerText(team: 1 | 2): string {
+    const name = this.display.teamNames?.[team - 1];
+    return name ? `${getTeamName(team)} (${name})` : getTeamName(team);
+  }
+
+  /** "Match <id8>", or the title the match was given (a tournament game). */
+  private matchTitle(): string {
+    return this.display.title ?? `Match ${this.match.id.slice(0, 8)}`;
+  }
+
+  /** "Red", or "Red · <team name>" for a match whose teams have names. */
+  private teamLabel(team: 1 | 2): string {
+    const name = this.display.teamNames?.[team - 1];
+    return name ? `${getTeamName(team)} · ${name}`.slice(0, 256) : getTeamName(team);
+  }
+
+  private textOverwrites(): OverwriteResolvable[] {
+    return [
+      {
+        id: this.guild.roles.everyone.id,
+        type: OverwriteType.Role,
+        deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+      },
+      {
+        id: this.client.user!.id,
+        type: OverwriteType.Member,
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageChannels],
+      },
+      ...this.match.players.map((playerId) => ({
+        id: playerId,
+        type: OverwriteType.Member as const,
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
+      })),
+      ...this.extraAccess.map((extra) => ({
+        id: extra.id,
+        type: extra.type === 'role' ? (OverwriteType.Role as const) : (OverwriteType.Member as const),
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
+      })),
+    ];
+  }
+
+  private voiceOverwrites(team: string[]): OverwriteResolvable[] {
+    return [
+      {
+        id: this.guild.roles.everyone.id,
+        type: OverwriteType.Role,
+        deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+      },
+      {
+        id: this.client.user!.id,
+        type: OverwriteType.Member,
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.ManageChannels],
+      },
+      ...team.map((playerId) => ({
+        id: playerId,
+        type: OverwriteType.Member as const,
+        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+      })),
+      ...this.extraAccess
+        .filter((extra) => !team.includes(extra.id))
+        .map((extra) => ({
+          id: extra.id,
+          type: extra.type === 'role' ? (OverwriteType.Role as const) : (OverwriteType.Member as const),
+          allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
+        })),
+    ];
+  }
+
+  /** Without duplicates, the players themselves (they have their access anyway), @everyone and the bot. */
+  private cleanExtraAccess(extra: readonly MatchExtraAccess[]): MatchExtraAccess[] {
+    const seen = new Set<string>([...this.match.players, this.guild.roles.everyone.id, this.client.user?.id ?? '']);
+    const cleaned: MatchExtraAccess[] = [];
+    for (const entry of extra) {
+      if (!entry || typeof entry.id !== 'string' || seen.has(entry.id)) continue;
+      seen.add(entry.id);
+      cleaned.push({ id: entry.id, type: entry.type === 'role' ? 'role' : 'member' });
+    }
+    return cleaned;
+  }
+
+  /** Who sees the match without playing in it, see MatchHandlerConfig.extraAccess. */
+  getExtraAccess(): MatchExtraAccess[] {
+    return this.extraAccess.map((entry) => ({ ...entry }));
+  }
+
+  /**
+   * Replaces the extra access (see MatchHandlerConfig.extraAccess) and gives the channels of the match the matching
+   * permissions: who is new gets access, who is no longer listed loses it. Does nothing when the list is the same,
+   * or once the match is being closed. Returns whether anything was changed; a channel that cannot be updated is
+   * logged, the others still are.
+   */
+  async setExtraAccess(extra: readonly MatchExtraAccess[]): Promise<boolean> {
+    const next = this.cleanExtraAccess(extra);
+    const key = (list: MatchExtraAccess[]): string =>
+      list
+        .map((entry) => `${entry.type}:${entry.id}`)
+        .sort()
+        .join('|');
+    if (key(next) === key(this.extraAccess) || this.closePromise || this.match.state === MatchState.CLOSED) {
+      return false;
+    }
+    this.extraAccess = next;
+    const targets: Array<[TextChannel | VoiceChannel | null, OverwriteResolvable[]]> = [
+      [this.channel, this.textOverwrites()],
+      [this.voiceChannel1, this.voiceOverwrites(this.match.teams.team1)],
+      [this.voiceChannel2, this.voiceOverwrites(this.match.teams.team2)],
+    ];
+    for (const [channel, overwrites] of targets) {
+      if (!channel) continue;
+      try {
+        await channel.permissionOverwrites.set(overwrites);
+      } catch (error) {
+        console.error(`Error updating who sees the channels of match ${this.match.id}:`, error);
+      }
+    }
+    return true;
   }
 
   /**
@@ -484,33 +685,13 @@ export class MatchHandler {
 
   private async createMatchChannel(): Promise<void> {
     try {
-      const channelName = `match-${this.match.id.slice(0, 8)}`;
+      const channelName = this.display.textChannelName ?? `match-${this.match.id.slice(0, 8)}`;
 
       this.channel = await this.guild.channels.create({
         name: channelName,
         type: ChannelType.GuildText,
         parent: this.category,
-        permissionOverwrites: [
-          {
-            id: this.guild.roles.everyone.id,
-            type: OverwriteType.Role,
-            deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
-          },
-          {
-            id: this.client.user!.id,
-            type: OverwriteType.Member,
-            allow: [
-              PermissionFlagsBits.ViewChannel,
-              PermissionFlagsBits.SendMessages,
-              PermissionFlagsBits.ManageChannels,
-            ],
-          },
-          ...this.match.players.map((playerId) => ({
-            id: playerId,
-            type: OverwriteType.Member,
-            allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages],
-          })),
-        ],
+        permissionOverwrites: this.textOverwrites(),
       });
 
       this.match.discordChannelId = this.channel.id;
@@ -527,51 +708,23 @@ export class MatchHandler {
   private async createVoiceChannels(): Promise<void> {
     try {
       const baseChannelName = `Match ${this.match.id.slice(0, 8)}`;
+      const names = this.display.voiceChannelNames ?? [
+        `${baseChannelName} - ${TeamName.TEAM1}`,
+        `${baseChannelName} - ${TeamName.TEAM2}`,
+      ];
 
       this.voiceChannel1 = await this.guild.channels.create({
-        name: `${baseChannelName} - ${TeamName.TEAM1}`,
+        name: cutChannelName(names[0]),
         type: ChannelType.GuildVoice,
         parent: this.category,
-        permissionOverwrites: [
-          {
-            id: this.guild.roles.everyone.id,
-            type: OverwriteType.Role,
-            deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
-          },
-          {
-            id: this.client.user!.id,
-            type: OverwriteType.Member,
-            allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.ManageChannels],
-          },
-          ...this.match.teams.team1.map((playerId) => ({
-            id: playerId,
-            type: OverwriteType.Member,
-            allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
-          })),
-        ],
+        permissionOverwrites: this.voiceOverwrites(this.match.teams.team1),
       });
 
       this.voiceChannel2 = await this.guild.channels.create({
-        name: `${baseChannelName} - ${TeamName.TEAM2}`,
+        name: cutChannelName(names[1]),
         type: ChannelType.GuildVoice,
         parent: this.category,
-        permissionOverwrites: [
-          {
-            id: this.guild.roles.everyone.id,
-            type: OverwriteType.Role,
-            deny: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
-          },
-          {
-            id: this.client.user!.id,
-            type: OverwriteType.Member,
-            allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect, PermissionFlagsBits.ManageChannels],
-          },
-          ...this.match.teams.team2.map((playerId) => ({
-            id: playerId,
-            type: OverwriteType.Member,
-            allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.Connect],
-          })),
-        ],
+        permissionOverwrites: this.voiceOverwrites(this.match.teams.team2),
       });
 
       this.match.discordVoiceChannel1Id = this.voiceChannel1.id;
@@ -586,15 +739,15 @@ export class MatchHandler {
 
   private createMatchEmbed(): EmbedBuilder {
     const embed = new EmbedBuilder()
-      .setTitle(`Match ${this.match.id.slice(0, 8)}`)
+      .setTitle(this.matchTitle().slice(0, 256))
       .setDescription(this.mapDescription())
       .setColor(0x0099ff)
       .setTimestamp();
 
     if (this.match.state === MatchState.MAP_SELECTION) {
       embed.addFields(
-        { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
-        { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },
+        { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
+        { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
         this.mapSelectionField(),
       );
     } else if (this.match.state === MatchState.READY_UP) {
@@ -607,8 +760,8 @@ export class MatchHandler {
             );
 
       embed.addFields(
-        { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
-        { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },
+        { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
+        { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
         {
           name: 'Ready Status',
           value: readyStatusValue,
@@ -621,8 +774,8 @@ export class MatchHandler {
       const cancelVotes = this.match.votes.cancel.length;
 
       embed.addFields(
-        { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
-        { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },
+        { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
+        { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
         {
           name: 'Votes',
           value:
@@ -642,8 +795,8 @@ export class MatchHandler {
           : `Final Votes:\n${TeamName.TEAM1}: ${team1Votes}\n${TeamName.TEAM2}: ${team2Votes}`;
 
       embed.setColor(0xffd700).addFields(
-        { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
-        { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },
+        { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
+        { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
         {
           name: '🏆 Result',
           value: `**${getTeamName(winningTeam)} Wins!**\n\n${resultDetails}`,
@@ -654,8 +807,8 @@ export class MatchHandler {
       embed
         .setColor(0xff0000)
         .addFields(
-          { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
-          { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },
+          { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
+          { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
           { name: '❌ Status', value: '**Match Cancelled**\n\nVoting is no longer available.', inline: true },
         );
     }
@@ -923,7 +1076,10 @@ export class MatchHandler {
 
     this.readyTimeout = setTimeout(() => {
       this.readyTimeout = null;
-      // options.onReadyTimeout: 'cancel' is the only behaviour so far.
+      if (this.options.onReadyTimeout === 'wait') {
+        this.runGuarded('ready timeout', () => this.stall('ready_timeout'));
+        return;
+      }
       this.runGuarded('ready timeout', () => this.cancelMatch('Ready timeout exceeded', 'ready_timeout'));
     }, this.options.readyTimeoutMs);
   }
@@ -1312,8 +1468,48 @@ export class MatchHandler {
     // Armed before anything is awaited, so that a match can never be left in progress without its timeout.
     this.voteTimeout = setTimeout(() => {
       this.voteTimeout = null;
+      if (this.options.onVoteTimeout === 'wait') {
+        this.runGuarded('vote timeout', () => this.stall('vote_timeout'));
+        return;
+      }
       this.runGuarded('vote timeout', () => this.cancelMatch('Vote timeout exceeded', 'vote_timeout'));
     }, this.options.voteTimeoutMs);
+  }
+
+  /**
+   * A timeout ran out in a match that waits instead of cancelling (options 'wait'): the match stays as it is, the
+   * players are told that somebody else decides now, and onStalled is called. Never throws.
+   */
+  private async stall(kind: MatchStalledEvent['kind']): Promise<void> {
+    if (this.isTerminal()) return;
+    if (kind === 'ready_timeout' && this.match.state !== MatchState.READY_UP) return;
+    if (kind === 'vote_timeout' && this.match.state !== MatchState.IN_PROGRESS) return;
+    const event: MatchStalledEvent = { matchId: this.match.id, kind };
+    if (kind === 'ready_timeout') {
+      event.notReadyPlayers = this.match.players.filter((id) => !this.match.readyPlayers.includes(id));
+    }
+    console.log(`Match ${this.match.id} stalled (${kind}); it stays open`);
+    if (this.onStalled) {
+      try {
+        const pending = this.onStalled(event);
+        if (pending && typeof pending.then === 'function') {
+          pending.then(undefined, (error) =>
+            console.error(`Error in onStalled callback of match ${this.match.id}:`, error),
+          );
+        }
+      } catch (error) {
+        console.error(`Error in onStalled callback of match ${this.match.id}:`, error);
+      }
+    }
+    await this.sendToChannel({
+      content:
+        kind === 'ready_timeout'
+          ? '⏳ **Not everyone is ready in time.** The match stays open: the organisers have been told and decide ' +
+            'what happens. You can still ready up.'
+          : '⏳ **This match has no result yet.** It stays open: the organisers have been told and will set the ' +
+            'result if you cannot agree. You can still vote.',
+      embeds: [],
+    });
   }
 
   /** Persists and announces the start. The match may already have moved on (a forced result, say): then it is skipped. */
@@ -1496,6 +1692,8 @@ export class MatchHandler {
       completedAt: new Date(),
       resultSource: source,
       ...this.matchContext(),
+      // Only an unrated match says so: a rated result is stored as it always was.
+      ...(this.rated ? {} : { rated: false }),
       // Only a match whose map was banned or voted: a queue match with a random map is stored as it always was.
       ...(this.match.mapSelection
         ? { mapSelection: { ...this.match.mapSelection, pool: this.match.mapPool ?? [] } }
@@ -1515,9 +1713,9 @@ export class MatchHandler {
 
     const announcement =
       source === 'forced'
-        ? `🏆 **Match result set by an administrator:** ${getTeamName(winningTeam)} wins!` +
+        ? `🏆 **Match result set by an administrator:** ${this.winnerText(winningTeam)} wins!` +
           (detail ? `\nReason: ${detail}` : '')
-        : `🏆 **Match completed!** ${getTeamName(winningTeam)} wins!`;
+        : `🏆 **Match completed!** ${this.winnerText(winningTeam)} wins!`;
     const closingNote = `GG! The match will be closed in ${this.closeDelayText()}.`;
     await this.sendToChannel({
       content: announcement,
@@ -1526,7 +1724,9 @@ export class MatchHandler {
           .setDescription(
             resultSaved
               ? closingNote
-              : `⚠️ The result could not be saved, so it does not count for the ratings. ${closingNote}`,
+              : this.isTournamentMatch()
+                ? `⚠️ The result could not be saved for the ratings. It still counts for the tournament. ${closingNote}`
+                : `⚠️ The result could not be saved, so it does not count for the ratings. ${closingNote}`,
           )
           .setColor(0xffd700),
       ],
@@ -1642,11 +1842,28 @@ export class MatchHandler {
       // Remove MongoDB-specific fields, and the fields the payload never had: an external consumer reads this, so
       // a queue match is sent exactly as it always was. Only a tournament match adds its context and result source.
       // The same goes for the map selection: without one (a random map) the payload does not mention it.
-      const { _id, __v, resultSource, tournamentId, encounterId, gameNumber, edits, mapSelection, ...cleanedData } =
-        matchResultObj;
+      const {
+        _id,
+        __v,
+        resultSource,
+        tournamentId,
+        encounterId,
+        gameNumber,
+        edits,
+        mapSelection,
+        rated,
+        ...cleanedData
+      } = matchResultObj;
       const isTournamentMatch = tournamentId != null || encounterId != null;
       const tournamentData = Object.fromEntries(
-        Object.entries({ resultSource, tournamentId, encounterId, gameNumber }).filter(([, value]) => value != null),
+        Object.entries({
+          resultSource,
+          tournamentId,
+          encounterId,
+          gameNumber,
+          // Only said when it is false: a rated tournament game looks as it did before the flag existed.
+          ...(rated === false ? { rated } : {}),
+        }).filter(([, value]) => value != null),
       );
 
       const webhookData = {
@@ -1702,7 +1919,9 @@ export class MatchHandler {
         embeds: [
           new EmbedBuilder()
             .setDescription(
-              `You can join queues once this match closes. The match will be closed in ${this.closeDelayText()}.`,
+              this.isTournamentMatch()
+                ? `The match will be closed in ${this.closeDelayText()}. The tournament goes on: watch its channel.`
+                : `You can join queues once this match closes. The match will be closed in ${this.closeDelayText()}.`,
             )
             .setColor(0xff0000),
         ],
@@ -1908,7 +2127,9 @@ export class MatchHandler {
           content: `❌ **Match force cancelled:** ${reason}`,
           embeds: [
             {
-              description: 'This match was cancelled by an administrator. You can join queues once this match closes.',
+              description: this.isTournamentMatch()
+                ? 'This match was ended by the organisers.'
+                : 'This match was cancelled by an administrator. You can join queues once this match closes.',
               color: 0xff0000,
             },
           ],
@@ -2045,10 +2266,10 @@ export class MatchHandler {
         } else {
           // Results channel message
           statusTitle = 'Match Completed 🏆';
-          statusDescription = `Match ${this.match.id.slice(0, 8)} has finished!`;
+          statusDescription = `${this.matchTitle()} has finished!`;
           statusColor = 0xffd700; // Gold
         }
-        result = `${getTeamName(winningTeam)} won`;
+        result = `${this.winnerText(winningTeam)} won`;
       } else {
         // Fallback if the winner is unknown (should not happen)
         if (playerId) {
@@ -2056,7 +2277,7 @@ export class MatchHandler {
           statusDescription = `Your match has been completed.`;
         } else {
           statusTitle = 'Match Completed ✅';
-          statusDescription = `Match ${this.match.id.slice(0, 8)} has finished!`;
+          statusDescription = `${this.matchTitle()} has finished!`;
         }
         statusColor = 0x0099ff; // Blue
         result = 'Match completed';
@@ -2067,7 +2288,7 @@ export class MatchHandler {
         statusDescription = `Your match was cancelled.`;
       } else {
         statusTitle = 'Match Cancelled ❌';
-        statusDescription = `Match ${this.match.id.slice(0, 8)} was cancelled.`;
+        statusDescription = `${this.matchTitle()} was cancelled.`;
       }
       statusColor = 0xffa500; // Orange
       result = 'Match cancelled';
@@ -2077,7 +2298,7 @@ export class MatchHandler {
         statusDescription = `Your match has been closed.`;
       } else {
         statusTitle = 'Match Closed';
-        statusDescription = `Match ${this.match.id.slice(0, 8)} has been closed.`;
+        statusDescription = `${this.matchTitle()} has been closed.`;
       }
       statusColor = 0x808080; // Grey
       result = 'Match closed';
@@ -2090,8 +2311,8 @@ export class MatchHandler {
         { name: 'Match ID', value: this.match.id.slice(0, 8), inline: true },
         { name: 'Map', value: this.match.map ?? this.undecidedMapText(), inline: true },
         { name: 'Result', value: result, inline: true },
-        { name: TeamName.TEAM1, value: formatPlayerList(this.match.teams.team1), inline: true },
-        { name: TeamName.TEAM2, value: formatPlayerList(this.match.teams.team2), inline: true },
+        { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
+        { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
       )
       .setColor(statusColor)
       .setTimestamp();
