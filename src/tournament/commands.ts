@@ -440,7 +440,7 @@ const OVER = 'the tournament is over; only the council can still change somethin
  */
 export function withdrawTeam(
   state: TournamentState,
-  input: { teamId: TeamId; reason?: string },
+  input: { teamId: TeamId; shortOf?: PlayerId; reason?: string },
   ctx: CommandContext,
 ): CommandResult {
   const team = state.teams.find((candidate) => candidate.id === input.teamId);
@@ -450,7 +450,12 @@ export function withdrawTeam(
   }
   if (ctx.role === 'player' && getPhase(state) === 'completed') return reject('wrongPhase', OVER);
   if (team.withdrawn) return reject('alreadyWithdrawn', 'the team is already withdrawn');
-  return emit(state, ctx, { type: 'teamWithdrawn', teamId: team.id, ...withReason(input.reason) });
+  return emit(state, ctx, {
+    type: 'teamWithdrawn',
+    teamId: team.id,
+    ...(input.shortOf !== undefined ? { shortOf: input.shortOf } : {}),
+    ...withReason(input.reason),
+  });
 }
 
 /** A round robin schedule is made once, at the freeze, for the teams that are in at that moment. */
@@ -506,7 +511,7 @@ export function withdrawPlayer(
   return emit(state, ctx, { type: 'playerWithdrawn', playerId: input.playerId, ...withReason(input.reason) });
 }
 
-/** Replaces a player of a team by somebody who is not in a team (typically from standby). */
+/** Replaces a player of a team by a standby player, or by one who left a team before. */
 export function substitutePlayer(
   state: TournamentState,
   input: { teamId: TeamId; out: PlayerId; in: PlayerId; reason?: string },
@@ -518,6 +523,9 @@ export function substitutePlayer(
   if (!team.players.includes(input.out)) return reject('playerNotInTeam', `player ${input.out} is not in the team`);
   if (state.teams.some((candidate) => candidate.players.includes(input.in))) {
     return reject('playerAlreadyInTeam', `player ${input.in} already plays in a team`);
+  }
+  if (!state.standby.includes(input.in) && !state.teams.some((other) => other.formerPlayers.includes(input.in))) {
+    return reject('unknownPlayer', `player ${input.in} is not on standby; bring them in first`);
   }
   return emit(state, ctx, {
     type: 'playerSubstituted',
@@ -561,6 +569,30 @@ export function reinstatePlayer(
     playerId: input.playerId,
     ...withReason(input.reason),
   });
+}
+
+/**
+ * Puts somebody who is not part of the tournament (any more) at the end of the standby list, e.g. a player who was
+ * taken off the sign-up list before the start by mistake. Only while a standby player can still be needed.
+ */
+export function admitToStandby(
+  state: TournamentState,
+  input: { playerId: PlayerId; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  if (state.teams.length === 0) return reject('wrongPhase', 'the teams are not made yet');
+  const phase = getPhase(state);
+  if (phase === 'final' || phase === 'completed') {
+    return reject('wrongPhase', 'standby players are not needed any more: only the final is left, or it is played');
+  }
+  if (
+    state.standby.includes(input.playerId) ||
+    state.teams.some((candidate) => candidate.players.includes(input.playerId))
+  ) {
+    return reject('playerAlreadyInTeam', `player ${input.playerId} is part of the tournament already`);
+  }
+  return emit(state, ctx, { type: 'standbyAdded', playerId: input.playerId, ...withReason(input.reason) });
 }
 
 /** One team (or both) forfeits an encounter. Also possible after it was decided by games. */

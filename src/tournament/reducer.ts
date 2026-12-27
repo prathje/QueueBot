@@ -27,6 +27,7 @@ export const REVERTIBLE_EVENT_TYPES: ReadonlyArray<EventType> = [
   'playerWithdrawn',
   'playerSubstituted',
   'playerReinstated',
+  'standbyAdded',
   'settingsChanged',
   'swissRoundAdded',
   'swissRoundDropped',
@@ -320,6 +321,9 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       const team = findTeam(event.teamId);
       if (!team) return fail('unknownTeam', `unknown team ${event.teamId}`);
       if (team.withdrawn) return fail('alreadyWithdrawn', 'the team is already withdrawn');
+      if (event.shortOf !== undefined && !team.formerPlayers.includes(event.shortOf)) {
+        return fail('playerNotInTeam', `player ${event.shortOf} was not in team ${team.id}, which is complete`);
+      }
       withdraw(draft, team, event);
       return null;
     }
@@ -344,7 +348,7 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       const team = draft.teams.find((candidate) => candidate.players.includes(event.playerId));
       if (!team) return fail('unknownPlayer', `player ${event.playerId} is not part of the tournament`);
       team.players = team.players.filter((player) => player !== event.playerId);
-      team.formerPlayers.push(event.playerId);
+      addFormer(team, event.playerId);
       // A team without players cannot play: when the last one leaves, the team is out.
       if (team.players.length === 0 && !team.withdrawn) withdraw(draft, team, event);
       return null;
@@ -354,12 +358,25 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       const team = findTeam(event.teamId);
       if (!team) return fail('unknownTeam', `unknown team ${event.teamId}`);
       const index = team.players.indexOf(event.out);
-      if (index === -1) return fail('playerNotInTeam', `player ${event.out} is not in team ${team.id}`);
+      if (index === -1) {
+        // How they got into the team was taken back, so they are on standby. They are out all the same; whoever was to
+        // take the place waits on.
+        if (!draft.standby.includes(event.out) || team.players.includes(event.in)) {
+          return fail('playerNotInTeam', `player ${event.out} is not in team ${team.id}`);
+        }
+        draft.standby = draft.standby.filter((player) => player !== event.out);
+        return null;
+      }
       if (draft.teams.some((candidate) => candidate.players.includes(event.in))) {
         return fail('playerAlreadyInTeam', `player ${event.in} already plays in a team`);
       }
+      // How they became a standby player may have been taken back since.
+      if (!draft.standby.includes(event.in) && !draft.teams.some((other) => other.formerPlayers.includes(event.in))) {
+        return fail('unknownPlayer', `player ${event.in} is not part of the tournament`);
+      }
       team.players[index] = event.in;
-      team.formerPlayers.push(event.out);
+      team.formerPlayers = team.formerPlayers.filter((player) => player !== event.in);
+      addFormer(team, event.out);
       draft.standby = draft.standby.filter((player) => player !== event.in);
       return null;
     }
@@ -380,6 +397,16 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       draft.standby = draft.standby.filter((player) => player !== event.playerId);
       return null;
     }
+
+    case 'standbyAdded':
+      if (!draft.layout && draft.teams.length === 0) return fail('wrongPhase', 'the teams are not made yet');
+      if (draft.standby.includes(event.playerId))
+        return fail('playerAlreadyInTeam', 'the player is on standby already');
+      if (draft.teams.some((candidate) => candidate.players.includes(event.playerId))) {
+        return fail('playerAlreadyInTeam', `player ${event.playerId} already plays in a team`);
+      }
+      draft.standby = [...draft.standby, event.playerId];
+      return null;
 
     case 'settingsChanged':
       draft.settings = applySettingsPatch(draft.settings, event.target, structuredClone(event.patch));
@@ -440,6 +467,10 @@ function reduce(draft: Draft, event: TournamentEvent): TournamentError | null {
       // Handled by replay(): a revert changes which earlier events count.
       return null;
   }
+}
+
+function addFormer(team: { formerPlayers: string[] }, playerId: string): void {
+  if (!team.formerPlayers.includes(playerId)) team.formerPlayers.push(playerId);
 }
 
 function checkRevert(events: readonly TournamentEvent[], index: number): TournamentError | null {

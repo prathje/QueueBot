@@ -3,6 +3,7 @@ import {
   activeEncounters,
   activeTeams,
   addSwissRound,
+  admitToStandby,
   advance,
   allEncounters,
   applyEvent,
@@ -208,7 +209,13 @@ function hostileRun(teams: number, seed: number, settings: SettingsOverrides = {
         () => changeSettings(state, { patch: { bestOf: pick(rng, [1, 3]) } }, c),
         () => (rng() < 0.5 ? addSwissRound(state, {}, c) : dropSwissRound(state, {}, c)),
         () => (state.paused ? resume(state, {}, c) : pause(state, {}, c)),
-        () => substitutePlayer(state, { teamId: team.id, out: team.players[0] ?? 'nobody', in: `sub-${step}` }, c),
+        () => admitToStandby(state, { playerId: `sub-${step}` }, c),
+        () =>
+          substitutePlayer(
+            state,
+            { teamId: team.id, out: team.players[0] ?? 'nobody', in: state.standby[0] ?? 'nobody' },
+            c,
+          ),
         () => revertEvent(state, { eventId: revertible.length > 0 ? pick(rng, revertible).id : 'none' }, c),
         () => revertEvent(state, { eventId: revertible.length > 0 ? pick(rng, revertible).id : 'none' }, c),
         () => withdrawPlayer(state, { playerId: team.players[0] ?? 'nobody' }, c),
@@ -852,7 +859,7 @@ describe('standings', () => {
 
 describe('replay', () => {
   it('gives the incrementally applied state after every event of a hostile run', () => {
-    const state = hostileRun(9, 9, { base: { bestOf: 3 } }, 40);
+    const state = hostileRun(9, 10, { base: { bestOf: 3 } }, 40);
     expect(state.events.length).toBeGreaterThan(100);
     let current = createTournament(state.config);
     for (const [index, event] of state.events.entries()) {

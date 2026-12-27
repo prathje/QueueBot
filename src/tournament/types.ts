@@ -368,6 +368,8 @@ export type EventBody =
       winner: GameWinner;
       score?: GameScore;
       drawAtTimeLimit?: boolean;
+      /** Why the council set it. */
+      reason?: string;
     }
   | {
       type: 'gameOverridden';
@@ -378,12 +380,15 @@ export type EventBody =
       reason?: string;
     }
   | { type: 'encounterForfeited'; encounterId: EncounterId; by: Side | 'both'; reason?: string }
-  | { type: 'teamWithdrawn'; teamId: TeamId; reason?: string }
+  /** `shortOf`: only because this player left the team. It means nothing should it turn out that they were not in it. */
+  | { type: 'teamWithdrawn'; teamId: TeamId; shortOf?: PlayerId; reason?: string }
   | { type: 'teamReinstated'; teamId: TeamId; reason?: string }
   | { type: 'playerWithdrawn'; playerId: PlayerId; reason?: string }
   | { type: 'playerSubstituted'; teamId: TeamId; out: PlayerId; in: PlayerId; reason?: string }
   /** A former player of the team (withdrawn or substituted out) is back in it. */
   | { type: 'playerReinstated'; teamId: TeamId; playerId: PlayerId; reason?: string }
+  /** Somebody who is in no team waits for a place, at the end of the standby list. */
+  | { type: 'standbyAdded'; playerId: PlayerId; reason?: string }
   | { type: 'settingsChanged'; target: SettingsTarget; patch: SettingsPatch; reason?: string }
   | { type: 'swissRoundAdded'; reason?: string }
   | { type: 'swissRoundDropped'; reason?: string }

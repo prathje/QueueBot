@@ -1,6 +1,7 @@
 import {
   activeEncounters,
   addSwissRound,
+  admitToStandby,
   advance,
   applyEvent,
   cancelTournament,
@@ -570,10 +571,51 @@ describe('council actions and reverts', () => {
 
     state = run(state, revertEvent(state, { eventId: first.id }, council()));
     expect(state.teams[0].players).toEqual(['T1a', 'T1b']);
-    expect(state.skipped).toEqual([{ eventId: second.id, code: 'playerNotInTeam' }]);
+    // Who was to go is out all the same, not back on standby; who was to come waits on.
+    expect(state.standby).toEqual(['sub2']);
+    expect(state.skipped).toEqual([]);
     state = run(state, revertEvent(state, { eventId: lastEvent(state).id }, council()));
     expect(state.teams[0].players).toEqual(['sub2', 'T1b']);
-    expect(state.skipped).toEqual([]);
+    expect(state.standby).toEqual([]);
+
+    // Swapped back by hand, and then the first swap is taken back: there is nothing left to swap.
+    state = run(state, revertEvent(state, { eventId: second.id }, council()));
+    state = run(state, substitutePlayer(state, { teamId: 'T1', out: 'sub1', in: 'T1a' }, council()));
+    const back = lastEvent(state);
+    expect(state.teams[0]).toMatchObject({ players: ['T1a', 'T1b'], formerPlayers: ['sub1'] });
+    state = run(state, revertEvent(state, { eventId: first.id }, council()));
+    expect(state.skipped).toEqual([{ eventId: back.id, code: 'playerNotInTeam' }]);
+    expect(state.standby).toEqual(['sub1', 'sub2']);
+  });
+
+  it('a team that was withdrawn for being short of a player stays when that player was never in it', () => {
+    let state = adv(started(4));
+    state = run(state, substitutePlayer(state, { teamId: 'T1', out: 'T1a', in: 'sub1' }, council()));
+    const swap = lastEvent(state);
+    state = run(state, withdrawPlayer(state, { playerId: 'sub1' }, council()));
+    state = run(state, withdrawTeam(state, { teamId: 'T1', shortOf: 'sub1' }, council()));
+    expect(state.teams[0].withdrawn).toBe(true);
+    state = run(state, revertEvent(state, { eventId: swap.id }, council()));
+    expect(state.teams[0]).toMatchObject({ players: ['T1a', 'T1b'], withdrawn: false });
+    expect(state.standby).toEqual(['sub2']);
+  });
+
+  it('puts somebody on standby who is not part of it, while that is of use', () => {
+    let state = adv(started(4));
+    expect(errorCode(admitToStandby(state, { playerId: 'T1a' }, council()))).toBe('playerAlreadyInTeam');
+    expect(errorCode(admitToStandby(state, { playerId: 'sub1' }, council()))).toBe('playerAlreadyInTeam');
+    expect(errorCode(admitToStandby(state, { playerId: 'late' }, player('late')))).toBe('notAllowed');
+    state = run(state, admitToStandby(state, { playerId: 'late' }, council()));
+    const admitted = lastEvent(state);
+    expect(state.standby).toEqual(['sub1', 'sub2', 'late']);
+    state = run(state, substitutePlayer(state, { teamId: 'T1', out: 'T1a', in: 'late' }, council()));
+    state = run(state, revertEvent(state, { eventId: admitted.id }, council()));
+    expect(state.standby).toEqual(['sub1', 'sub2']);
+    // The place they got by it is gone too.
+    expect(state.teams[0].players).toEqual(['T1a', 'T1b']);
+    expect(errorCode(substitutePlayer(state, { teamId: 'T1', out: 'T1a', in: 'late' }, council()))).toBe(
+      'unknownPlayer',
+    );
   });
 
   it('substitutes and removes players', () => {
