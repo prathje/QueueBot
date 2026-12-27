@@ -107,6 +107,43 @@ describe('one match per player', () => {
   });
 });
 
+describe('slash commands', () => {
+  // Every command there is, so that a new one is covered: options are filled in by their kind.
+  it('are all acknowledged at once while the database hangs', async () => {
+    world = await World.start();
+    await createTournament(world, { name: 'Test Cup', team_size: 1 });
+    const admin = world.admin();
+    const [user] = crowd(world, 1);
+    const { commands } = jest.requireActual('../../src/commands') as typeof import('../../src/commands');
+    const definitions = commands.map((command) => command.toJSON() as any);
+    expect(definitions.length).toBeGreaterThan(15);
+    const values = (options: any[] = []): Record<string, unknown> =>
+      Object.fromEntries(
+        options
+          .filter(({ required }) => required)
+          .map(({ name, type, choices, min_value }) => [
+            name,
+            type === 6 ? user.id : (choices?.[0]?.value ?? (type === 3 ? 'e1' : type === 5 ? true : (min_value ?? 1))),
+          ]),
+      );
+    const calls = definitions.flatMap((definition) => {
+      const subcommands = (definition.options ?? []).filter(({ type }: any) => type === 1);
+      return subcommands.length > 0
+        ? subcommands.map((sub: any) => [definition.name, { subcommand: sub.name, ...values(sub.options) }])
+        : [[definition.name, values(definition.options)]];
+    });
+    slow(world, 5000);
+    for (const [name, options] of calls) {
+      const where = /^tournament/.test(name) ? weeklyChannel(world) : world.channel('duel-2v2');
+      const pending = admin.trySlash(name, { in: where, options } as never);
+      await world.advance(100);
+      const call = `/${name} ${JSON.stringify(options)}`;
+      const { results } = await together(world, [() => pending]);
+      expect([call, results[0].acknowledged, results[0].thinking]).toEqual([call, true, false]);
+    }
+  });
+});
+
 describe('disable and enable', () => {
   it('nobody is left in a queue that is switched off and on while 50 players join', async () => {
     world = await World.start();
