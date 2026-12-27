@@ -264,15 +264,76 @@ describe('MessageUpdater', () => {
       await expect(updater.forceUpdate()).resolves.toBeUndefined();
     });
 
-    test('the failed payload is not retried on its own', async () => {
+    test('the failed payload is tried again, with longer and longer waits, until it gets through', async () => {
       const updater = create();
+      failOnce(message.edit);
       failOnce(message.edit);
       updater.update({ content: 'a' });
 
-      await advanceTime(10 * DEFAULT_DELAY);
-
+      await advanceTime(DEFAULT_DELAY);
       expect(message.edit).toHaveBeenCalledTimes(1);
-      expect(message.edits).toEqual([]);
+      await advanceTime(1000);
+      expect(message.edit).toHaveBeenCalledTimes(2);
+      await advanceTime(1999);
+      expect(message.edit).toHaveBeenCalledTimes(2);
+      await advanceTime(1);
+      expect(message.edits).toEqual([{ content: 'a' }]);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    test('gives up after a while, and the next update tries again', async () => {
+      const updater = create();
+      message.edit.mockRejectedValue(new Error('Discord is down'));
+      updater.update({ content: 'a' });
+      for (let i = 0; i < 20; i++) await advanceTime(60_000);
+      expect(message.edit).toHaveBeenCalledTimes(10);
+      expect(jest.getTimerCount()).toBe(0);
+
+      updater.update({ content: 'b' });
+      await advanceTime(DEFAULT_DELAY);
+      expect(message.edit).toHaveBeenCalledTimes(11);
+    });
+
+    test('a failed payload never replaces a newer one', async () => {
+      const updater = create();
+      let refuse!: (error: Error) => void;
+      message.edit.mockImplementationOnce(() => new Promise<void>((_, reject) => (refuse = reject)));
+      updater.update({ content: 'old' });
+      await advanceTime(DEFAULT_DELAY);
+      updater.update({ content: 'new' });
+      await advanceTime(5 * DEFAULT_DELAY);
+      // One edit at a time: the new one waits for the answer to the old one.
+      expect(message.edit).toHaveBeenCalledTimes(1);
+
+      refuse(new Error('Discord is down'));
+      await advanceTime(1000);
+      expect(message.edits).toEqual([{ content: 'new' }]);
+    });
+
+    test('destroy ends the tries', async () => {
+      const updater = create();
+      failOnce(message.edit);
+      updater.update({ content: 'a' });
+      await advanceTime(DEFAULT_DELAY);
+      updater.destroy();
+      await advanceTime(60_000);
+      expect(message.edit).toHaveBeenCalledTimes(1);
+    });
+
+    test('a message that is gone is posted again, once, and that one is edited from then on', async () => {
+      const again = createFakeMessage();
+      const repost = jest.fn(async () => again as any);
+      const updater = new MessageUpdater(message as any, DEFAULT_DELAY, repost);
+      message.edit.mockRejectedValue(Object.assign(new Error('Unknown Message'), { code: 10008 }));
+
+      updater.update({ content: 'a' });
+      await advanceTime(DEFAULT_DELAY);
+      expect(repost.mock.calls).toEqual([[{ content: 'a' }]]);
+
+      updater.update({ content: 'b' });
+      await advanceTime(DEFAULT_DELAY);
+      expect(again.edits).toEqual([{ content: 'b' }]);
+      expect(repost).toHaveBeenCalledTimes(1);
     });
 
     test('later updates still go out', async () => {
