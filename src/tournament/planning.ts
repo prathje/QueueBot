@@ -1,5 +1,6 @@
 import { resolveSettings } from './settings';
 import { LayoutCandidate, LayoutPlan, LayoutResult, SettingsLevels, TournamentSettings } from './types';
+import { plural } from '../utils/text';
 
 /** Rounds of a full round robin: everybody meets everybody once; with an odd count one team sits out per round. */
 export function roundRobinRounds(teamCount: number): number {
@@ -86,7 +87,11 @@ export function planLayout(teamCount: number, levels: SettingsLevels = {}): Layo
   const cap = main.maxDurationMinutes;
 
   if (!Number.isInteger(teamCount) || teamCount < main.minTeams || teamCount < 2) {
-    return { chosen: null, candidates: [], reason: `${teamCount} teams, at least ${main.minTeams} are needed` };
+    return {
+      chosen: null,
+      candidates: [],
+      reason: `${plural(teamCount, 'team')}, at least ${main.minTeams} are needed`,
+    };
   }
 
   const toPlan = (format: LayoutPlan['format'], rounds: number): LayoutPlan => {
@@ -153,7 +158,11 @@ export function planLayout(teamCount: number, levels: SettingsLevels = {}): Layo
     const plan = toPlan('swiss', rounds);
     const limited =
       rounds === main.swissRounds ? '' : ` (${main.swissRounds} asked for, a round robin has ${rrRounds})`;
-    add(plan, true, `${rounds} rounds are set${limited}${plan.overCap ? `, although ${over(plan)}` : ''}`);
+    add(
+      plan,
+      true,
+      `${plural(rounds, 'round')} ${rounds === 1 ? 'is' : 'are'} set${limited}${plan.overCap ? `, although ${over(plan)}` : ''}`,
+    );
     return { chosen: plan, candidates };
   }
 
@@ -171,11 +180,11 @@ export function planLayout(teamCount: number, levels: SettingsLevels = {}): Layo
         true,
         rounds === wanted
           ? `one round more than the minimum of ${minimum}, within the cap of ${cap} min`
-          : `the minimum of ${minimum} rounds, within the cap of ${cap} min`,
+          : `the minimum of ${plural(minimum, 'round')}, within the cap of ${cap} min`,
       );
     } else if (rounds === minimum) {
       chosen = plan;
-      add(plan, true, `the minimum of ${minimum} rounds, although ${over(plan)}`);
+      add(plan, true, `the minimum of ${plural(minimum, 'round')}, although ${over(plan)}`);
     } else {
       add(plan, false, over(plan));
     }

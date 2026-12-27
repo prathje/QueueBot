@@ -66,3 +66,16 @@ export function normaliseMatchIdInput(input: string): string {
     .toLowerCase()
     .replace(/^#?match-/, '');
 }
+
+/** How far the time a click carries may lie behind the bot's own clock when the click arrives. */
+export const MAX_CLICK_DELAY_MS = 3000;
+
+/**
+ * When a click was made, by Discord's clock (`interaction.createdTimestamp`), for whoever judges it by a deadline. Asked
+ * for when the click arrives. Discord gives the bot three seconds to answer, so nothing real is older; a clock that is
+ * off by more must not open a door that is closed, and nothing was clicked in the future.
+ */
+export function clickTime(createdTimestamp: number | undefined, now: number): number {
+  if (createdTimestamp === undefined || !Number.isFinite(createdTimestamp)) return now;
+  return Math.min(now, Math.max(createdTimestamp, now - MAX_CLICK_DELAY_MS));
+}

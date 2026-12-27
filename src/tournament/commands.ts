@@ -43,6 +43,7 @@ import {
   TournamentState,
   WarningKind,
 } from './types';
+import { plural } from '../utils/text';
 
 /*
  * Commands: the only way events should come into being. Each one checks the request against the current state
@@ -147,13 +148,13 @@ export function finaliseTeams(
   const { teams } = input;
   if (teams.length === 0) return reject('invalidInput', 'no teams');
   if (settings.maxTeams !== undefined && teams.length > settings.maxTeams) {
-    return reject('tooManyTeams', `${teams.length} teams, at most ${settings.maxTeams} are allowed`);
+    return reject('tooManyTeams', `${plural(teams.length, 'team')}, at most ${settings.maxTeams} are allowed`);
   }
   if (new Set(teams.map((team) => team.id)).size !== teams.length) return reject('invalidInput', 'duplicate team id');
   const players = teams.flatMap((team) => team.players);
   if (new Set(players).size !== players.length) return reject('invalidInput', 'a player is in two teams');
   if (teams.some((team) => team.players.length !== settings.teamSize)) {
-    return reject('invalidInput', `every team needs exactly ${settings.teamSize} players`);
+    return reject('invalidInput', `every team needs exactly ${plural(settings.teamSize, 'player')}`);
   }
   if (teams.some((team) => typeof team.name !== 'string' || team.name.length > MAX_TEAM_NAME_LENGTH)) {
     return reject('invalidInput', `a team name can have at most ${MAX_TEAM_NAME_LENGTH} characters`);

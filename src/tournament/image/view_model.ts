@@ -21,6 +21,7 @@ import type { EncounterState, Format, Side, TeamId, TournamentState } from '../t
 import { cleanName } from './draw';
 import type { TreeModel, TreeNodeModel, TreeRoundModel } from './tree';
 import type { ImageLabels, TournamentView } from './types';
+import { plural } from '../../utils/text';
 
 /** How loud the status tag is. Named after what it meant in colour; the theme decides how it looks. */
 export type StatusTone = 'live' | 'gold' | 'neutral' | 'warn' | 'danger';
@@ -153,7 +154,6 @@ export interface TournamentViewModel {
   legend: LegendItem[];
 }
 
-const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
 const signed = (value: number): string => (value > 0 ? `+${value}` : String(value));
 const FORMAT_NAME: Record<Format, string> = { swiss: 'Swiss', roundRobin: 'Round robin' };
 

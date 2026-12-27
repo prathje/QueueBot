@@ -1,3 +1,4 @@
+import { BACKTICKS, CONTROLS, displayWidth, inlineName, padEnd, padStart, plainName, plural } from '../utils/text';
 import { EncounterOutcome, encounterOutcome } from './encounter';
 import { activeEncounters, formatOf, getPhase, getStandings, getWarnings, totalRounds } from './queries';
 import { getSchedule } from './schedule';
@@ -19,58 +20,9 @@ export interface FormatOptions {
   nameWidth?: number;
 }
 
-const chars = (text: string): string[] => Array.from(text);
-const width = (text: string): number => chars(text).length;
-const padEnd = (text: string, length: number): string => text + ' '.repeat(Math.max(0, length - width(text)));
-const padStart = (text: string, length: number): string => ' '.repeat(Math.max(0, length - width(text))) + text;
+export { inlineName, plainName };
 
-function truncate(text: string, maxWidth: number): string {
-  const list = chars(text);
-  return list.length <= maxWidth ? text : `${list.slice(0, Math.max(1, maxWidth - 1)).join('')}…`;
-}
-
-const BACKTICKS = /[`\u02cb\uff40]/g;
-/** Line breaks, tabs and other control characters: they would break a table row. */
-const CONTROLS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
-/** Characters that render as an empty box of some width: a name made of them would look like no name at all. */
-const BLANKS = /[\u115f\u1160\u2800\u3164\uffa0]/g;
-/**
- * Characters without a width of their own: soft hyphen, joiners, zero-width spaces, direction marks, embeddings,
- * overrides and isolates (which could turn a row around), variation selectors, tags.
- */
-const INVISIBLES =
-  /[\u00ad\u034f\u061c\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\ufff9-\ufffb]|[\u{e0000}-\u{e0fff}]/gu;
-/** More than two combining marks on one character ("zalgo") tower over the rows above and below. */
-const STACKED_MARKS = /(\p{M}{2})\p{M}+/gu;
-
-/**
- * A name that is safe inside a code block: backticks (which could end the block) become apostrophes, line breaks
- * become spaces, invisible and direction-changing characters and stacks of combining marks go, and it is cut to
- * `maxWidth`. A name with nothing visible left is shown as "?". Inside a code block Discord renders neither
- * markdown nor mentions.
- */
-export function plainName(name: string, maxWidth: number = DEFAULT_NAME_WIDTH): string {
-  const cleaned = String(name)
-    .replace(BACKTICKS, "'")
-    .replace(CONTROLS, ' ')
-    .replace(BLANKS, ' ')
-    .replace(INVISIBLES, '')
-    .replace(STACKED_MARKS, '$1')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return truncate(cleaned === '' ? '?' : cleaned, maxWidth);
-}
-
-/**
- * A name that is safe in normal message text: markdown is escaped, mentions (@everyone, <@id>, <#id>, <@&id>)
- * are broken up so that they neither render nor ping, and so is everything that Discord would turn into a link
- * (a zero-width space after every dot and slash: "discord.gg/abc" stays readable but is not an invite).
- */
-export function inlineName(name: string, maxWidth: number = 64): string {
-  return plainName(name, maxWidth)
-    .replace(/[\\*_~|>#[\]()<:-]/g, (match) => `\\${match}`)
-    .replace(/[@./]/g, (match) => `${match}\u200b`);
-}
+const width = displayWidth;
 
 /** Cuts to at most `max` UTF-16 units without leaving half of a surrogate pair behind. */
 function cutTo(text: string, max: number): string {
@@ -132,8 +84,6 @@ export function formatDuration(minutes: number): string {
   const rest = total % 60;
   return rest === 0 ? `${hours} h` : `${hours} h ${String(rest).padStart(2, '0')}`;
 }
-
-const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
 
 /** One line for the registration message, e.g. "8 teams -> Swiss, 4 rounds + final, about 1 h 50". */
 export function formatLayoutPreview(layout: LayoutPlan | LayoutResult, teamCount?: number): string {

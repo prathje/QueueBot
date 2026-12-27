@@ -49,7 +49,10 @@ describe('names', () => {
     // Zero-width and direction-changing characters go without a trace.
     expect(plainName('a\u200bb\u202ec')).toBe('abc');
     expect(plainName('abcdefghijklmnopqrstuvwxyz', 10)).toBe('abcdefghi…');
-    expect(Array.from(plainName('😀😀😀😀😀😀', 4))).toHaveLength(4);
+    // The width is that of a code block: an emoji and a full-width character take two cells, an accent none.
+    expect(plainName('😀😀😀😀😀😀', 5)).toBe('😀😀…');
+    expect(plainName('山田太郎', 8)).toBe('山田太郎');
+    expect(plainName('Zoe\u0308', 3)).toBe('Zoe\u0308');
   });
 
   it('neutralises markdown and mentions in normal text', () => {
