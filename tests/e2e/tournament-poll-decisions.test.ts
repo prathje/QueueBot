@@ -2,6 +2,7 @@
  * What the council decides about the time poll, as part of the log; a config that breaks while a poll is open; votes
  * of accounts that never played; and the texts that have to fit into one message.
  */
+import { decidedLines } from '../../src/tournament/service/render';
 import { InteractionResult, ScriptedPlayer, World } from '../emulator';
 import { appoint, auditPosts, confirmMenu, postWith } from './council_helpers';
 import {
@@ -234,4 +235,14 @@ it('the start of a large tournament: maps and council are named, no mention is c
   expect(post.replace(/<@\d+>/g, '')).not.toMatch(/<@|\d{15}/);
   expect(post).toMatch(/\+\d+ more|and \d+ teams? more|\d+ more/);
   expect(post.length).toBeLessThanOrEqual(1900);
+});
+
+it('what was decided leaves room in the post about the start, also with 15 maps of the worst names and 9 seats', () => {
+  const lines = decidedLines({
+    run: { mapPool: Array.from({ length: 15 }, (_, n) => `${n}`.padEnd(80, '_')) },
+    election: { result: { candidates: 9, winners: Array.from({ length: 9 }, () => ({ playerId: '9'.repeat(20) })) } },
+  } as never);
+  expect(lines.join('\n').length).toBeLessThan(1550);
+  expect(lines[0].match(/, /g)).toHaveLength(15);
+  expect(lines[1].match(/<@\d{20}>/g)).toHaveLength(9);
 });

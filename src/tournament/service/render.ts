@@ -687,8 +687,10 @@ function fitLines(lines: readonly string[], max: number, what: string): string[]
 export function decidedLines(meta: ServiceMeta): string[] {
   const result = meta.election?.result;
   const maps = meta.run?.mapPool;
+  // Every map is named, whatever the names are: escaping can double their length, and all of it goes into one post.
+  const width = Math.min(60, Math.floor(600 / Math.max(1, maps?.length ?? 0)));
   return [
-    ...(maps ? [`🗺️ Maps, by vote: ${maps.map((map) => inlineName(map, 60)).join(', ')}`] : []),
+    ...(maps ? [`🗺️ Maps, by vote: ${maps.map((map) => inlineName(map, width)).join(', ')}`] : []),
     ...(result
       ? [
           result.winners.length > 0
@@ -702,11 +704,9 @@ export function decidedLines(meta: ServiceMeta): string[] {
 /** The final ranking, for the weekly channel, the results channel and the LFG channel. */
 export function completedAnnouncement(record: TournamentRecord, state: TournamentState, corrected = false): string {
   const ranking = rankingLines(state);
-  const head = [
-    corrected
-      ? `🏁 **Corrected ranking of ${inlineName(record.name, 100)}** (changed by the council):`
-      : `🏁 **${inlineName(record.name, 100)} is over.**`,
-  ].join('\n');
+  const head = corrected
+    ? `🏁 **Corrected ranking of ${inlineName(record.name, 100)}** (changed by the council):`
+    : `🏁 **${inlineName(record.name, 100)} is over.**`;
   if (ranking.length === 0) return `${head}\nThere is no ranking.`;
   const shown = ranking.slice(0, 16);
   while (shown.length > 1 && [head, ...shown].join('\n').length > MAX_POST - 30) shown.pop();
