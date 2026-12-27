@@ -11,6 +11,9 @@
  * the form (bold, inverted, dashed, struck through, tagged). The theme is a plain object (theme.ts); LIGHT_THEME
  * is the default, DARK_THEME the same design inverted, and `accent` can give "live" one colour.
  *
+ * Limits: a PNG is 300 to 2400 pixels wide and has at most 12 million pixels (48 MB of canvas); a taller page is
+ * scaled down, and what would then be too narrow to read is not rendered (null).
+ *
  * Fonts: the first installed families of FONT_CANDIDATES and MONO_FONT_CANDIDATES (theme.ts), no font files are
  * shipped or downloaded. A server needs one of each, e.g. the package fonts-liberation (in docker-compose.yaml:
  * Liberation Sans and Liberation Mono); characters the font does not have (emoji, CJK) come from whatever
@@ -34,6 +37,9 @@ export {
   DESIGN_WIDTH,
   FONT_CANDIDATES,
   LIGHT_THEME,
+  MAX_OUTPUT_WIDTH,
+  MAX_PIXELS,
+  MIN_OUTPUT_WIDTH,
   MONO_FONT_CANDIDATES,
 } from './theme';
 export type { Theme } from './theme';
@@ -52,7 +58,7 @@ export type RenderOptions = LayoutOptions;
 
 /** Options of the images that are not drawn from a TournamentState. */
 export interface ImageOptions {
-  /** Width of the PNG in pixels. Default 1200. */
+  /** Width of the PNG in pixels, 300 to 2400. Default 1200. */
   width?: number;
   /** Tallest image in design pixels before the content is split. Default 2200. */
   maxHeight?: number;
@@ -65,10 +71,16 @@ export function tournamentImagesAvailable(): boolean {
   return loadCanvasModule() !== null;
 }
 
-/** The fonts the images are drawn with on this machine, null without a canvas. For a start-up log line. */
+/** The fonts the images are drawn with on this machine, null without a (working) canvas. For a start-up log line. */
 export function tournamentImageFonts(): FontInfo | null {
   const module = loadCanvasModule();
-  return module ? getTools(module).fonts : null;
+  if (!module) return null;
+  try {
+    return getTools(module).fonts;
+  } catch (error) {
+    console.warn(`Tournament image fonts unknown: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
 }
 
 /**

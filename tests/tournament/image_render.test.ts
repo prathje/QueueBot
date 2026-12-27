@@ -8,7 +8,7 @@ import {
   tournamentImagesAvailable,
 } from '../../src/tournament/image';
 import { loadCanvasModule } from '../../src/tournament/image/canvas_loader';
-import { getTools } from '../../src/tournament/image/painter';
+import { getTools, paintLayout } from '../../src/tournament/image/painter';
 import { begun, checkLayout, MINUTE, playRound, T0 } from './image_helpers';
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -42,6 +42,34 @@ withCanvas('tournament image rendering (needs the native canvas module)', () => 
     const [normal] = (await renderTournamentImage(state, options))!;
     expect(sizeOf(small).width).toBe(600);
     expect(sizeOf(small).height).toBe(Math.round(sizeOf(normal).height / 2));
+  });
+
+  it('refuses an image that is over the limits even when scaled down, before allocating it', async () => {
+    const createCanvas = jest.fn();
+    const layout = { width: 1200, scale: 1, theme: 'light', background: '#fff', nodes: [] };
+    const module = loadCanvasModule()!;
+    const guarded = { ...module, createCanvas: createCanvas.mockImplementation(module.createCanvas) };
+    getTools(guarded);
+    createCanvas.mockClear();
+    try {
+      expect(() => paintLayout(guarded, { ...layout, height: 10_001 })).toThrow('does not fit into one image');
+      expect(() => paintLayout(guarded, { ...layout, height: 100_000, scale: 0.1 })).toThrow('does not fit');
+      expect(createCanvas).not.toHaveBeenCalled();
+    } finally {
+      getTools(module);
+    }
+    // A bracket nobody could read: no image instead of gigabytes, and no exception.
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const nodes = Array.from({ length: 3000 }, (_, index) => ({ id: `n${index}` }));
+    await expect(
+      renderTreeImage(
+        { stages: [{ id: 's', title: 'S', kind: 'main', rounds: [{ id: 'r', title: 'R', nodes }] }], edges: [] },
+        { title: 'Tree', summary: '', status: { text: 'X', tone: 'neutral' } },
+        { width: 4000 },
+      ),
+    ).resolves.toBeNull();
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   it('is deterministic and safe to call repeatedly', async () => {

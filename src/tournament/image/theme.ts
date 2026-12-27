@@ -3,6 +3,16 @@ import type { FontSpec } from './types';
 /** The layout is always computed for this width; other output widths are a scale of it. */
 export const DESIGN_WIDTH = 1200;
 export const DEFAULT_MAX_HEIGHT = 2200;
+/** Width of the PNG: narrower is unreadable, wider than twice the design adds nothing but memory. */
+export const MIN_OUTPUT_WIDTH = 300;
+export const MAX_OUTPUT_WIDTH = 2400;
+/**
+ * Most pixels of one image. The canvas takes four bytes for each, so an image never needs more than 48 MB. A page
+ * of the default size has 2.6 million, at the full 2400 width 10.6 million.
+ */
+export const MAX_PIXELS = 12_000_000;
+/** Cairo cannot make a surface with a longer side than 32767. */
+export const MAX_OUTPUT_HEIGHT = 32_000;
 export const PAGE_PADDING = 40;
 export const CONTENT_WIDTH = DESIGN_WIDTH - 2 * PAGE_PADDING;
 

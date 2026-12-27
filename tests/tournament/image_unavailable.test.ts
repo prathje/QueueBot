@@ -37,6 +37,7 @@ describe('tournament images without the canvas module', () => {
     try {
       await expect(renderTournamentImage(begun(8), { now: T0 })).resolves.toBeNull();
       await expect(renderRegistrationImage({ title: 'Cup', enrolled: ['a'] })).resolves.toBeNull();
+      expect(tournamentImageFonts()).toBeNull();
       expect(warn).toHaveBeenCalled();
     } finally {
       warn.mockRestore();

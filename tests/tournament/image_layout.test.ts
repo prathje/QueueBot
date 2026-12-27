@@ -24,6 +24,9 @@ import {
   fitText,
   ImageLayout,
   LayoutOptions,
+  MAX_OUTPUT_WIDTH,
+  MAX_PIXELS,
+  MIN_OUTPUT_WIDTH,
   SideModel,
   TreeModel,
 } from '../../src/tournament/image';
@@ -38,6 +41,9 @@ const single = (state: TournamentState, options: Partial<LayoutOptions> = {}): I
   expect(layouts).toHaveLength(1);
   return layouts[0];
 };
+
+/** Without a tight time cap the core plays a round robin whatever the number of teams. */
+const ROUND_ROBIN = { base: { maxDurationMinutes: 1440 } };
 
 const cardsOf = (layout: ImageLayout) => layout.nodes.filter(isRect).filter((node) => node.role === 'card');
 const textsOf = (layout: ImageLayout): string[] => layout.nodes.filter(isText).map((node) => node.text);
@@ -271,6 +277,41 @@ describe('tournament image layout', () => {
     expect(textsOf(single(begun(8), { view: 'crossTable' }))).not.toContain('CROSS TABLE');
   });
 
+  it.each([12, 20, 24, 30])('cross table of %i teams: sane geometry, or the tree where it cannot fit', (count) => {
+    let state = begun(count, ROUND_ROBIN);
+    state = playRound(state, T0 + MINUTE);
+    const layouts = layoutsOf(state, { view: 'crossTable' });
+    for (const layout of layouts) {
+      expect(() => checkLayout(layout)).not.toThrow();
+      for (const rect of layout.nodes.filter(isRect)) {
+        expect(rect.w).toBeGreaterThan(0);
+        expect(rect.h).toBeGreaterThan(0);
+      }
+    }
+    const texts = layouts.flatMap(textsOf);
+    expect(texts.includes('CROSS TABLE')).toBe(count <= 20);
+    if (count <= 20) {
+      const names = layouts.flatMap((layout) => layout.nodes.filter(isRect)).filter((node) => node.role === 'cell');
+      expect(names.length).toBeGreaterThan(0);
+      const [first] = layouts[0].nodes.filter(isRect).filter((node) => node.role === 'row');
+      expect(first.w).toBeGreaterThanOrEqual(150);
+    } else {
+      // Every encounter that is paired has its box in the tree.
+      const ids = layouts.flatMap((layout) => cardsOf(layout).map((card) => card.encounterId)).filter(Boolean);
+      expect(ids.sort()).toEqual(
+        allEncounters(state)
+          .map((encounter) => encounter.id)
+          .sort(),
+      );
+    }
+  });
+
+  it('the small cells of a big cross table still say LIVE in full', () => {
+    const state = begun(20, ROUND_ROBIN);
+    const texts = layoutsOf(state, { view: 'crossTable', now: T0 }).flatMap(textsOf);
+    expect(texts.filter((text) => text === 'LIVE').length).toBeGreaterThanOrEqual(20);
+  });
+
   it('splits a field that does not fit into several images, each with the header', () => {
     const state = playRound(begun(16), T0 + MINUTE);
     const layouts = layoutsOf(state, { maxHeight: 1000 });
@@ -321,6 +362,25 @@ describe('tournament image layout', () => {
     expect(() => checkLayout(dark)).not.toThrow();
   });
 
+  it('clamps the width and never asks for more than MAX_PIXELS, whatever the height', () => {
+    const scaleOf = (width: number): number => single(begun(4), { width }).scale;
+    expect(scaleOf(4000)).toBe(MAX_OUTPUT_WIDTH / 1200);
+    expect(scaleOf(1)).toBe(MIN_OUTPUT_WIDTH / 1200);
+    expect(scaleOf(Number.NaN)).toBe(1);
+    expect(scaleOf(Number.POSITIVE_INFINITY)).toBe(1);
+
+    // 256 teams: a round is one block of 128 boxes that cannot be split.
+    const plan = { title: 'Cup', format: 'swiss' as const, rounds: 4, teamCount: 256 };
+    const pixels = (layout: ImageLayout): number =>
+      Math.round(layout.width * layout.scale) * Math.round(layout.height * layout.scale);
+    const [tall] = buildPlanLayout(plan, { measure: fakeMeasure, width: 4000 });
+    expect(tall.height).toBeGreaterThan(5000);
+    expect(pixels(tall)).toBeLessThanOrEqual(MAX_PIXELS);
+    expect(pixels(tall)).toBeGreaterThan(MAX_PIXELS * 0.99);
+    // A page of the default height is not affected at any width.
+    expect(1200 * 2200 * (MAX_OUTPUT_WIDTH / 1200) ** 2).toBeLessThan(MAX_PIXELS);
+  });
+
   it('shows the teams before the layout is frozen', () => {
     let state = createTournament({ id: 'weekly', name: 'Weekly', seed: 1 });
     state = run(state, finaliseTeams(state, { teams: makeTeams(6) }, at(T0)));
@@ -329,6 +389,68 @@ describe('tournament image layout', () => {
     expect(textsOf(layout)).toEqual(expect.arrayContaining(['STARTING SOON', 'TEAMS', 'Team 6']));
     expect(cardsOf(layout)).toHaveLength(0);
     expect(() => checkLayout(single(started(6)))).not.toThrow();
+  });
+});
+
+/**
+ * A round robin shows its later rounds before the core pairs them. What the image says must be what the core then
+ * does, also after teams have left: their opponents get a bye, and a pairing of two teams that left is gone.
+ */
+describe('planned rounds of a round robin with withdrawn teams', () => {
+  type Pair = [string, string | null];
+  const byTeam = (a: Pair, b: Pair): number => a[0].localeCompare(b[0]);
+  const plannedRounds = (state: TournamentState): Map<number, Pair[]> =>
+    new Map(
+      buildViewModel(state, { now: T0 })
+        .rounds.filter((round) => round.status === 'upcoming')
+        .map((round) => [
+          round.number,
+          round.nodes.map((node): Pair => [node.encounter!.a.teamId, node.encounter!.b?.teamId ?? null]).sort(byTeam),
+        ]),
+    );
+  const combinations: Array<[number, string[]]> = [4, 5, 6].flatMap((count) => {
+    const ids = Array.from({ length: count }, (_, index) => `T${index + 1}`);
+    const pairs = ids.flatMap((first, index) => ids.slice(index + 1).map((second) => [first, second]));
+    return [...ids.map((id) => [id]), ...pairs].map((out): [number, string[]] => [count, out]);
+  });
+
+  it.each(combinations)('%i teams without %j', (count, out) => {
+    let state = begun(count, ROUND_ROBIN);
+    for (const teamId of out) state = run(state, withdrawTeam(state, { teamId }, council(T0)));
+    const planned = plannedRounds(state);
+    const total = count % 2 === 0 ? count - 1 : count;
+    expect([...planned.keys()]).toEqual(Array.from({ length: total - 1 }, (_, index) => index + 2));
+
+    // As drawn: a box per pairing, BYE where the opponent has left.
+    const layout = single(state);
+    expect(() => checkLayout(layout)).not.toThrow();
+    const plannedCards = cardsOf(layout).filter((card) => card.encounterId === undefined);
+    expect(plannedCards).toHaveLength([...planned.values()].flat().length + 1); // and the final
+    const byes = [...planned.values()].flat().filter(([, opponent]) => opponent === null).length;
+    const firstRoundByes = allEncounters(state).filter((encounter) => encounter.teamB === null).length;
+    expect(textsOf(layout).filter((text) => text === 'BYE')).toHaveLength(byes + firstRoundByes);
+
+    for (let step = 1; step <= 2 * total && getPhase(state) === 'rounds'; step++) {
+      state = playRound(state, T0 + step * MINUTE);
+    }
+    expect(state.rounds).toHaveLength(total);
+    for (const [number, pairs] of planned) {
+      const actual = state.rounds[number - 1].encounterIds
+        .map((id): Pair => [state.encounters[id].teamA, state.encounters[id].teamB])
+        .sort(byTeam);
+      expect(pairs).toEqual(actual);
+    }
+    // Both cases really occur in what was compared.
+    const teamsPerRound = [...planned.values()].map((pairs) => pairs.flat().filter(Boolean).length);
+    expect(teamsPerRound.every((teams) => teams === count - out.length)).toBe(true);
+  });
+
+  it('two teams that have left and would meet: their pairing is dropped, nobody gets a bye for it', () => {
+    let state = begun(4, ROUND_ROBIN);
+    for (const teamId of ['T1', 'T2']) state = run(state, withdrawTeam(state, { teamId }, council(T0)));
+    const planned = [...plannedRounds(state).values()];
+    expect(planned).toContainEqual([['T3', 'T4']]);
+    expect(planned.flat().some(([, opponent]) => opponent === null)).toBe(true);
   });
 });
 

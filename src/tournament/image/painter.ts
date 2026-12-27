@@ -4,7 +4,7 @@
  */
 import type { Canvas2D, CanvasModule } from './canvas_loader';
 import { graphemes } from './draw';
-import { FONT_CANDIDATES, MONO_FONT_CANDIDATES } from './theme';
+import { FONT_CANDIDATES, MAX_OUTPUT_HEIGHT, MAX_PIXELS, MIN_OUTPUT_WIDTH, MONO_FONT_CANDIDATES } from './theme';
 import type { FontSpec, ImageLayout, MeasureText, RectNode, TextNode } from './types';
 
 export interface FontInfo {
@@ -132,11 +132,19 @@ function drawText(context: Canvas2D, node: TextNode, fonts: FontInfo): void {
   }
 }
 
-/** Draws one layout and returns it as a PNG. The canvas is released before returning. */
+/**
+ * Draws one layout and returns it as a PNG. The canvas is released before returning. Throws, before any memory is
+ * taken, for an image beyond the limits (theme.ts): the layout step has already scaled down what can be scaled.
+ */
 export function paintLayout(module: CanvasModule, layout: ImageLayout): Buffer {
   const { fonts } = getTools(module);
   const width = Math.max(1, Math.round(layout.width * layout.scale));
   const height = Math.max(1, Math.round(layout.height * layout.scale));
+  if (width < MIN_OUTPUT_WIDTH || height > MAX_OUTPUT_HEIGHT || width * height > MAX_PIXELS) {
+    throw new Error(
+      `the content does not fit into one image (${layout.width}x${layout.height}, scaled ${width}x${height})`,
+    );
+  }
   const canvas = module.createCanvas(width, height);
   try {
     const context = canvas.getContext('2d');

@@ -13,6 +13,10 @@ import {
   DESIGN_WIDTH,
   label,
   LIGHT_THEME,
+  MAX_OUTPUT_HEIGHT,
+  MAX_OUTPUT_WIDTH,
+  MAX_PIXELS,
+  MIN_OUTPUT_WIDTH,
   mono,
   PAGE_PADDING,
   sans,
@@ -316,14 +320,31 @@ function podiumBlock(context: LayoutContext, podium: PodiumEntry[]): Block {
 // Cross table
 // ---------------------------------------------------------------------------------------------------------------
 
-function crossBlock(context: LayoutContext, cross: CrossModel): Block {
+const CROSS_GAP = 4;
+const MIN_CROSS_CELL = 44;
+const MAX_CROSS_CELL = 140;
+/** With less room than this the names in front of the rows would be cut to a few letters. */
+const MIN_CROSS_LABEL = 150;
+
+/** The widths of a cross table of `count` teams, null when it does not fit on the page (from 21 teams on). */
+export function crossTableWidths(count: number): { cellWidth: number; labelWidth: number } | null {
+  if (count < 1) return null;
+  const wanted = Math.floor((CONTENT_WIDTH - 260) / count) - CROSS_GAP;
+  const cellWidth = Math.max(MIN_CROSS_CELL, Math.min(MAX_CROSS_CELL, wanted));
+  const labelWidth = CONTENT_WIDTH - count * (cellWidth + CROSS_GAP);
+  return labelWidth >= MIN_CROSS_LABEL ? { cellWidth, labelWidth } : null;
+}
+
+function crossBlock(
+  context: LayoutContext,
+  cross: CrossModel,
+  { cellWidth, labelWidth }: { cellWidth: number; labelWidth: number },
+): Block {
   return block(context, (d) => {
     const { colors, accent, radius } = d.theme;
     const top = sectionTitle(d, 'CROSS TABLE', 'ROW TEAM AGAINST COLUMN TEAM');
     const count = cross.teams.length;
-    const gap = 4;
-    const cellWidth = Math.max(44, Math.min(140, Math.floor((CONTENT_WIDTH - 260) / count) - gap));
-    const labelWidth = CONTENT_WIDTH - count * (cellWidth + gap);
+    const gap = CROSS_GAP;
     const hasSub = cross.cells.some((row) => row.some((cell) => cell?.sub));
     const cellHeight = hasSub ? 58 : 46;
     const headHeight = 30;
@@ -381,7 +402,7 @@ function crossBlock(context: LayoutContext, cross: CrossModel): Block {
         if (!cell) return;
         const small = cell.main === 'LIVE' || cell.main === 'open';
         const won = cell.tone === 'win';
-        const mainFont = small ? label(14, 'bold') : mono(mainSize, won ? 'bold' : 'normal');
+        const mainFont = small ? label(cellWidth >= 56 ? 14 : 12, 'bold') : mono(mainSize, won ? 'bold' : 'normal');
         const color = won || live ? colors.ink : cell.tone === 'draw' ? colors.text : colors.textMuted;
         const subFont = mono(15);
         const sub = cell.sub && d.width(cell.sub, subFont) <= cellWidth - 8 ? cell.sub : undefined;
@@ -411,7 +432,8 @@ export function contentBlocks(context: LayoutContext, model: TournamentViewModel
   const blocks: Block[] = [];
   for (const warning of model.warnings) blocks.push(warningBlock(context, warning));
   if (model.podium && model.podium.length > 0) blocks.push(podiumBlock(context, model.podium));
-  if (model.cross) blocks.push(crossBlock(context, model.cross));
+  const crossWidths = model.cross && crossTableWidths(model.cross.teams.length);
+  if (model.cross && crossWidths) blocks.push(crossBlock(context, model.cross, crossWidths));
   // The bracket first, the table below it. With the cross table the tree is only the final.
   if (model.tree) blocks.push(...treeBlocks(context, model.tree));
   if (model.table && model.table.rows.length > 0) blocks.push(tableBlock(context, model.table));
@@ -471,7 +493,7 @@ export function paginate(
     return {
       width: DESIGN_WIDTH,
       height,
-      scale: options.scale,
+      scale: limitedScale(options.scale, height),
       theme: options.theme.name,
       background: options.theme.colors.paper,
       nodes,
@@ -481,8 +503,20 @@ export function paginate(
 
 export const scaleFor = (width: number | undefined): number => {
   const wanted = width !== undefined && Number.isFinite(width) ? Math.round(width) : DESIGN_WIDTH;
-  return Math.min(4000, Math.max(300, wanted)) / DESIGN_WIDTH;
+  return Math.min(MAX_OUTPUT_WIDTH, Math.max(MIN_OUTPUT_WIDTH, wanted)) / DESIGN_WIDTH;
 };
+
+/**
+ * The scale for a page of this height: the wanted one, or less where the image would have more than MAX_PIXELS or
+ * be taller than MAX_OUTPUT_HEIGHT. A page that would have to be narrower than MIN_OUTPUT_WIDTH for that is left to
+ * the painter, which refuses it.
+ */
+export function limitedScale(wanted: number, height: number): number {
+  const allowed = Math.min(Math.sqrt(MAX_PIXELS / (DESIGN_WIDTH * height)), MAX_OUTPUT_HEIGHT / height);
+  if (wanted <= allowed) return wanted;
+  // Whole pixels, rounded down in both directions.
+  return Math.max(1, Math.floor(allowed * DESIGN_WIDTH) - 1) / DESIGN_WIDTH;
+}
 
 export const maxHeightFor = (maxHeight: number | undefined): number =>
   maxHeight !== undefined && Number.isFinite(maxHeight) ? Math.max(600, Math.floor(maxHeight)) : DEFAULT_MAX_HEIGHT;
@@ -516,7 +550,9 @@ export function buildTournamentLayout(
   state: TournamentState,
   options: LayoutOptions & { measure: MeasureText },
 ): ImageLayout[] {
-  const model = buildViewModel(state, options);
+  // A cross table that would not fit: the tree shows the same encounters for any number of teams.
+  const view = options.view === 'crossTable' && !crossTableWidths(state.teams.length) ? 'tree' : options.view;
+  const model = buildViewModel(state, { ...options, view });
   return pagesOf(model.header, (context) => contentBlocks(context, model), options);
 }
 

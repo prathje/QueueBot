@@ -136,11 +136,15 @@ export interface LayoutOptions {
   now: number;
   /**
    * 'tree' (also 'auto', the default): the bracket, every encounter of every round as a box, the final at the far
-   * right. 'crossTable': teams x teams in place of the rounds, round robin only (a Swiss tournament gets the tree).
+   * right. 'crossTable': teams x teams in place of the rounds, round robin of up to 20 teams only (a Swiss
+   * tournament and a bigger field, whose table would not fit, get the tree).
    */
   view?: TournamentView;
   labels?: ImageLabels;
-  /** Width of the PNG in pixels. Default 1200. The design is always laid out 1200 wide and scaled. */
+  /**
+   * Width of the PNG in pixels, 300 to 2400 (other values are clamped). Default 1200. The design is always laid
+   * out 1200 wide and scaled. An image that would have more than 12 million pixels comes out narrower.
+   */
   width?: number;
   /** Tallest page in design pixels before the content is split into several images. Default 2200. */
   maxHeight?: number;
