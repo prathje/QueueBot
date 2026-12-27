@@ -28,6 +28,7 @@ export const REVERTIBLE_EVENT_TYPES: ReadonlyArray<EventType> = [
   'playerWithdrawn',
   'playerSubstituted',
   'playerReinstated',
+  'placeFilled',
   'standbyAdded',
   'settingsChanged',
   'swissRoundAdded',
@@ -144,6 +145,8 @@ interface OpenPlace {
 interface Replaying {
   index: number;
   open: OpenPlace[];
+  /** Whether the place stays open for the council, see `placesStayOpen` of eventReverted. */
+  staysOpen(place: OpenPlace): boolean;
   /** Up to which event of the log this player was available, going by the reverts; null: there is no revert after this. */
   untilFor(playerId: string, index: number): number | null;
 }
@@ -160,7 +163,7 @@ function putInto(draft: Draft, team: Draft['teams'][number], index: number, play
   draft.standby = draft.standby.filter((player) => player !== playerId);
 }
 
-/** Takes a player out of a team they are only in because of a revert: the place is filled at once. */
+/** Takes a player out of a team they are only in because of a revert: the place is open at once. */
 function vacate(team: Draft['teams'][number], playerId: string, { index, open }: Replaying): void {
   const place = team.players.indexOf(playerId);
   team.players.splice(place, 1);
@@ -169,14 +172,19 @@ function vacate(team: Draft['teams'][number], playerId: string, { index, open }:
 }
 
 /**
- * Fills the open places whose revert has been reached: as with any player who is out, the next standby player takes the
- * place, or the team is withdrawn. Where nothing is left to play the place stays empty. Going by the moment of the
- * revert (not by the moment the player went out, nor by the end of the log) keeps everything that was played, and what
- * comes later in the log changes nothing about it.
+ * Settles the open places whose revert has been reached. The team is short of a player from then on, and the council
+ * decides who gets the place. In logs from before that (see `placesStayOpen` of eventReverted) the next standby player
+ * takes the place, or the team is withdrawn. Where nothing is left to play the place stays empty. Going by the moment
+ * of the revert (not by the moment the player went out, nor by the end of the log) keeps everything that was played,
+ * and what comes later in the log changes nothing about it.
  */
 function fillOpenPlaces(draft: Draft, replaying: Replaying, event: TournamentEvent): void {
   for (const place of [...replaying.open]) {
     if (place.until > replaying.index) continue;
+    if (replaying.staysOpen(place)) {
+      replaying.open.splice(replaying.open.indexOf(place), 1);
+      continue;
+    }
     const phase = getPhase({ ...draft, events: [] });
     if (phase === 'completed' || phase === 'cancelled') continue;
     replaying.open.splice(replaying.open.indexOf(place), 1);
@@ -479,6 +487,34 @@ function reduce(draft: Draft, event: TournamentEvent, replaying?: Replaying): To
       return null;
     }
 
+    case 'placeFilled': {
+      const team = findTeam(event.teamId);
+      if (!team) return fail('unknownTeam', `unknown team ${event.teamId}`);
+      if (draft.teams.some((candidate) => candidate.players.includes(event.playerId))) {
+        return fail('playerAlreadyInTeam', `player ${event.playerId} already plays in a team`);
+      }
+      const { teamSize } = resolveSettings({ gamemode: draft.config.gamemodeSettings, tournament: draft.settings });
+      if (team.players.length >= teamSize) return fail('teamFull', `team ${team.id} is complete`);
+      if (!isAvailable(draft, event.playerId, true)) {
+        const until = replaying?.untilFor(event.playerId, replaying.index) ?? null;
+        // How they came to be on standby was taken back since: they had the place up to then, now it is open again.
+        if (!replaying || until === null || until <= replaying.index) {
+          return fail('unknownPlayer', `player ${event.playerId} is not on standby`);
+        }
+        if (team.players.length + replaying.open.filter((open) => open.teamId === team.id).length >= teamSize) {
+          return fail('teamFull', `team ${team.id} is complete`);
+        }
+        replaying.open.push({ teamId: team.id, index: team.players.length, wanted: event.playerId, until });
+        return null;
+      }
+      putInto(draft, team, team.players.length, event.playerId);
+      if (replaying) {
+        const places = replaying.open.filter((open) => open.teamId === team.id);
+        if (places.length > teamSize - team.players.length) replaying.open.splice(replaying.open.indexOf(places[0]), 1);
+      }
+      return null;
+    }
+
     case 'standbyAdded':
       if (!draft.layout && draft.teams.length === 0) return fail('wrongPhase', 'the teams are not made yet');
       if (draft.standby.includes(event.playerId))
@@ -550,6 +586,31 @@ function reduce(draft: Draft, event: TournamentEvent, replaying?: Replaying): To
   }
 }
 
+/** How many players each team has, with the places that are only open until a revert is reached. */
+const strengths = (draft: Draft, open: readonly OpenPlace[] = []): Map<string, number> =>
+  new Map(
+    draft.teams.map((team) => [team.id, team.players.length + open.filter((place) => place.teamId === team.id).length]),
+  );
+
+/** Keeps `shortSince` of the teams: `before` is how many players they had before this event. */
+function noteShortTeams(
+  draft: Draft,
+  before: ReadonlyMap<string, number>,
+  event: TournamentEvent,
+  open: readonly OpenPlace[] = [],
+): void {
+  for (const [teamId, now] of strengths(draft, open)) {
+    const was = before.get(teamId);
+    if (was === undefined || was === now) continue;
+    const team = draft.teams.find((candidate) => candidate.id === teamId)!;
+    if (now < was) team.shortSince = { eventId: event.id, at: event.at };
+    else if (team.shortSince) {
+      const { teamSize } = resolveSettings({ gamemode: draft.config.gamemodeSettings, tournament: draft.settings });
+      if (now >= teamSize) delete team.shortSince;
+    }
+  }
+}
+
 function addFormer(team: { formerPlayers: string[] }, playerId: string): void {
   if (!team.formerPlayers.includes(playerId)) team.formerPlayers.push(playerId);
 }
@@ -614,7 +675,7 @@ function availability(
  * 2. The remaining events are applied in order. An event that no longer applies (because something it built on
  *    is reverted now) is skipped and listed in `skipped`; it applies again as soon as its basis is back.
  *    One exception: who was replaced in a team is out even if whoever was to replace them is not available any more.
- *    From the revert on, the next standby player has the place, or the team is withdrawn (see fillOpenPlaces).
+ *    From the revert on, their place is open (see fillOpenPlaces).
  *
  * The result only depends on the arguments, so replaying a stored log after a restart gives the same state.
  */
@@ -636,9 +697,20 @@ export function replay(config: TournamentConfig, events: readonly TournamentEven
     if (event.type === 'eventReverted' && !invalid.has(index) && !off.has(event.id)) off.add(event.targetId);
   }
 
-  const replaying: Replaying = { index: 0, open: [], untilFor: availability(events, invalid) };
+  const untilFor = availability(events, invalid);
+  const replaying: Replaying = {
+    index: 0,
+    open: [],
+    untilFor,
+    staysOpen: ({ wanted, until }) => {
+      const revert = events[until]?.type === 'eventReverted' ? until : untilFor(wanted, until);
+      const event = revert === null ? undefined : events[revert];
+      return event?.type === 'eventReverted' && event.placesStayOpen === true;
+    },
+  };
   events.forEach((event, index) => {
     replaying.index = index;
+    const before = strengths(draft, replaying.open);
     const invalidCode = invalid.get(index);
     if (invalidCode) {
       draft.skipped.push({ eventId: event.id, code: invalidCode });
@@ -649,6 +721,7 @@ export function replay(config: TournamentConfig, events: readonly TournamentEven
       if (error) draft.skipped.push({ eventId: event.id, code: error.code });
     }
     if (replaying.open.length > 0) fillOpenPlaces(draft, replaying, event);
+    noteShortTeams(draft, before, event, replaying.open);
   });
 
   return { ...draft, events: events.map((event) => structuredClone(event)) };
@@ -673,8 +746,10 @@ export function applyEvent(state: TournamentState, event: TournamentEvent): Appl
   }
   const { events, ...rest } = state;
   const draft = copyForChange(rest);
+  const before = strengths(draft);
   const error = reduce(draft, event);
   if (error) return { ok: false, error };
+  noteShortTeams(draft, before, event);
   return { ok: true, state: { ...draft, events: [...events, structuredClone(event)] } };
 }
 

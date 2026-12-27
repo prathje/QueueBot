@@ -33,7 +33,7 @@ import type { MatchExtraAccess } from '../../services/match_handler';
 import type { GamemodeConfig } from '../../types';
 import { cancelTournament, finaliseTeams, freezeLayout, recordNoShow } from '../commands';
 import { inlineName, plainName } from '../format';
-import { getFinalRanking, getPhase } from '../queries';
+import { getFinalRanking, getPhase, isShort } from '../queries';
 import { applyEvents, replay } from '../reducer';
 import { resolveSettings, validateSettingsPatch } from '../settings';
 import type { TournamentKind, TournamentRecord, TournamentStore } from '../storage/types';
@@ -64,6 +64,7 @@ import {
   memberOf,
   NOT_COUNCIL,
   Panel,
+  PLACE_ACTION,
   RefusedError,
 } from './council';
 import { MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './start_times';
@@ -486,6 +487,10 @@ export class TournamentService {
       council(({ interaction, tournamentId, arg }) => this.desk.startUndo(interaction.user.id, tournamentId, arg)),
     );
     this.actions.set(
+      PLACE_ACTION,
+      council(({ interaction, tournamentId, arg }) => this.desk.startPlace(interaction.user.id, tournamentId, arg)),
+    );
+    this.actions.set(
       'cf',
       council(({ interaction, tournamentId, arg }) => this.desk.step(interaction, tournamentId, arg)),
     );
@@ -608,7 +613,7 @@ export class TournamentService {
         drain: () => this.ports.drain(),
         resultsChannel: () => this.ports.resultsChannel(),
       },
-      tellCouncil: (tournamentId, content, undo) => this.desk.tell(tournamentId, content, undo),
+      tellCouncil: (tournamentId, content, undo, places) => this.desk.tell(tournamentId, content, undo, places),
       lounge: () => this.lounge(),
       moveFailed: (tournamentId, missing) => this.desk.voiceProblem(tournamentId, missing),
       weeklyChannel: (meta) => this.weeklyChannel(meta),
@@ -1065,37 +1070,32 @@ export class TournamentService {
               result.decision,
             );
             break;
-          case 'substituted': {
-            const goesOn = result.match?.then === 'goesOn';
-            answer = TEXT.droppedSubstituted(record.name, goesOn);
+          case 'teamShort': {
+            answer = TEXT.droppedShort(record.name, result.match?.then === 'goesOn');
             await this.desk.tell(
               record.id,
-              `🔁 <@${playerId}> withdrew from **${inlineName(teamName, 60)}** (${inlineName(record.name, 100)}). ` +
-                `Standby player <@${result.substitute}> takes the place automatically. ${this.matchNote(result)}` +
-                'Recorded as a mid-event drop.',
+              `🚪 <@${playerId}> withdrew from **${inlineName(teamName, 60)}** (${inlineName(record.name, 100)}): the ` +
+                `team is short of a player. ${this.matchNote(result)}Recorded as a mid-event drop.`,
               result.decision,
             );
-            if (result.substitute) {
-              this.dmLater([result.substitute], TEXT.substitutedInDm(record.name, teamName, goesOn));
-            }
+            this.dmLater(
+              (result.team?.players ?? []).filter((mate) => mate !== playerId),
+              TEXT.teamShortDm(record.name, teamName),
+            );
             break;
           }
           default:
             answer = TEXT.droppedTeamOut(record.name);
             await this.desk.tell(
               record.id,
-              `🚪 <@${playerId}> withdrew from **${inlineName(teamName, 60)}** (${inlineName(record.name, 100)}) and ` +
-                `nobody can take the place: the team is out and forfeits what it was playing. ${this.matchNote(result)}` +
+              `🚪 <@${playerId}> withdrew from **${inlineName(teamName, 60)}** (${inlineName(record.name, 100)}). ` +
+                `Nobody is left in the team: it is out and forfeits what it was playing. ${this.matchNote(result)}` +
                 'Recorded as a mid-event drop.',
               result.decision,
             );
-            this.dmLater(
-              (result.team?.players ?? []).filter((mate) => mate !== playerId),
-              TEXT.teamOutDm(record.name, teamName),
-            );
         }
         console.log(`Tournament ${record.id}: ${playerId} withdrew (${result.kind})`);
-        // The match of the team ends (or restarts with the substitute) right away, and the queue block follows.
+        // The match of the team ends right away should it not have begun, and the queue block follows.
         try {
           snapshot = await this.play(snapshot);
           if (snapshot.meta.phase === 'completed') await this.finishCompletion(snapshot);
@@ -1118,15 +1118,15 @@ export class TournamentService {
     const { game, then } = match;
     const link = game.channelId ? ` (<#${game.channelId}>)` : '';
     if (game.playedMs === null) {
-      return then === 'restarts'
-        ? `Their match${link} had not begun: it starts again with the new player. `
+      return then === 'waits'
+        ? `Their match${link} had not begun: it starts again when the place is filled. `
         : `Their match${link} had not begun. `;
     }
     const stood = `At that moment their game${link} had been running for ${gameDurationText(game.playedMs)}, votes: ${votesText(game)}. `;
     if (then !== 'goesOn') return stood;
     return (
-      `${stood}It is played to its end by the players who started it; who withdrew casts no more vote, and the new ` +
-      'player joins from the next game on. ' +
+      `${stood}It is played to its end by the players who started it; who withdrew casts no more vote, and ` +
+      'whoever gets the place joins from the next game on. ' +
       (canStillBeDecided(game.votes, game.players, game.retired)
         ? ''
         : `⚠️ **The remaining votes cannot make a majority any more.** ${howToDecide(match.matchId)} `)
@@ -3162,6 +3162,8 @@ export class TournamentService {
         texts.set(playerId, TEXT.broughtInDm(name, after.standby.indexOf(playerId) + 1));
       else if (!is && !after.standby.includes(playerId)) texts.set(playerId, TEXT.removedByCouncilDm(name));
       else if (!is && was) texts.set(playerId, TEXT.standbyDm(name, after.standby.indexOf(playerId) + 1));
+      else if (is && was && isShort(after, is.id) && is.players.length < was.players.length)
+        texts.set(playerId, TEXT.teamShortDm(name, is.name));
       else if (is && was && is.withdrawn && !was.withdrawn) texts.set(playerId, TEXT.teamOutByCouncilDm(name, is.name));
       else if (is && was && !is.withdrawn && was.withdrawn) texts.set(playerId, TEXT.teamBackDm(name, is.name));
     }

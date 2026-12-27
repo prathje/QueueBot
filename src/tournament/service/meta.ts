@@ -105,6 +105,8 @@ export interface RunMeta {
   announced: Record<string, string | null>;
   /** The maps the players chose. Absent: the pool of the queue. */
   mapPool?: string[];
+  /** For which open place (the event since which it is open) of a team the council was asked who gets it, by team. */
+  askedFor?: Record<string, string>;
   /** Set when the tournament is over: the finishing work (announcements, DMs, clean-up) is done once. */
   completion?: { at: number; playersNotified?: boolean };
 }

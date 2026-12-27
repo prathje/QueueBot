@@ -144,3 +144,14 @@ export async function expectRatingsFollowLog(world: World, stored = lastTourname
   await world.drive((world.bot as any).gamemodes.get('duel').recomputeRatings());
   expect(ratingRows(world)).toEqual(now);
 }
+
+/** The newest question to the council who gets the open place of a team. */
+export const placeQuestion = (world: World): EmulatedMessage => postWith(world, 'is short of a player (left:');
+
+/** Gives the open place to a standby player with the button under the question; the first of them unless named. */
+export async function fillOpenPlace(world: World, member: ScriptedPlayer, name?: string): Promise<InteractionResult> {
+  const label = name === undefined ? /^Replace with/ : `Replace with ${name}`;
+  const done = await confirmMenu(world, member, await member.click(placeQuestion(world), label));
+  if (!done.content.startsWith('✅')) throw new Error(`Not filled: ${done.content}`);
+  return done;
+}

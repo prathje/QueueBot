@@ -237,7 +237,7 @@ describe('undo restores what was there', () => {
     const team = stateOf(world).teams[0];
     const [out] = team.players;
     const [s1] = stateOf(world).standby;
-    await decide(world, judge, 'Players & teams', [team.id, `p:${out}`, 'remove:other'], { reason: 'late' });
+    await decide(world, judge, 'Players & teams', [team.id, `p:${out}`, `sub:${s1}`]);
     const first = lastPost(world);
     await decide(world, judge, 'Players & teams', [team.id, `p:${s1}`, 'remove:banned']);
     await undo(world, deputy, first);
@@ -250,7 +250,7 @@ describe('undo restores what was there', () => {
     const team = stateOf(world).teams[0];
     const [out] = team.players;
     const s1 = world.playerById(stateOf(world).standby[0]);
-    await decide(world, judge, 'Players & teams', [team.id, `p:${out}`, 'remove:other'], { reason: 'late' });
+    await decide(world, judge, 'Players & teams', [team.id, `p:${out}`, `sub:${s1.id}`]);
     const first = lastPost(world);
     const asked = await s1.click(statusMessage(world), 'Withdraw');
     await s1.click(asked.message!, 'Yes, withdraw me');

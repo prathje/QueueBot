@@ -175,6 +175,8 @@ export interface TeamState {
   seed: number;
   premade: boolean;
   withdrawn: boolean;
+  /** The event since which a player is missing. Absent: complete, or it never lost one. */
+  shortSince?: { eventId: EventId; at: Timestamp };
 }
 
 export interface FrozenLayout {
@@ -393,6 +395,8 @@ export type EventBody =
   | { type: 'playerSubstituted'; teamId: TeamId; out: PlayerId; in: PlayerId; standby?: true; reason?: string }
   /** A former player of the team (withdrawn or substituted out) is back in it. */
   | { type: 'playerReinstated'; teamId: TeamId; playerId: PlayerId; reason?: string }
+  /** A standby player gets a place that somebody has left. Nothing but the council does this. */
+  | { type: 'placeFilled'; teamId: TeamId; playerId: PlayerId; reason?: string }
   /** Somebody who is in no team waits for a place, at the end of the standby list. */
   | { type: 'standbyAdded'; playerId: PlayerId; reason?: string }
   | { type: 'settingsChanged'; target: SettingsTarget; patch: SettingsPatch; reason?: string }
@@ -410,7 +414,11 @@ export type EventBody =
       note?: string;
     }
   | { type: 'warningAcknowledged'; warning: WarningKind; finalists: TeamId[]; topTwo: TeamId[]; reason?: string }
-  | { type: 'eventReverted'; targetId: EventId; reason?: string };
+  /**
+   * `placesStayOpen`: a place in a team that opens with this stays open until the council fills it. Without it (in logs
+   * from before substitutions were left to the council) the next standby player gets it, or the team is out.
+   */
+  | { type: 'eventReverted'; targetId: EventId; placesStayOpen?: true; reason?: string };
 
 export type TournamentEvent = EventBase & EventBody;
 export type EventType = EventBody['type'];

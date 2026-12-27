@@ -133,7 +133,7 @@ it('R2 undoing "bring in as standby" does not bring a banned player back into th
   await decide(world, judge, 'Players & teams', ['standby', `admit:${eve.id}`]);
   const admitted = postWith(world, 'in as a standby player');
   const team = stateOf(world).teams.find((t) => t.players.includes(ann.id))!;
-  await decide(world, judge, 'Players & teams', [team.id, `p:${ann.id}`, 'remove:banned']);
+  await decide(world, judge, 'Players & teams', [team.id, `p:${ann.id}`, `sub:${eve.id}`]);
   expect(stateOf(world).teams.find((t) => t.id === team.id)!.players).toEqual([eve.id]);
   await undo(world, judge, admitted);
   const now = stateOf(world).teams.find((t) => t.id === team.id)!;
@@ -152,7 +152,7 @@ it('R3 a mate who leaves does not cost an elected player the council seat', asyn
   const asked = await mate.click(statusMessage(world), 'Withdraw');
   await mate.click(asked.message!, asked.message!.buttons[0].label);
   await world.advance(2 * TICK_MS);
-  expect(stateOf(world).teams.find((t) => t.id === team.id)!.withdrawn).toBe(true);
+  expect(stateOf(world).teams.find((t) => t.id === team.id)!.players).toEqual([ann.id]);
   expect(inCouncil(ann)).toBe(true);
 });
 

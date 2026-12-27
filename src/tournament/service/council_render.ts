@@ -6,7 +6,7 @@
 import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder } from 'discord.js';
 import { encounterOutcome } from '../encounter';
 import { formatDuration, inlineName } from '../format';
-import { getFinalRanking, getPhase, getStandings, getWarnings, totalRounds } from '../queries';
+import { getFinalRanking, getPhase, getStandings, getWarnings, isShort, totalRounds } from '../queries';
 import { isRevertible } from '../reducer';
 import { getSchedule } from '../schedule';
 import type { TournamentRecord } from '../storage/types';
@@ -49,6 +49,8 @@ const SETTING_NAMES: Record<string, string> = {
   readyTimeoutSeconds: 'time to ready up',
   mapSelection: 'map selection',
   onReadyTimeout: 'when a team is not ready',
+  shortTeamWaitMinutes: 'wait for a team that is short of a player',
+  maxMissedReadyUps: 'missed ready-ups until a team is out',
   voteGraceMinutes: 'grace after the time limit',
   maxParallelEncounters: 'matches at the same time',
   maxDurationMinutes: 'time cap',
@@ -126,6 +128,8 @@ export function describeEvent(state: TournamentState, event: TournamentEvent): s
       return `replaced ${mention(event.out)} by ${mention(event.in)} in **${teamLabel(state, event.teamId)}**`;
     case 'playerReinstated':
       return `brought ${mention(event.playerId)} back into **${teamLabel(state, event.teamId)}**`;
+    case 'placeFilled':
+      return `gave ${mention(event.playerId)} the open place in **${teamLabel(state, event.teamId)}**`;
     case 'standbyAdded':
       return `brought ${mention(event.playerId)} in as a standby player`;
     case 'settingsChanged':
@@ -368,6 +372,9 @@ export function teamLines(before: TournamentState, after: TournamentState): stri
     return [
       ...(goes.length > 0 ? [`${list(goes)} ${goes.length === 1 ? 'leaves' : 'leave'} ${name}.`] : []),
       ...(comes.length > 0 ? [`${list(comes)} ${comes.length === 1 ? 'plays' : 'play'} for ${name} then.`] : []),
+      ...(isShort(after, team.id) && !isShort(before, team.id)
+        ? [`${name} is short of a player then: you decide who gets the place.`]
+        : []),
       ...(team.withdrawn && !old.withdrawn ? [`${name} is out then.`] : []),
       ...(!team.withdrawn && old.withdrawn ? [`${name} is back in the tournament.`] : []),
     ];
@@ -429,6 +436,8 @@ function publicText(state: TournamentState, event: TournamentEvent): string | nu
       return `${mention(event.in)} plays for ${mention(event.out)} in **${teamLabel(state, event.teamId, 40)}**`;
     case 'playerReinstated':
       return `${mention(event.playerId)} is back in **${teamLabel(state, event.teamId, 40)}**`;
+    case 'placeFilled':
+      return `${mention(event.playerId)} plays for **${teamLabel(state, event.teamId, 40)}** now`;
     case 'standbyAdded':
       return `${mention(event.playerId)} is a standby player now`;
     case 'settingsChanged':

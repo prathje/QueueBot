@@ -290,7 +290,7 @@ describe('the undo of a replacement', () => {
     const judge = appoint(world, 'judge');
     await decide(world, judge, 'Players & teams', ['standby', `admit:${eve.id}`]);
     const team = stateOf(world).teams.find(({ players: [first] }) => first === ann.id)!;
-    await decide(world, judge, 'Players & teams', [team.id, `p:${ann.id}`, 'remove:banned']);
+    await decide(world, judge, 'Players & teams', [team.id, `p:${ann.id}`, `sub:${eve.id}`]);
     const teamNow = () => stateOf(world).teams.find(({ id }) => id === team.id)!;
     expect(teamNow().players).toEqual([eve.id]);
     const admitted = postWith(world, 'in as a standby player');
@@ -300,13 +300,13 @@ describe('the undo of a replacement', () => {
 
     const panel = await judge.click(admitted, 'Undo');
     expect(panel.text).toContain(`<@${eve.id}> leaves`);
-    expect(panel.text).toContain('is out then');
+    expect(panel.text).toContain('is short of a player then');
     expect(panel.text).not.toContain(`<@${ann.id}> plays`);
     await confirmMenu(world, judge, panel);
-    await world.advance(5 * MINUTE);
-    expect(teamNow()).toMatchObject({ players: [], withdrawn: true });
+    await world.advance(MINUTE);
+    expect(teamNow()).toMatchObject({ players: [], withdrawn: false });
     for (const action of ['e', 'c', 'w', 'es', 'undo:m1']) await press(ann, action);
-    await world.advance(5 * MINUTE);
+    await world.advance(MINUTE);
     expect(teamNow().players).toEqual([]);
     expect(liveMatches(world).some((match) => match.players.includes(ann))).toBe(false);
 
@@ -334,7 +334,7 @@ describe('seats and leaving', () => {
     const { ann, mate } = await duo();
     await leave(mate);
     await world.advance(5 * MINUTE);
-    expect(stateOf(world).teams.find((team) => team.players.includes(ann.id))?.withdrawn).toBe(true);
+    expect(stateOf(world).teams.find((team) => team.players.includes(ann.id))?.players).toEqual([ann.id]);
     expect(inCouncil(ann)).toBe(true);
     await playToEnd(world);
     await world.advance(10 * MINUTE);
@@ -347,8 +347,8 @@ describe('seats and leaving', () => {
     await leave(ann);
     await world.advance(5 * MINUTE);
     expect(inCouncil(ann)).toBe(false);
-    // The team is out: there is nothing left to leave, and nothing to win by trying.
-    expect((await mate.click(statusMessage(world), 'Withdraw')).content).toContain('not playing');
+    // The team is short of a player. When the mate leaves as well it is out; that gives nobody a seat.
+    await leave(mate);
     expect(inCouncil(mate)).toBe(false);
   });
 });

@@ -33,7 +33,7 @@ import {
 } from 'discord.js';
 import { randomBytes } from 'node:crypto';
 import type { MatchExtraAccess } from '../../services/match_handler';
-import { plainName } from '../format';
+import { inlineName, plainName } from '../format';
 import { replay } from '../reducer';
 import type { TournamentStore } from '../storage/types';
 import type { TournamentEvent, TournamentState } from '../types';
@@ -58,7 +58,7 @@ import { CouncilMeta, parseMeta, ServiceMeta } from './meta';
 import { customIdsOf, OwnPosts } from './own_posts';
 import type { LiveMatch } from './ports';
 import { capacityRulesOf, TEXT } from './render';
-import type { RunnerSnapshot } from './runner';
+import type { PlaceProposal, RunnerSnapshot } from './runner';
 import { PostRecord, seatActionsOf, seatsOf, withSeatAction } from './seat_record';
 import { isGone } from './status_message';
 import { withTimeout } from './timeout';
@@ -183,6 +183,11 @@ export const CONSOLE_ROOTS = [
   'warnings',
   'votes',
 ];
+
+/** The buttons that propose a standby player for a place: `<team>..<in>`, or `.<out>.<in>` for replacing somebody. */
+export const PLACE_ACTION = 'c_place';
+/** Discord: five rows of five buttons; one row is for Undo. */
+const MAX_PLACE_BUTTONS = 20;
 
 /** What `request` calls the sync of the decisions that belong to the gamemode. */
 const CYCLE = 'cycle';
@@ -313,6 +318,20 @@ export class CouncilDesk {
   /** An Undo button, or /tournament_undo. */
   async startUndo(userId: string, tournamentId: string, id: string | undefined): Promise<Panel> {
     return this.show(this.open(userId, tournamentId, ['undo', (id ?? '').trim().slice(0, 20)]));
+  }
+
+  /**
+   * A button under a message about a team that is short of a player: opens the console where the decision is confirmed.
+   * Whether it is still possible is decided there, as with every other step of a menu.
+   */
+  async startPlace(userId: string, tournamentId: string, arg: string | undefined): Promise<Panel> {
+    const [team = '', out = '', substitute = ''] = (arg ?? '').split('.');
+    const loaded = await loadLog(this.host.store, tournamentId);
+    if (!loaded) return TEXT.unknownTournament;
+    const teamId = out ? loaded.state.teams.find(({ players }) => players.includes(out))?.id : team;
+    if (!teamId) return `<@${inlineName(out, 20)}> is not in a team (any more): there is nobody to replace.`;
+    const step = out ? [`p:${out}`, `sub:${substitute}`] : [`fill:${substitute}`];
+    return this.show(this.open(userId, tournamentId, ['people', teamId, ...step]));
   }
 
   /** Something was pressed, picked or sent in an opened menu. */
@@ -703,23 +722,72 @@ export class CouncilDesk {
 
   /**
    * A note of the bot to the council. With `undo` it is the post about that decision and gets the button; if it does not
-   * go out, `sync` posts a plain one later. Never throws.
+   * go out, `sync` posts a plain one later. `places`: with a button for each standby player who could play for these
+   * teams. Never throws.
    */
-  async tell(tournamentId: string, content: string, undo?: string): Promise<void> {
+  async tell(
+    tournamentId: string,
+    content: string,
+    undo?: string,
+    places: readonly PlaceProposal[] = [],
+  ): Promise<void> {
     const channel = this.host.channel();
     if (!channel) {
       console.log(`[tournament council] ${content}`);
       return;
     }
     try {
+      const components = [
+        ...(places.length > 0 ? await this.placeRows(tournamentId, places) : []),
+        ...(undo ? [undoRow(tournamentId, undo)] : []),
+      ];
       const message = await channel.send({
         content: content.slice(0, 1800),
         allowedMentions: { parse: [] },
-        ...(undo ? { components: [undoRow(tournamentId, undo)] } : {}),
+        ...(components.length > 0 ? { components } : {}),
       });
       if (undo) this.posted.set(`${tournamentId}:${undo}`, { id: message.id, undone: false });
     } catch (error) {
       console.error('Could not post to the tournament council channel:', error);
+    }
+  }
+
+  /** "Replace with <standby>" for each standby player, in their order; as many as fit, the console has them all. */
+  private async placeRows(
+    tournamentId: string,
+    places: readonly PlaceProposal[],
+  ): Promise<ActionRowBuilder<ButtonBuilder>[]> {
+    try {
+      const ctx = await this.contextOf(tournamentId, true);
+      const name = (playerId: string): string => plainName(ctx?.names.get(playerId) || playerId, 30);
+      const buttons = (ctx?.state.standby ?? []).flatMap((substitute) =>
+        places.flatMap(({ teamId, out }) =>
+          out.length === 0
+            ? [{ arg: `${teamId}..${substitute}`, label: `Replace with ${name(substitute)}` }]
+            : out.map((playerId) => ({
+                arg: `.${playerId}.${substitute}`,
+                label: `Replace ${name(playerId)} with ${name(substitute)}`,
+              })),
+        ),
+      );
+      const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+      for (let index = 0; index < Math.min(buttons.length, MAX_PLACE_BUTTONS); index += 5) {
+        rows.push(
+          new ActionRowBuilder<ButtonBuilder>().addComponents(
+            buttons.slice(index, Math.min(index + 5, MAX_PLACE_BUTTONS)).map(({ arg, label }) =>
+              new ButtonBuilder()
+                .setCustomId(buttonId(tournamentId, PLACE_ACTION, arg))
+                .setLabel(label)
+                .setStyle(ButtonStyle.Primary),
+            ),
+          ),
+        );
+      }
+      return rows;
+    } catch (error) {
+      // The message matters more than its buttons.
+      console.error('Could not propose the standby players to the council:', error);
+      return [];
     }
   }
 

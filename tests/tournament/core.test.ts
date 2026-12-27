@@ -9,6 +9,8 @@ import {
   createTournament,
   dropSwissRound,
   encounterOutcome,
+  encountersWaitingForPlayers,
+  fillPlace,
   finaliseTeams,
   forfeitEncounter,
   freezeLayout,
@@ -45,6 +47,7 @@ import {
   makeConfig,
   makeTeams,
   MINUTE,
+  oldRevert,
   player,
   run,
   started,
@@ -609,7 +612,9 @@ describe('council actions and reverts', () => {
     const admitted = lastEvent(state);
     expect(state.standby).toEqual(['sub1', 'sub2', 'late']);
     state = run(state, substitutePlayer(state, { teamId: 'T1', out: 'T1a', in: 'late' }, council()));
-    state = run(state, revertEvent(state, { eventId: admitted.id }, council()));
+    const swapped = state;
+    // In a log from before the council decided about every place.
+    state = run(state, oldRevert(state, admitted.id));
     // The place they got by it goes to the next one: who was replaced stays out.
     expect(state.teams[0]).toMatchObject({ players: ['sub1', 'T1b'], formerPlayers: ['T1a'], withdrawn: false });
     expect(state.standby).toEqual(['sub2']);
@@ -621,9 +626,70 @@ describe('council actions and reverts', () => {
     state = run(state, revertEvent(state, { eventId: lastEvent(state).id }, council()));
     expect(state.teams[0].players).toEqual(['late', 'T1b']);
     expect(state.standby).toEqual(['sub1', 'sub2']);
+
+    // Now: the place is open, and nobody gets it by themselves.
+    state = run(swapped, revertEvent(swapped, { eventId: admitted.id }, council(T0 + 9)));
+    expect(state.teams[0]).toMatchObject({ players: ['T1b'], formerPlayers: ['T1a'], withdrawn: false });
+    expect(state.teams[0].shortSince).toEqual({ eventId: lastEvent(state).id, at: T0 + 9 });
+    expect(state.standby).toEqual(['sub1', 'sub2']);
+    expect(activeEncounters(state).map(({ encounter }) => encounter.id)).toEqual(['weekly:r1m2']);
+    state = run(state, fillPlace(state, { teamId: 'T1', playerId: 'sub2' }, council()));
+    expect(state.teams[0].players).toEqual(['T1b', 'sub2']);
+    expect(state.teams[0].shortSince).toBeUndefined();
+    expect(state.standby).toEqual(['sub1']);
+    expect(replay(state.config, state.events)).toEqual(state);
   });
 
-  it('without a standby player the team is out when the one who came for a removed player is taken back', () => {
+  it('a place that is open is filled by the council alone, and everything about it can be undone in any order', () => {
+    let state = adv(started(4));
+    expect(errorCode(fillPlace(state, { teamId: 'T1', playerId: 'sub1' }, council()))).toBe('teamFull');
+    state = run(state, withdrawPlayer(state, { playerId: 'T1a' }, player('T1a', T0 + 5)));
+    const left = lastEvent(state);
+    expect(state.teams[0]).toMatchObject({ players: ['T1b'], withdrawn: false });
+    expect(state.teams[0].shortSince).toEqual({ eventId: left.id, at: T0 + 5 });
+    expect(encountersWaitingForPlayers(state).map(({ id }) => id)).toEqual(['weekly:r1m1']);
+    expect(nextActionFor(state, 'T1b')).toMatchObject({ kind: 'waitForPlayer', shortTeamId: 'T1' });
+    expect(nextActionFor(state, 'T4a')).toMatchObject({ kind: 'waitForPlayer', shortTeamId: 'T1' });
+    for (const ctx of [player('sub1'), system()]) {
+      expect(errorCode(fillPlace(state, { teamId: 'T1', playerId: 'sub1' }, ctx))).toBe('notAllowed');
+    }
+    expect(errorCode(fillPlace(state, { teamId: 'T9', playerId: 'sub1' }, council()))).toBe('unknownTeam');
+    expect(errorCode(fillPlace(state, { teamId: 'T1', playerId: 'T2a' }, council()))).toBe('playerAlreadyInTeam');
+    expect(errorCode(fillPlace(state, { teamId: 'T1', playerId: 'T1a' }, council()))).toBe('unknownPlayer');
+
+    state = run(state, fillPlace(state, { teamId: 'T1', playerId: 'sub1' }, council()));
+    const filled = lastEvent(state);
+    expect(state.teams[0].players).toEqual(['T1b', 'sub1']);
+    // The withdrawal is undone: the player has the place, who got it waits again.
+    let back = run(state, revertEvent(state, { eventId: left.id }, council()));
+    expect(back.teams[0].players).toEqual(['T1a', 'T1b']);
+    expect(back.standby).toEqual(['sub1', 'sub2']);
+    back = run(back, revertEvent(back, { eventId: lastEvent(back).id }, council()));
+    expect(back.teams[0].players).toEqual(['T1b', 'sub1']);
+    // Only the filling is undone: open since the player left, as before.
+    state = run(state, revertEvent(state, { eventId: filled.id }, council()));
+    expect(state.teams[0].shortSince?.eventId).toBe(left.id);
+    expect(state.standby).toEqual(['sub1', 'sub2']);
+  });
+
+  it('who filled a place and is taken back leaves it open from then on, not from the beginning', () => {
+    let state = adv(started(4));
+    state = run(state, admitToStandby(state, { playerId: 'late' }, council()));
+    const admitted = lastEvent(state);
+    state = run(state, withdrawPlayer(state, { playerId: 'T1a' }, council(T0 + 1)));
+    state = run(state, fillPlace(state, { teamId: 'T1', playerId: 'late' }, council(T0 + 2)));
+    state = playRound(state, 1, ['A', 'A']);
+    state = run(state, revertEvent(state, { eventId: admitted.id }, council(T0 + 9)));
+    expect(encounterOutcome(state.encounters['weekly:r1m1'])).toMatchObject({ winner: 'A', by: 'games' });
+    expect(state.teams[0]).toMatchObject({ players: ['T1b'], withdrawn: false });
+    expect(state.teams[0].shortSince).toEqual({ eventId: lastEvent(state).id, at: T0 + 9 });
+    expect(state.standby).toEqual(['sub1', 'sub2']);
+    state = run(state, revertEvent(state, { eventId: lastEvent(state).id }, council()));
+    expect(state.teams[0].players).toEqual(['T1b', 'late']);
+    expect(state.teams[0].shortSince).toBeUndefined();
+  });
+
+  it('in an old log: without a standby player the team is out when the one who came for a removed player is taken back', () => {
     let state = adv(started(4));
     for (const playerId of ['sub1', 'sub2']) state = run(state, withdrawPlayer(state, { playerId }, council()));
     state = run(state, admitToStandby(state, { playerId: 'late' }, council()));
@@ -632,11 +698,11 @@ describe('council actions and reverts', () => {
     const swap = lastEvent(state);
     const inFavour = state;
     state = playRound(state, 1, ['A', 'A']);
-    state = run(state, revertEvent(state, { eventId: admitted.id }, council()));
+    state = run(state, oldRevert(state, admitted.id));
     expect(state.teams[0]).toMatchObject({ players: ['T1b'], withdrawn: true });
     // What was played stays played; only what is still open is forfeited, and that by the undo.
     expect(encounterOutcome(state.encounters['weekly:r1m1'])).toMatchObject({ winner: 'A', by: 'games' });
-    let open = run(inFavour, revertEvent(inFavour, { eventId: admitted.id }, council()));
+    let open = run(inFavour, oldRevert(inFavour, admitted.id));
     expect(state.encounters['weekly:r1m1'].forfeit).toBeNull();
     expect(open.encounters['weekly:r1m1'].forfeit).toMatchObject({ by: 'A', eventId: lastEvent(open).id });
     // Taking back the removal as well brings the player back, and the team with them.
@@ -645,14 +711,14 @@ describe('council actions and reverts', () => {
     expect(open.encounters['weekly:r1m1'].forfeit).toBeNull();
   });
 
-  it('a removed player who was brought in again is out when that is taken back', () => {
+  it('in an old log: a removed player who was brought in again is out when that is taken back', () => {
     let state = adv(started(4));
     state = run(state, substitutePlayer(state, { teamId: 'T1', out: 'T1a', in: 'sub1' }, council()));
     state = run(state, withdrawPlayer(state, { playerId: 'sub2' }, council()));
     state = run(state, admitToStandby(state, { playerId: 'T1a' }, council()));
     const admitted = lastEvent(state);
     state = run(state, substitutePlayer(state, { teamId: 'T2', out: 'T2a', in: 'T1a' }, council()));
-    state = run(state, revertEvent(state, { eventId: admitted.id }, council()));
+    state = run(state, oldRevert(state, admitted.id));
     expect(state.teams[1]).toMatchObject({ players: ['T2b'], withdrawn: true });
   });
 

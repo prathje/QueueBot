@@ -26,13 +26,12 @@ import {
   gameSettings,
   recordNoShow,
   reportGame,
-  substitutePlayer,
   withdrawPlayer,
   withdrawTeam,
 } from '../commands';
 import { encounterOutcome, nextGameNumber } from '../encounter';
 import { inlineName } from '../format';
-import { activeEncounters, currentSettings, getPhase, openEncounters, totalRounds } from '../queries';
+import { activeEncounters, currentSettings, getPhase, isShort, openEncounters, totalRounds } from '../queries';
 import type { AppendCache, TournamentRecord, TournamentStore } from '../storage/types';
 import type {
   CommandContext,
@@ -60,11 +59,19 @@ import {
   voteTimeoutMsOf,
 } from './running';
 import type { ServiceMeta } from './meta';
+import { BUSY, missedReadyUps, PLACE_OPEN, shortTeamsOf, WaitingEncounter, waitingEncounters } from './short_teams';
 import { VoiceMover } from './voice';
 
 export interface RunnerSnapshot {
   record: TournamentRecord;
   meta: ServiceMeta;
+}
+
+/** Proposed to the council with a message: a button per standby player who could play for this team. */
+export interface PlaceProposal {
+  teamId: string;
+  /** Whom they would replace; none of them: a place is open. */
+  out: readonly string[];
 }
 
 /** What the runner needs from the service that owns it. */
@@ -78,9 +85,9 @@ export interface RunnerHost {
   ports: TournamentPorts;
   /**
    * Posts to the council channel (at most once, never throws). `undo` is the id of the decision the post is about: it
-   * gets the button that takes it back.
+   * gets the button that takes it back. `places`: it also gets buttons for putting standby players into these teams.
    */
-  tellCouncil(tournamentId: string, content: string, undo?: string): Promise<void>;
+  tellCouncil(tournamentId: string, content: string, undo?: string, places?: readonly PlaceProposal[]): Promise<void>;
   lounge(): VoiceChannel | null;
   /** Tells the council, once per tournament, that players cannot be moved between voice channels. */
   moveFailed(tournamentId: string, missingPermission: boolean): void;
@@ -149,7 +156,10 @@ export interface GameSnapshot {
  * Something to say once the append it belongs to has gone through: to the council (with the decision it is about, if
  * that can be taken back), or to players by DM.
  */
-type Note = string | { council: string; undo: string | null } | { to: string[]; content: string };
+type Note =
+  | string
+  | { council: string; undo: string | null; places?: readonly PlaceProposal[] }
+  | { to: string[]; content: string };
 
 interface Outcome {
   entry: LiveEntry;
@@ -182,7 +192,9 @@ export type WithdrawalKind =
   /** The tournament is over, or the player's team is out already. */
   | 'over'
   | 'standby'
-  | 'substituted'
+  /** The team is short of a player now: the council decides who gets the place. */
+  | 'teamShort'
+  /** Nobody is left in the team: it is out. */
   | 'teamWithdrawn'
   | 'failed';
 
@@ -190,20 +202,18 @@ export interface WithdrawalResult {
   kind: WithdrawalKind;
   state: TournamentState | null;
   team?: TeamState;
-  /** The standby player who took the place. */
-  substitute?: string;
   /**
    * The team had a match when the player left: how it stood, and what became of it. 'goesOn': it was being played
-   * and is played to its end without a substitution; 'restarts': it had not begun and starts again with the new
-   * player; 'ends': the team is out.
+   * and is played to its end; 'waits': it had not begun and starts again when the place is filled; 'ends': the team is
+   * out.
    */
-  match?: { matchId: string; game: GameSnapshot; then: 'goesOn' | 'restarts' | 'ends' };
+  match?: { matchId: string; game: GameSnapshot; then: 'goesOn' | 'waits' | 'ends' };
   /** The decision in the log that this withdrawal is, for the button that takes it back. */
   decision?: string;
 }
 
 const SYSTEM = (now: number): CommandContext => ({ now, actor: 'system', role: 'system' });
-/** What only the council may do in the core (forfeits, substitutions), done by the bot on its behalf. */
+/** What only the council may do in the core (forfeits, withdrawing a team), done by the bot on its behalf. */
 const AS_COUNCIL = (now: number, actor: string = 'system'): CommandContext => ({ now, actor, role: 'council' });
 
 /** After this many failed attempts to store an outcome the administrators are told (it is still tried again). */
@@ -221,8 +231,6 @@ const DUE_TOLERANCE_MS = 5 * 1000;
 export const UNDECIDED_REMINDER_MS = 10 * 60 * 1000;
 export const MAX_UNDECIDED_REMINDERS = 6;
 
-/** The note of the no-show of a player who was still in another match, see waitForBusyPlayers. */
-const BUSY = 'still in another match when the game was due';
 /** The next game of an encounter starts at once; when it has not by then, the players go back to the lounge. */
 const KEEP_VOICE_MS = 60 * 1000;
 
@@ -340,6 +348,8 @@ export class TournamentRunner {
   private readonly excused = new Set<string>();
   /** Results the log has decided on but whose stored MatchResult does not say so yet, by match id. */
   private readonly unsettled = new Map<string, ResultVerdict>();
+  /** Since when this process watches the encounters that wait for a place to be filled, by tournament. */
+  private readonly watchingSince = new Map<string, number>();
   /** Things the council was told once (an encounter that waits). */
   private readonly told = new Set<string>();
   /** Tournaments whose stored results were compared with the log in this process. */
@@ -704,8 +714,9 @@ export class TournamentRunner {
   private async say(tournamentId: string, notes: readonly Note[]): Promise<void> {
     for (const note of notes) {
       if (typeof note === 'string') await this.host.tellCouncil(tournamentId, note);
-      else if ('council' in note) await this.host.tellCouncil(tournamentId, note.council, note.undo ?? undefined);
-      else this.host.dmLater(note.to, note.content);
+      else if ('council' in note) {
+        await this.host.tellCouncil(tournamentId, note.council, note.undo ?? undefined, note.places);
+      } else this.host.dmLater(note.to, note.content);
     }
   }
 
@@ -851,7 +862,7 @@ export class TournamentRunner {
   ): string | null {
     const now = this.host.now();
     const first = batch.events.length;
-    // In the final nobody is replaced (see standbyInUse), and the forfeit ends it anyway.
+    // The forfeit of the final ends the tournament: nothing follows for the team.
     const mainStage = standbyInUse(batch.state);
     const sides = [
       [lateA, entry.teamIdA],
@@ -881,10 +892,9 @@ export class TournamentRunner {
   }
 
   /**
-   * Who missed a ready-up is replaced by the next standby player for the rest of the tournament. Without one the team
-   * may go on, until its players have missed `maxMissedReadyUps` ready-ups: then it is withdrawn, so that it does not
-   * cost every opponent the waiting time. Ordinary events of the core, made on behalf of the council: the council can
-   * revert each of them.
+   * Who missed a ready-up keeps their place: only the council replaces somebody, and it is asked whether it wants to.
+   * After `maxMissedReadyUps` missed ready-ups the team is withdrawn, so that it does not cost every opponent the
+   * waiting time. An ordinary event of the core, made on behalf of the council, which can revert it.
    */
   private afterMissedReadyUp(
     batch: EventBatch,
@@ -893,90 +903,157 @@ export class TournamentRunner {
     late: readonly string[],
     notes: Note[],
   ): void {
-    const now = this.host.now();
-    const teamName = inlineName(this.teamName(batch.state, teamId), 60);
-    const where = inlineName(entry.title, 100);
-    let unreplaced = 0;
-    for (const playerId of late) {
-      const substitute = batch.state.standby[0];
-      const swapped =
-        substitute !== undefined &&
-        batch.run((current) =>
-          substitutePlayer(
-            current,
-            { teamId, out: playerId, in: substitute, reason: 'missed a ready-up; a standby player takes the place' },
-            AS_COUNCIL(now),
-          ),
-        ).ok;
-      if (!swapped) {
-        unreplaced++;
-        continue;
-      }
-      notes.push(
-        {
-          council:
-            `🔁 <@${playerId}> missed the ready-up of **${where}**: standby player <@${substitute}> plays for ` +
-            `**${teamName}** from the next match on.`,
-          undo: batch.events[batch.events.length - 1].id,
-        },
-        {
-          to: [playerId],
-          content:
-            `You did not ready up in time for **${where}**, so a standby player has taken your place in ` +
-            `**${teamName}**. You can join queues again. If this is a mistake, talk to the council.`,
-        },
-        {
-          to: [substitute],
-          content:
-            `🔁 You are no longer on standby: you play for **${teamName}** from their next match on. You get the ` +
-            'link to it by DM.',
-        },
-      );
-    }
-    if (unreplaced === 0) return;
-
-    const team = batch.state.teams.find((candidate) => candidate.id === teamId);
-    if (!team || team.withdrawn) return;
-    // Ready-ups, not players: two absent players in one match are one missed ready-up. Who was replaced took their
-    // misses with them.
-    const missed = new Set(
-      batch.state.noShows
-        .filter(
-          (noShow) =>
-            noShow.kind === 'missedReadyUp' &&
-            noShow.note !== BUSY &&
-            noShow.teamId === teamId &&
-            noShow.playerId !== undefined &&
-            team.players.includes(noShow.playerId),
-        )
-        .map((noShow) => noShow.encounterId),
-    ).size;
-    const limit = runSettingsOf(batch.state.encounters[entry.encounterId]?.settings ?? { extra: {} }).maxMissedReadyUps;
-    if (missed < limit) {
-      notes.push(
-        `**${teamName}** has missed ${missed} of at most ${limit} ready-ups and there is no standby player. After ` +
-          `${limit} the team is withdrawn.`,
-      );
-      return;
-    }
-    const withdrawn = batch.run((current) =>
-      withdrawTeam(current, { teamId, reason: `missed ${missed} ready-ups` }, AS_COUNCIL(now)),
-    );
-    if (!withdrawn.ok) return;
+    const name = `**${inlineName(this.teamName(batch.state, teamId), 60)}**`;
+    if (this.withdrawAfterMisses(batch, teamId, notes)) return;
+    const limit = this.missLimit(batch.state);
+    const waiting = batch.state.standby.length > 0;
     notes.push(
       {
         council:
-          `🚪 **${teamName}** is out: its players missed ${missed} ready-ups and there is no standby player. What it ` +
-          'still had to play is forfeited.',
+          `${name} has missed ${missedReadyUps(batch.state, teamId)} of at most ${limit} ready-ups; after ${limit} the ` +
+          `team is withdrawn. ${mentions(late)} ${late.length === 1 ? 'stays' : 'stay'} in the team unless you replace ` +
+          `them.${waiting ? '' : ' Nobody is on standby right now.'}`,
+        undo: null,
+        ...(waiting ? { places: [{ teamId, out: late }] } : {}),
+      },
+      {
+        to: [...late],
+        content:
+          `You did not ready up in time for **${inlineName(entry.title, 100)}**: your team ${name} forfeited it. After ` +
+          `${limit} missed ready-ups the team is out, and the council may replace you. If you cannot play on, press ` +
+          'Withdraw on the tournament message.',
+      },
+    );
+  }
+
+  private missLimit(state: TournamentState): number {
+    return runSettingsOf(currentSettings(state)).maxMissedReadyUps;
+  }
+
+  /** Withdraws a team that has missed too many ready-ups. Returns whether it is out. */
+  private withdrawAfterMisses(batch: EventBatch, teamId: string, notes: Note[]): boolean {
+    const team = batch.state.teams.find((candidate) => candidate.id === teamId);
+    if (!team || team.withdrawn) return true;
+    const missed = missedReadyUps(batch.state, teamId);
+    if (missed < this.missLimit(batch.state)) return false;
+    const reason = `missed ${missed} ready-ups`;
+    const withdrawn = batch.run((current) => withdrawTeam(current, { teamId, reason }, AS_COUNCIL(this.host.now())));
+    if (!withdrawn.ok) return false;
+    const name = `**${inlineName(team.name, 60)}**`;
+    notes.push(
+      {
+        council: `🚪 ${name} is out: it ${reason}. What it still had to play is forfeited.`,
         undo: batch.events[batch.events.length - 1].id,
       },
       {
         to: [...team.players],
         content:
-          `Your team **${teamName}** is out of the tournament: it missed ${missed} ready-ups and there was no standby ` +
-          'player. You can join queues again. If this is a mistake, talk to the council.',
+          `Your team ${name} is out of the tournament: it ${reason}. You can join queues again. If this is a mistake, ` +
+          'talk to the council.',
       },
     );
+    return true;
+  }
+
+  // --- teams that are short of a player ----------------------------------------------------------------------------
+
+  /** Asks the council, once for each open place, who gets it. */
+  private async askForPlayers(input: RunnerSnapshot, state: TournamentState): Promise<RunnerSnapshot> {
+    let snapshot = input;
+    const short = shortTeamsOf(state);
+    // Should the same place be open once more (an undo of an undo), the council is asked once more.
+    const filled = Object.keys(snapshot.meta.run?.askedFor ?? {}).filter((id) => !short.some((team) => team.id === id));
+    if (filled.length > 0) {
+      snapshot = await this.host.mutate(snapshot.record.id, (meta) => {
+        if (!meta.run?.askedFor) return null;
+        const left = Object.entries(meta.run.askedFor).filter(([id]) => !filled.includes(id));
+        return { ...meta, run: { ...meta.run, askedFor: Object.fromEntries(left) } };
+      });
+    }
+    for (const team of short) {
+      const place = team.shortSince!.eventId;
+      if (snapshot.meta.run?.askedFor?.[team.id] === place) continue;
+      // Stored first: asked at most once, also when the bot dies right after posting it. The console has it as well.
+      snapshot = await this.host.mutate(snapshot.record.id, (meta) =>
+        meta.run && meta.run.askedFor?.[team.id] !== place
+          ? { ...meta, run: { ...meta.run, askedFor: { ...meta.run.askedFor, [team.id]: place } } }
+          : null,
+      );
+      const { shortTeamWaitMinutes, maxMissedReadyUps, onReadyTimeout } = runSettingsOf(currentSettings(state));
+      const waiting = state.standby.length > 0;
+      await this.host.tellCouncil(
+        snapshot.record.id,
+        `🪑 **${inlineName(team.name, 60)}** is short of a player (left: ${mentions(team.players) || 'nobody'}). Nobody takes the ` +
+          'place by themselves: **please decide who does**. ' +
+          (waiting
+            ? 'The standby players in their order: '
+            : 'Nobody is on standby; bring somebody in with **Players & teams** → Standby players. ') +
+          (waiting ? `${mentions(state.standby.slice(0, 20))}. ` : '') +
+          (onReadyTimeout === 'council'
+            ? 'Its matches wait until then.'
+            : `Its next match waits ${shortTeamWaitMinutes} min for you when it is due, then it is forfeited; later ones ` +
+              `do not wait any more, and after ${maxMissedReadyUps} missed matches the team is out. **Pause** stops the clock.`),
+        undefined,
+        waiting ? [{ teamId: team.id, out: [] }] : undefined,
+      );
+    }
+    return snapshot;
+  }
+
+  /** Forfeits the encounters whose team had an open place for too long. Returns whether the log was changed. */
+  private async forfeitShortTeams(snapshot: RunnerSnapshot, state: TournamentState): Promise<boolean> {
+    const tournamentId = snapshot.record.id;
+    const now = this.host.now();
+    if (!this.watchingSince.has(tournamentId)) this.watchingSince.set(tournamentId, now);
+    // A result that is not in the log yet decides the encounter.
+    const isPlayed = (encounterId: string): boolean =>
+      this.live.has(encounterId) || this.outcomes.some(({ entry }) => entry.encounterId === encounterId);
+    const overdue = (current: TournamentState): WaitingEncounter | undefined =>
+      waitingEncounters(current, now, this.watchingSince.get(tournamentId)).find(
+        ({ encounter, teams }) =>
+          !isPlayed(encounter.id) && teams.some(({ deadline }) => deadline !== null && deadline <= now),
+      );
+    if (!overdue(state)) return false;
+    const notes: Note[] = [];
+    const { appended } = await appendToLog(
+      this.host.store,
+      tournamentId,
+      (current) => {
+        notes.length = 0;
+        const batch = new EventBatch(current);
+        const found = overdue(current);
+        if (!found) return [];
+        const { encounter, teams } = found;
+        const late = teams.filter(({ deadline }) => deadline !== null && deadline <= now).map(({ team }) => team);
+        for (const { id: teamId } of late) {
+          batch.run((s) =>
+            recordNoShow(
+              s,
+              { kind: 'missedReadyUp', teamId, encounterId: encounter.id, note: PLACE_OPEN },
+              SYSTEM(now),
+            ),
+          );
+        }
+        const by = late.length > 1 ? 'both' : late[0].id === encounter.teamA ? 'A' : 'B';
+        batch.run((s) => forfeitEncounter(s, { encounterId: encounter.id, by, reason: PLACE_OPEN }, AS_COUNCIL(now)));
+        const undo = bundle(batch.events, ['encounterForfeited']);
+        const title = this.titleOf(snapshot, current, encounter, nextGameNumber(encounter));
+        notes.push({
+          council:
+            `🪑 ${late.map(({ name }) => `**${inlineName(name, 60)}**`).join(' and ')} ` +
+            `${late.length > 1 ? 'forfeit' : 'forfeits'} **${inlineName(title, 100)}**: the place in the team was still ` +
+            'open. If this is wrong, undo it: the match then waits for you once more.',
+          undo,
+        });
+        if (standbyInUse(batch.state)) for (const { id } of late) this.withdrawAfterMisses(batch, id, notes);
+        batch.advance(now);
+        return batch.events;
+      },
+      this.cacheFor(snapshot.meta),
+    );
+    if (appended.length === 0) return false;
+    await this.say(tournamentId, notes);
+    return true;
   }
 
   /** How the game of this match stands right now. */
@@ -1067,6 +1144,15 @@ export class TournamentRunner {
           `The match waits for you (setting \`onReadyTimeout: council\`). ${how}` +
           (undo ? '\nThe no-shows are recorded; Undo clears them.' : ''),
         undo ?? undefined,
+        (
+          [
+            [entry.teamIdA, entry.teamA],
+            [entry.teamIdB, entry.teamB],
+          ] as const
+        ).flatMap(([teamId, players]) => {
+          const out = notReady.filter((playerId) => players.includes(playerId));
+          return out.length > 0 ? [{ teamId, out }] : [];
+        }),
       );
     }
   }
@@ -1165,8 +1251,9 @@ export class TournamentRunner {
       }
     }
 
-    // 3. Encounters without a match.
-    let logChanged = false;
+    // 3. Encounters without a match. Those of a team with an open place are not in `active`: they wait for the council.
+    snapshot = await this.askForPlayers(snapshot, state);
+    let logChanged = !state.paused && (await this.forfeitShortTeams(snapshot, state));
     if (state.paused) this.waitingSince.clear();
     for (const { encounter, gameNumber } of state.paused ? [] : active) {
       if (this.live.has(encounter.id)) continue;
@@ -1572,7 +1659,10 @@ export class TournamentRunner {
         return false;
       }
       return activeEncounters(loaded.state, this.host.now(), { running: new Set([entry.encounterId]) }).some(
-        ({ encounter }) => encounter.id === entry.encounterId,
+        ({ encounter }) =>
+          encounter.id === entry.encounterId &&
+          !isShort(loaded.state, encounter.teamA) &&
+          !isShort(loaded.state, encounter.teamB),
       );
     } catch (error) {
       console.error(`Could not tell whether encounter ${entry.encounterId} goes on:`, error);
@@ -1690,7 +1780,10 @@ export class TournamentRunner {
     const where = (encounter: EncounterState): string => {
       const channelId = this.channelOf(encounter.id);
       if (channelId) return `<#${channelId}>`;
-      return encounterOutcome(encounter).decided ? 'decided' : 'the match channel follows';
+      if (encounterOutcome(encounter).decided) return 'decided';
+      return [encounter.teamA, encounter.teamB].some((id) => isShort(state, id))
+        ? 'waits for a new player'
+        : 'the match channel follows';
     };
     const final = state.final && state.final.encounterId === key ? state.encounters[key] : null;
     if (final) {
@@ -1743,16 +1836,16 @@ export class TournamentRunner {
   }
 
   /**
-   * A player leaves the running tournament. While the main stage is played and a standby player is waiting, that
-   * player takes the place (in list order); without one the team is withdrawn and forfeits what it is playing. A
-   * standby player simply leaves. Recorded as a no-show (mid-event drop). Results of matches that ended before are
-   * stored first, so a game that was won is not turned into a forfeit by a withdrawal right after it.
+   * A player leaves the running tournament. Their place in the team is open then until the council fills it (see
+   * askForPlayers); a team that nobody is left in is out. A standby player simply leaves. Recorded as a no-show
+   * (mid-event drop). Results of matches that ended before are stored first, so a game that was won is not turned into
+   * a forfeit by a withdrawal right after it.
    *
-   * A game that is being played goes on when a standby player takes over: it is decided by the players who started
-   * it, and the substitute plays from the next game on. Otherwise a team that is losing could have its game started
-   * again from 0:0 by one player leaving. Who left keeps the vote they have cast and casts no other; the majority is
-   * still counted over all the players of the match. When that makes a majority impossible, the council decides (it
-   * is told at once). A match that has not begun (ready-up, map bans) starts again with the substitute.
+   * A game that is being played goes on: it is decided by the players who started it, and whoever gets the place plays
+   * from the next game on. Otherwise a team that is losing could have its game started again from 0:0 by one player
+   * leaving. Who left keeps the vote they have cast and casts no other; the majority is still counted over all the
+   * players of the match. When that makes a majority impossible, the council decides (it is told at once). A match that
+   * has not begun (ready-up, map bans) ends and starts again when the place is filled.
    */
   async withdraw(snapshot: RunnerSnapshot, playerId: string): Promise<WithdrawalResult> {
     const tournamentId = snapshot.record.id;
@@ -1783,7 +1876,6 @@ export class TournamentRunner {
         const phase = getPhase(state);
         const team = state.teams.find((candidate) => candidate.players.includes(playerId));
         delete result.team;
-        delete result.substitute;
         delete result.decision;
         if (phase === 'completed' || phase === 'cancelled') {
           result.kind = 'over';
@@ -1820,39 +1912,13 @@ export class TournamentRunner {
         const open = openEncounters(state).find(
           (encounter) => encounter.teamA === team.id || encounter.teamB === team.id,
         );
-        const substitute = standbyInUse(state) ? state.standby[0] : undefined;
-        if (substitute !== undefined) {
-          const swapped = batch.run((current) =>
-            substitutePlayer(
-              current,
-              { teamId: team.id, out: playerId, in: substitute, reason: 'withdrew; a standby player takes the place' },
-              AS_COUNCIL(now),
-            ),
-          );
-          if (!swapped.ok) {
-            result.kind = 'failed';
-            return [];
-          }
-          result.kind = 'substituted';
-          result.substitute = substitute;
-        } else {
-          const left = batch.run((current) => withdrawPlayer(current, { playerId, reason: 'withdrew' }, asPlayer));
-          if (!left.ok) {
-            result.kind = 'failed';
-            return [];
-          }
-          // A team that is short of a player cannot play on: without a substitute it is out.
-          if (!batch.state.teams.find((candidate) => candidate.id === team.id)?.withdrawn) {
-            batch.run((current) =>
-              withdrawTeam(
-                current,
-                { teamId: team.id, shortOf: playerId, reason: 'a player withdrew and there is no standby player' },
-                AS_COUNCIL(now),
-              ),
-            );
-          }
-          result.kind = 'teamWithdrawn';
+        const left = batch.run((current) => withdrawPlayer(current, { playerId, reason: 'withdrew' }, asPlayer));
+        if (!left.ok) {
+          result.kind = 'failed';
+          return [];
         }
+        const isOut = batch.state.teams.find((candidate) => candidate.id === team.id)?.withdrawn;
+        result.kind = isOut ? 'teamWithdrawn' : 'teamShort';
         batch.run((current) =>
           recordNoShow(
             current,
@@ -1860,7 +1926,7 @@ export class TournamentRunner {
             SYSTEM(now),
           ),
         );
-        const decision = bundle(batch.events, ['playerSubstituted', 'playerWithdrawn']);
+        const decision = bundle(batch.events, ['playerWithdrawn']);
         if (decision) result.decision = decision;
         batch.advance(now);
         return batch.events;
@@ -1869,16 +1935,16 @@ export class TournamentRunner {
     );
     result.state = outcome.state;
     // Decided in one go with the state the match has now: whether it is being played cannot change in between.
-    if (entry?.handle && !entry.ended && (result.kind === 'substituted' || result.kind === 'teamWithdrawn')) {
-      const goesOn = result.kind === 'substituted' && entry.handle.getState() === 'in_progress';
+    if (entry?.handle && !entry.ended && (result.kind === 'teamShort' || result.kind === 'teamWithdrawn')) {
+      const goesOn = result.kind === 'teamShort' && entry.handle.getState() === 'in_progress';
       if (goesOn) entry.handle.retirePlayer(playerId);
       result.match = {
         matchId: entry.matchId,
         game: this.snapshotOf(entry),
-        then: goesOn ? 'goesOn' : result.kind === 'substituted' ? 'restarts' : 'ends',
+        then: goesOn ? 'goesOn' : result.kind === 'teamShort' ? 'waits' : 'ends',
       };
       if (!goesOn && !['completed', 'cancelled'].includes(entry.handle.getState())) {
-        await this.endMatch(entry, result.kind === 'substituted' ? 'A player was replaced' : 'A team withdrew');
+        await this.endMatch(entry, result.kind === 'teamShort' ? 'A player left the tournament' : 'A team withdrew');
       }
     }
     return result;
@@ -1894,17 +1960,13 @@ export class TournamentRunner {
     const { state, events } = loaded;
     if (participantsOf(state).includes(playerId)) return null;
     if (!state.noShows.some((noShow) => noShow.kind === 'midEventDrop' && noShow.playerId === playerId)) return null;
-    const swap = [...events].reverse().find((event) => event.type === 'playerSubstituted' && event.out === playerId);
-    if (swap && swap.type === 'playerSubstituted') {
-      const team = state.teams.find((candidate) => candidate.id === swap.teamId);
-      return { kind: 'substituted', state, substitute: swap.in, decision: swap.id, ...(team ? { team } : {}) };
-    }
     const left = [...events].reverse().find((event) => event.type === 'playerWithdrawn' && event.playerId === playerId);
     const decision = left ? { decision: left.id } : {};
     const team = state.teams.find((candidate) => candidate.formerPlayers.includes(playerId));
     if (!team) return { kind: 'standby', state, ...decision };
     // As the withdrawal saw the team: with the player still in it.
-    return { kind: 'teamWithdrawn', state, team: { ...team, players: [...team.players, playerId] }, ...decision };
+    const kind = team.withdrawn ? 'teamWithdrawn' : 'teamShort';
+    return { kind, state, team: { ...team, players: [...team.players, playerId] }, ...decision };
   }
 
   // --- stopping ----------------------------------------------------------------------------------------------------
@@ -1933,6 +1995,7 @@ export class TournamentRunner {
     this.waitingSince.clear();
     this.creating.clear();
     this.released.delete(tournamentId);
+    this.watchingSince.delete(tournamentId);
   }
 
   /**

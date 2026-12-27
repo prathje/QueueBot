@@ -245,9 +245,39 @@ export interface ActiveEncounter {
   gameInProgress: boolean;
 }
 
-function scheduledStartOf(state: TournamentState, encounter: EncounterState): Timestamp {
+/** The start of the round of an encounter, after the break. */
+export function scheduledStartOf(state: TournamentState, encounter: EncounterState): Timestamp {
   if (encounter.round === null) return state.final?.scheduledStart ?? 0;
   return state.rounds[encounter.round - 1]?.scheduledStart ?? 0;
+}
+
+/**
+ * Whether a place in this team is open. Such a team starts no game: nobody but the council fills the place, and until
+ * then its encounter waits.
+ */
+export function isShort(state: TournamentState, teamId: TeamId | null): boolean {
+  const team = state.teams.find((candidate) => candidate.id === teamId);
+  if (!team?.shortSince || team.withdrawn) return false;
+  return team.players.length < currentSettings(state).teamSize;
+}
+
+const hasShortTeam = (state: TournamentState, encounter: EncounterState): boolean =>
+  isShort(state, encounter.teamA) || isShort(state, encounter.teamB);
+
+/** The open encounters whose round has started (`now` given: whose break is over), in playing order. */
+function dueEncounters(state: TournamentState, now?: Timestamp): EncounterState[] {
+  // A final that has not started waits while the main stage is open again: it may have to be paired anew.
+  const finalOnHold = finalUntouched(state) && mainStageOpen(state);
+  return openEncounters(state).filter(
+    (encounter) =>
+      (now === undefined || scheduledStartOf(state, encounter) <= now) && !(finalOnHold && encounter.stage === 'final'),
+  );
+}
+
+/** The encounters that are due and wait because a place in one of their teams is open. None while paused. */
+export function encountersWaitingForPlayers(state: TournamentState, now?: Timestamp): EncounterState[] {
+  if (state.paused || state.cancelled) return [];
+  return dueEncounters(state, now).filter((encounter) => hasShortTeam(state, encounter));
 }
 
 /**
@@ -255,9 +285,11 @@ function scheduledStartOf(state: TournamentState, encounter: EncounterState): Ti
  *
  * Nothing while paused or cancelled. Otherwise the open encounters whose round has started (`now` given: whose break is
  * over), in playing order, at most maxParallelEncounters of them and never two with the same team. Encounters
- * that already have a game come first, so lowering the limit does not swap a running encounter for a new one.
+ * that already have a game come first, so lowering the limit does not swap a running encounter for a new one. One with
+ * a team that is short of a player is not among them (see isShort), and takes no server from the others.
  *
- * `running`: the encounters the caller has a match for already. They come first and the limit does not end them.
+ * `running`: the encounters the caller has a match for already. They come first, and neither the limit nor a player who
+ * left ends them.
  * `evenIfPaused`: what would be running if the tournament were not paused.
  */
 export function activeEncounters(
@@ -267,12 +299,7 @@ export function activeEncounters(
 ): ActiveEncounter[] {
   if ((state.paused && !options.evenIfPaused) || state.cancelled) return [];
   const isRunning = (encounter: EncounterState): boolean => options.running?.has(encounter.id) ?? false;
-  // A final that has not started waits while the main stage is open again: it may have to be paired anew.
-  const finalOnHold = finalUntouched(state) && mainStageOpen(state);
-  const due = openEncounters(state).filter(
-    (encounter) =>
-      (now === undefined || scheduledStartOf(state, encounter) <= now) && !(finalOnHold && encounter.stage === 'final'),
-  );
+  const due = dueEncounters(state, now).filter((encounter) => isRunning(encounter) || !hasShortTeam(state, encounter));
   const waiting = due.filter((encounter) => !isRunning(encounter));
   const ordered = [
     ...due.filter(isRunning),
@@ -308,13 +335,20 @@ export type PlayerAction =
   | { kind: 'waitForRoundStart'; teamId: TeamId; encounterId: EncounterId; opponentId: TeamId; startsAt: Timestamp }
   /** The encounter is due but all servers are taken (or the opponent is still playing). */
   | { kind: 'waitForServer'; teamId: TeamId; encounterId: EncounterId; opponentId: TeamId }
+  /** The encounter waits for the council: a place in one of the teams is open. */
+  | { kind: 'waitForPlayer'; teamId: TeamId; encounterId: EncounterId; opponentId: TeamId; shortTeamId: TeamId }
   | { kind: 'bye'; teamId: TeamId; round: number }
   | { kind: 'waitForNextRound'; teamId: TeamId }
   /** Nothing left to play: not in the final, or the tournament is over. `rank` as far as it is known. */
   | { kind: 'finished'; teamId: TeamId; rank: number };
 
-/** What a player should do next. */
-export function nextActionFor(state: TournamentState, playerId: PlayerId, now?: Timestamp): PlayerAction {
+/** What a player should do next. `running`: as for activeEncounters. */
+export function nextActionFor(
+  state: TournamentState,
+  playerId: PlayerId,
+  now?: Timestamp,
+  running?: ReadonlySet<EncounterId>,
+): PlayerAction {
   const team = state.teams.find((candidate) => candidate.players.includes(playerId));
   if (!team) return state.standby.includes(playerId) ? { kind: 'standby' } : { kind: 'notEnrolled' };
   const teamId = team.id;
@@ -333,12 +367,14 @@ export function nextActionFor(state: TournamentState, playerId: PlayerId, now?: 
     if (state.paused) return { kind: 'paused', teamId };
     const side = sideOf(open, teamId) as Side;
     const opponentId = (side === 'A' ? open.teamB : open.teamA) as TeamId;
-    const active = activeEncounters(state, now).find((entry) => entry.encounter.id === open.id);
+    const active = activeEncounters(state, now, { running }).find((entry) => entry.encounter.id === open.id);
     if (active) return { kind: 'play', teamId, encounterId: open.id, opponentId, side, gameNumber: active.gameNumber };
     const startsAt = scheduledStartOf(state, open);
     if (now !== undefined && startsAt > now) {
       return { kind: 'waitForRoundStart', teamId, encounterId: open.id, opponentId, startsAt };
     }
+    const shortTeamId = [teamId, opponentId].find((id) => isShort(state, id));
+    if (shortTeamId) return { kind: 'waitForPlayer', teamId, encounterId: open.id, opponentId, shortTeamId };
     return { kind: 'waitForServer', teamId, encounterId: open.id, opponentId };
   }
 

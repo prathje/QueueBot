@@ -34,6 +34,7 @@ import {
   staleClick,
   startMatch,
 } from './helpers';
+import { fillOpenPlace } from './council_helpers';
 import {
   activeTournament,
   checkIn,
@@ -667,8 +668,8 @@ describe('withdrawing at awkward moments', () => {
     const state = coreState(lastTournament(world));
     const encounter = state.encounters[match.encounterId];
     expect(encounterOutcome(encounter).decided).toBe(true);
-    expect(state.teams.filter((team) => team.withdrawn)).toHaveLength(1);
-    expect(state.teams.find((team) => team.formerPlayers.includes(quitter.id))?.withdrawn).toBe(true);
+    // The team is short of a player from then on; whether it goes on is for the council to say.
+    expect(state.teams.find((team) => team.formerPlayers.includes(quitter.id))?.shortSince).toBeDefined();
     const counted = reportsOf(match).length;
     expect(counted + (encounter.forfeit ? 1 : 0)).toBe(1);
     return counted === 1 ? 'win' : 'forfeit';
@@ -689,7 +690,7 @@ describe('withdrawing at awkward moments', () => {
       const left = replies[order === 'vote first' ? 1 : 0];
       await world.advance(TICK_MS);
 
-      expect(left.content).toContain('so your team is out');
+      expect(left.content).toContain('The council decides who takes your place');
       expectOneOutcome(match, quitter);
       expect(world.results({ matchId: match.id }).length).toBeLessThanOrEqual(1);
       await expectPlayableToTheEnd();
@@ -755,16 +756,18 @@ describe('withdrawing at awkward moments', () => {
     await world.advance(CLOSE_MS + TICK_MS);
 
     const state = coreState(lastTournament(world));
-    expect(events('playerSubstituted')).toMatchObject([{ out: quitter.id }]);
-    expect(state.standby).toEqual([]);
+    expect(events('playerSubstituted')).toEqual([]);
+    expect(state.standby).toHaveLength(1);
+    expect(state.teams.find((team) => team.formerPlayers.includes(quitter.id))?.withdrawn).toBe(false);
     expect(events('encounterForfeited')).toEqual([]);
-    // Either the vote was in time, or the game is played again with the substitute; the results agree with it.
+    // The game goes on, so the vote counts whichever was first.
+    expect(reportsOf(match)).toHaveLength(1);
     const results = world.results({ encounterId: match.encounterId });
     expect(results).toHaveLength(reportsOf(match).length);
     await expectPlayableToTheEnd();
   });
 
-  it('in the middle of the map bans: the match ends, the opponent gets the walkover, old buttons are dead', async () => {
+  it('in the middle of the map bans: the match ends, the opponent gets the walkover when time is up, old buttons are dead', async () => {
     await start({ gamemodes: mapSelectionGamemodes() });
     await run();
     const [match] = liveMatches(world);
@@ -781,7 +784,11 @@ describe('withdrawing at awkward moments', () => {
     const reply = await drop(match.blue[0]);
     await world.settle();
 
-    expect(reply.content).toContain('so your team is out');
+    expect(reply.content).toContain('The council decides who takes your place');
+    expect(coreState(activeTournament(world)).encounters[match.encounterId].forfeit).toBeNull();
+    expect(match.doc()).toMatchObject({ outcome: 'cancelled' });
+    expect(match.channel.deleted).toBe(true);
+    await world.advance(5 * MINUTE + TICK_MS);
     const encounter = coreState(activeTournament(world)).encounters[match.encounterId];
     expect(encounterOutcome(encounter)).toMatchObject({ decided: true, winner: 'A', by: 'forfeit' });
     expect(match.doc()).toMatchObject({ outcome: 'cancelled' });
@@ -809,18 +816,31 @@ describe('withdrawing at awkward moments', () => {
 
     const quitters = both ? [final.red[0], final.blue[0]] : [final.red[0]];
     const replies = await Promise.all(quitters.map((player) => forge(player, dropId())));
-    await world.advance(CLOSE_MS + 2 * TICK_MS);
-    const status = lastTournament(world).record.status;
-    // Whoever was first forfeited the final; for the other one the tournament was over by then.
-    expect(replies[0].content).toContain('so your team is out');
-    if (both) expect(replies[1].content).toBe('**Test Cup** is not being played right now.');
-    expect(status).toBe('completed');
+    for (const reply of replies) expect(reply.content).toContain('The council decides who takes your place');
+    // The game goes on when it has begun; the others decide it. Otherwise the team has five minutes to be completed.
+    if (playing) {
+      for (const player of final.players) {
+        if (!quitters.includes(player)) await player.tryClickIn(final.channel, 'Blue Wins');
+      }
+      if (both) {
+        // Two votes of four are no majority: the council decides.
+        await world
+          .admin()
+          .slash('match_force_result', { in: weeklyChannel(world), options: { match: final.id, team: 'blue' } });
+      }
+    }
+    await world.advance(5 * MINUTE + CLOSE_MS + 4 * TICK_MS);
+    if (playing) await playToEnd(world);
+    await world.advance(5 * MINUTE + CLOSE_MS + 4 * TICK_MS);
+    expect(lastTournament(world).record.status).toBe('completed');
     const state = coreState(lastTournament(world));
     const ranking = getFinalRanking(state)!;
     expect(ranking.map((entry) => entry.rank)).toEqual([1, 2, 3, 4]);
     const teamOf = (player: ScriptedPlayer) =>
       state.teams.find((team) => [...team.players, ...team.formerPlayers].includes(player.id))!.id;
-    expect(ranking.slice(0, 2).map((entry) => entry.teamId)).toEqual([teamOf(final.blue[0]), teamOf(final.red[0])]);
+    if (!both) {
+      expect(ranking.slice(0, 2).map((entry) => entry.teamId)).toEqual([teamOf(final.blue[0]), teamOf(final.red[0])]);
+    }
     expect(final.channel.deleted).toBe(true);
     for (const player of players) expect(world.playerDoc(player)?.currentMatch ?? null).toBeNull();
   });
@@ -839,7 +859,7 @@ describe('withdrawing at awkward moments', () => {
     expect(world.results()).toEqual([]);
   });
 
-  it('twice at the same moment: one withdrawal, one no-show, one substitute', async () => {
+  it('twice at the same moment: one withdrawal, one no-show, one question to the council', async () => {
     await start();
     await run({}, world.players(...names(9)));
     const quitter = liveMatches(world)[0].red[0];
@@ -848,7 +868,8 @@ describe('withdrawing at awkward moments', () => {
 
     expect(replies.filter((reply) => reply.content.startsWith('You have withdrawn'))).toHaveLength(1);
     expect(replies.filter((reply) => reply.content === 'You are not playing in this tournament.')).toHaveLength(4);
-    expect(events('playerSubstituted')).toHaveLength(1);
+    expect(events('playerSubstituted')).toEqual([]);
+    expect(council('is short of a player (left:')).toHaveLength(1);
     expect(events('noShowRecorded')).toMatchObject([{ kind: 'midEventDrop', playerId: quitter.id }]);
     await expectPlayableToTheEnd();
   });
@@ -1064,7 +1085,7 @@ describe('the queues while a tournament is played', () => {
     expect(matchOf(world, mallory).players).toHaveLength(2);
   });
 
-  it('take a player back right after the withdrawal, and the mates of a team that is out', async () => {
+  it('take a player back right after the withdrawal, and the mate when the team is out', async () => {
     await run({}, [...world.players(...names(8)), mallory]);
     const queue = world.channel('duel-2v2');
 
@@ -1073,9 +1094,13 @@ describe('the queues while a tournament is played', () => {
     expect(world.playerDoc(mallory)?.currentQueues).toEqual(['duel_2v2']);
 
     const match = liveMatches(world)[0];
-    expect((await drop(match.red[0])).content).toContain('so your team is out');
+    expect((await drop(match.red[0])).content).toContain('You can join queues again');
     await world.settle();
-    await joinQueue(queue, match.red);
+    await joinQueue(queue, [match.red[0]]);
+    expect((await match.red[1].clickIn(queue, 'Join Queue')).content).toContain('Test Cup');
+    expect((await drop(match.red[1])).content).toContain('so it is out');
+    await world.settle();
+    await joinQueue(queue, [match.red[1]]);
     for (const player of match.red) expect(world.playerDoc(player)?.currentQueues).toEqual(['duel_2v2']);
     // The opponents got the walkover and still play the tournament.
     expectRefusal(await match.blue[0].clickIn(queue, 'Join Queue'), refusal());
@@ -1155,15 +1180,17 @@ describe('players who are out, and players who wait', () => {
     await world.settle();
     const before = facts();
 
-    for (const id of matchButtons(match)) await deadClick(mallory, id);
+    // The game goes on without a say of theirs.
+    for (const id of matchButtons(match)) await forge(mallory, id);
+    expect(match.doc().state).toBe('in_progress');
     expect((await mallory.click(statusMessage(world), 'My match')).content).toBe(
       'You are not playing in this tournament.',
     );
     expectRefusal(await mallory.click(statusMessage(world), 'Withdraw'), 'You are not playing in this tournament.');
     expectRefusal(await forge(mallory, dropId()), 'You are not playing in this tournament.');
-    // The mate is out with them and is told so.
+    // The mate plays the game to its end.
     const mate = [match.red, match.blue].find((team) => team.includes(mallory))!.find((one) => one !== mallory)!;
-    expect((await mate.click(statusMessage(world), 'My match')).content).toContain('is out of the tournament');
+    expect((await mate.click(statusMessage(world), 'My match')).content).toContain(`<#${match.channel.id}>`);
 
     expect(facts()).toBe(before);
     await expectPlayableToTheEnd();
@@ -1174,7 +1201,8 @@ describe('players who are out, and players who wait', () => {
     const old = liveMatches(world)[0];
     const quitter = old.red[0];
     const substitute = world.playerById(coreState(activeTournament(world)).standby[0]);
-    expect((await drop(quitter)).content).toContain('A standby player takes your place');
+    expect((await drop(quitter)).content).toContain('The council decides who takes your place');
+    await fillOpenPlace(world, world.admin());
     await world.advance(TICK_MS);
 
     const fresh = liveMatchOf(world, substitute);
@@ -1350,7 +1378,7 @@ describe('a store that fails or is slow around a result', () => {
     expect(liveMatches(world).map((live) => live.encounterId)).not.toContain(match.encounterId);
 
     gate.release();
-    expect((await leave).content).toContain('so your team is out');
+    expect((await leave).content).toContain('The council decides who takes your place');
     await world.advance(TICK_MS);
 
     expectOneResult();
@@ -1392,7 +1420,7 @@ describe('a store that fails or is slow around a result', () => {
     await world.advance(TICK_MS);
 
     expect(events('playerWithdrawn')).toHaveLength(1);
-    expect(match.doc()).toMatchObject({ outcome: 'cancelled' });
+    expect(match.doc().state).toBe('in_progress');
     await expectPlayableToTheEnd();
   });
 

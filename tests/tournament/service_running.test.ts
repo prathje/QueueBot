@@ -43,6 +43,7 @@ describe('run settings', () => {
       voteGraceMinutes: 5,
       suspiciousGameMinutes: 3,
       maxMissedReadyUps: 2,
+      shortTeamWaitMinutes: 5,
       minCheckinMinutes: 10,
       premadeTeams: true,
       mapVoting: true,

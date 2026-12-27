@@ -28,8 +28,10 @@ export interface RunSettings {
   voteGraceMinutes: number;
   /** A game decided in less than this many minutes is flagged in the council channel. 0 flags none. */
   suspiciousGameMinutes: number;
-  /** A team without a standby player to help it is withdrawn after this many missed ready-ups of its players. */
+  /** A team is withdrawn after this many missed ready-ups, see missedReadyUps. */
   maxMissedReadyUps: number;
+  /** The encounter of a team with an open place waits this long for the council, see short_teams.ts. */
+  shortTeamWaitMinutes: number;
   /** The start is postponed when the players had less than this many minutes of check-in (the bot was down). */
   minCheckinMinutes: number;
   /** Players can form teams before the start; off: everybody is drafted. */
@@ -48,6 +50,7 @@ export const DEFAULT_RUN_SETTINGS: Readonly<RunSettings> = Object.freeze({
   voteGraceMinutes: 5,
   suspiciousGameMinutes: 3,
   maxMissedReadyUps: 2,
+  shortTeamWaitMinutes: 5,
   minCheckinMinutes: 10,
   premadeTeams: true,
   mapVoting: true,
@@ -62,11 +65,13 @@ export const MAX_COUNCIL_SEATS = 9;
 /** The most minutes a setting can ask for: a day. */
 const MAX_MINUTES = 24 * 60;
 
+type MinuteSetting = 'voteGraceMinutes' | 'suspiciousGameMinutes' | 'minCheckinMinutes' | 'shortTeamWaitMinutes';
+
 /** The run settings out of `settings.extra`; anything missing or unusable is the default. */
 export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunSettings {
   const extra = settings.extra ?? {};
   const rule = extra.onReadyTimeout;
-  const minutes = (key: 'voteGraceMinutes' | 'suspiciousGameMinutes' | 'minCheckinMinutes'): number => {
+  const minutes = (key: MinuteSetting): number => {
     const value = extra[key];
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= MAX_MINUTES
       ? value
@@ -91,6 +96,7 @@ export function runSettingsOf(settings: Pick<TournamentSettings, 'extra'>): RunS
       typeof missed === 'number' && Number.isInteger(missed) && missed >= 1
         ? missed
         : DEFAULT_RUN_SETTINGS.maxMissedReadyUps,
+    shortTeamWaitMinutes: minutes('shortTeamWaitMinutes'),
     minCheckinMinutes: minutes('minCheckinMinutes'),
     premadeTeams: flag('premadeTeams'),
     mapVoting: flag('mapVoting'),
@@ -247,8 +253,8 @@ export function participantsOf(state: TournamentState): string[] {
 }
 
 /**
- * Whether a standby player can still be needed. Only while the main stage is played: the final is played by the
- * teams as they are, so that the standby players do not have to wait for nothing until the very end.
+ * Whether the standby players wait for a place. Only while the main stage is played: nobody is held back for the final.
+ * The council can still put one of them into a team then.
  */
 export function standbyInUse(state: TournamentState): boolean {
   const phase = getPhase(state);

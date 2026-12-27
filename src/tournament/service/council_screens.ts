@@ -10,6 +10,7 @@ import {
   admitToStandby,
   changeSettings,
   dropSwissRound,
+  fillPlace,
   forfeitEncounter,
   overrideGame,
   pause,
@@ -26,7 +27,7 @@ import {
 import { encounterOutcome, nextGameNumber } from '../encounter';
 import { formatLayoutPreview, inlineName, plainName } from '../format';
 import { planLayout } from '../planning';
-import { allEncounters, formatOf, getPhase, getWarnings, settingsLevels, totalRounds } from '../queries';
+import { allEncounters, formatOf, getPhase, getWarnings, isShort, settingsLevels, totalRounds } from '../queries';
 import { getSchedule } from '../schedule';
 import { applySettingsPatch, resolveSettings } from '../settings';
 import type { TournamentRecord } from '../storage/types';
@@ -677,7 +678,7 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
             label: plainTeam(ctx, team.id),
             description: team.withdrawn
               ? 'withdrawn'
-              : `${team.players.length} players${team.formerPlayers.length > 0 ? `, ${team.formerPlayers.length} left` : ''}`,
+              : `${isShort(state, team.id) ? 'SHORT OF A PLAYER, ' : ''}${team.players.length} players${team.formerPlayers.length > 0 ? `, ${team.formerPlayers.length} left` : ''}`,
           })),
         ...(state.standby.length > 0 || outsidersOf(ctx).length > 0
           ? [
@@ -697,10 +698,18 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const print = JSON.stringify([state.teams.map((t) => [t.id, t.players, t.withdrawn]), state.standby]);
   const name = team ? `**${teamLabel(state, team.id)}**` : 'The standby players';
 
+  const short = team !== undefined && isShort(state, team.id);
   if (action === undefined) {
     return menu(
-      team ? `${name}${team.withdrawn ? ' is withdrawn' : ''}` : name,
+      team
+        ? `${name}${team.withdrawn ? ' is withdrawn' : short ? ' is short of a player: who gets the place?' : ''}`
+        : name,
       [
+        ...(short ? state.standby : []).map((id) => ({
+          value: `fill:${id}`,
+          label: `Give the open place to ${nameOf(ctx, id)}`,
+          description: 'on standby',
+        })),
         ...(team?.players ?? state.standby).map((id) => ({ value: `p:${id}`, label: `${nameOf(ctx, id)}…` })),
         ...(team ? [] : outsidersOf(ctx)).map((id) => ({
           value: `admit:${id}`,
@@ -752,8 +761,8 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
       title: `Bring <@${playerId}> into the tournament as a standby player`,
       lines: ['They wait at the end of the standby list, cannot join queues meanwhile, and get a DM.'],
       undo:
-        'Undo takes them out again. Should they have a place in a team by then, the next standby player gets it; who ' +
-        'was replaced does not come back.',
+        'Undo takes them out again. Should they have a place in a team by then, it is open again and you decide who ' +
+        'gets it; who was replaced does not come back.',
       fingerprint: `people:${print}`,
       lead: ['standbyAdded'],
       run: run((batch, as, reason) => batch.run((s) => admitToStandby(s, { playerId, reason }, as))),
@@ -795,6 +804,19 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
       ),
     });
   }
+  if (team && action.startsWith('fill:')) {
+    if (team.withdrawn) return text(`${name} is out of the tournament (withdrawn): there is no place to fill.`);
+    if (!short) return text(`${name} is complete: the place is filled already.`);
+    if (!state.standby.includes(playerId)) return text(`<@${plainName(playerId, 20)}> is not on standby (any more).`);
+    return logProposal(ctx, {
+      title: `<@${playerId}> gets the open place in ${name}`,
+      lines: ['They leave the standby list and get a DM. What the team has to play starts right away if it is due.'],
+      undo: 'Undo opens the place again; the player is on standby again. DMs cannot be taken back.',
+      fingerprint: `people:${print}`,
+      lead: ['placeFilled'],
+      run: run((batch, as, reason) => batch.run((s) => fillPlace(s, { teamId: team.id, playerId, reason }, as))),
+    });
+  }
   if (!action.startsWith('p:') || !(team?.players ?? state.standby).includes(playerId)) return text(STALE);
 
   const noShows = state.noShows.filter((noShow) => noShow.playerId === playerId);
@@ -812,7 +834,7 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
           label: `Clear the no-show ${noShow.eventId}`,
           description: plainName(noShow.note ?? noShow.kind, 60),
         })),
-        ...(team ? state.standby : []).map((id) => ({
+        ...(team && !team.withdrawn ? state.standby : []).map((id) => ({
           value: `sub:${id}`,
           label: `Replace by ${nameOf(ctx, id)} (standby)`,
         })),
@@ -828,36 +850,27 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const goesOn =
     'The game that is being played goes on with the players who started it; who is out casts no more vote.';
   if (what === 'remove' && ['noshow', 'banned', 'other'].includes(arg)) {
-    const substitute = team && !team.withdrawn && usesStandby ? state.standby[0] : undefined;
+    const { shortTeamWaitMinutes } = runSettingsOf(resolveSettings(settingsLevels(state)));
     return logProposal(ctx, {
       title: `Remove <@${playerId}> from the tournament`,
-      lines: !team
-        ? []
-        : substitute !== undefined
-          ? [`Standby player <@${substitute}> takes the place in ${name}.`, ...(live ? [goesOn] : [])]
-          : team.withdrawn
-            ? []
+      lines:
+        !team || team.withdrawn
+          ? []
+          : team.players.length === 1
+            ? [`Nobody is left in the team then: **${name} is out** too.`]
             : [
-                `${usesStandby ? 'There is no standby player' : 'Nobody is replaced in the final'}: **${name} is out** too.`,
+                `Their place in ${name} is open then and **you decide who gets it** (you are asked right after this). To ` +
+                  'replace them in one step, go back and pick the standby player.',
+                `The next match of the team waits ${shortTeamWaitMinutes} min for that, then it is forfeited.`,
+                ...(live ? [goesOn] : []),
               ],
       undo: 'Undo brings the player (and the team) back; who took the place is on standby again. DMs cannot be taken back.',
       fingerprint: `people:${print}`,
       danger: true,
       ...(arg === 'other' ? { needsReason: 'Why is the player removed?' } : { reason: REASONS[arg] }),
-      lead: ['playerSubstituted', 'playerWithdrawn'],
+      lead: ['playerWithdrawn'],
       run: run(
-        (batch, as, reason) =>
-          batch.run((s) =>
-            team && substitute !== undefined
-              ? substitutePlayer(s, { teamId: team.id, out: playerId, in: substitute, reason }, as)
-              : withdrawPlayer(s, { playerId, reason }, as),
-          ),
-        (batch, as) => {
-          const now = batch.state.teams.find((t) => t.id === team?.id);
-          if (substitute === undefined && now && !now.withdrawn) {
-            batch.run((s) => withdrawTeam(s, { teamId: now.id, shortOf: playerId, reason: 'short of a player' }, as));
-          }
-        },
+        (batch, as, reason) => batch.run((s) => withdrawPlayer(s, { playerId, reason }, as)),
         (batch, as) => {
           if (arg !== 'noshow') return;
           batch.run((s) =>
@@ -950,6 +963,8 @@ const SETTING_FIELDS: readonly SettingField[] = [
   { key: 'readyTimeoutSeconds', range: [30, 3600] },
   { key: 'mapSelection', choices: ['random', 'ban', 'vote'].map((value) => ({ value, patch: value })) },
   { key: 'onReadyTimeout', extra: true, choices: ['forfeit', 'council'].map((value) => ({ value, patch: value })) },
+  { key: 'shortTeamWaitMinutes', extra: true, range: [0, 60], baseOnly: true },
+  { key: 'maxMissedReadyUps', extra: true, range: [1, 9], baseOnly: true },
   { key: 'voteGraceMinutes', extra: true, range: [0, 120] },
   { key: 'maxParallelEncounters', range: [1, 50], optional: true, baseOnly: true },
   { key: 'maxDurationMinutes', range: [10, 1440], baseOnly: true },

@@ -578,6 +578,32 @@ export function reinstatePlayer(
   });
 }
 
+/** Gives a standby player the place that somebody has left. */
+export function fillPlace(
+  state: TournamentState,
+  input: { teamId: TeamId; playerId: PlayerId; reason?: string },
+  ctx: CommandContext,
+): CommandResult {
+  if (!isCouncil(ctx)) return COUNCIL_ONLY;
+  const team = state.teams.find((candidate) => candidate.id === input.teamId);
+  if (!team) return reject('unknownTeam', `unknown team ${input.teamId}`);
+  if (state.teams.some((candidate) => candidate.players.includes(input.playerId))) {
+    return reject('playerAlreadyInTeam', `player ${input.playerId} already plays in a team`);
+  }
+  if (!state.standby.includes(input.playerId)) {
+    return reject('unknownPlayer', `player ${input.playerId} is not on standby; bring them in first`);
+  }
+  if (team.players.length >= currentSettings(state).teamSize) {
+    return reject('teamFull', 'the team is complete; substitute the player in instead');
+  }
+  return emit(state, ctx, {
+    type: 'placeFilled',
+    teamId: team.id,
+    playerId: input.playerId,
+    ...withReason(input.reason),
+  });
+}
+
 /**
  * Puts somebody who is not part of the tournament (any more) at the end of the standby list, e.g. a player who was
  * taken off the sign-up list before the start by mistake. Only while a standby player can still be needed.
@@ -805,7 +831,12 @@ export function revertEvent(
       state,
       ctx,
       ...[target, ...pair].map(
-        (event): EventBody => ({ type: 'eventReverted', targetId: event.id, ...withReason(input.reason) }),
+        (event): EventBody => ({
+          type: 'eventReverted',
+          targetId: event.id,
+          placesStayOpen: true,
+          ...withReason(input.reason),
+        }),
       ),
     );
   }
@@ -821,5 +852,10 @@ export function revertEvent(
   if ((base.type === 'teamWithdrawn' || base.type === 'teamReinstated') && outsideSchedule(state, base.teamId)) {
     return reject('notInSchedule', NOT_IN_SCHEDULE);
   }
-  return emit(state, ctx, { type: 'eventReverted', targetId: target.id, ...withReason(input.reason) });
+  return emit(state, ctx, {
+    type: 'eventReverted',
+    targetId: target.id,
+    placesStayOpen: true,
+    ...withReason(input.reason),
+  });
 }

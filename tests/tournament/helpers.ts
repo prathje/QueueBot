@@ -1,10 +1,17 @@
 import {
+  admitToStandby,
   applyEvents,
   CommandContext,
   CommandResult,
   createTournament,
+  encountersWaitingForPlayers,
+  fillPlace,
   finaliseTeams,
+  forfeitEncounter,
   freezeLayout,
+  getPhase,
+  isShort,
+  revertEvent,
   SettingsOverrides,
   TeamInit,
   TournamentConfig,
@@ -49,6 +56,20 @@ export function run(state: TournamentState, result: CommandResult): TournamentSt
   return deepFreeze(applied.state);
 }
 
+/** An undo as it is in logs from before the council decided about every open place, see placesStayOpen. */
+export function oldRevert(state: TournamentState, eventId: string): CommandResult {
+  const result = revertEvent(state, { eventId }, council());
+  if (!result.ok) return result;
+  return {
+    ok: true,
+    events: result.events.map((event) => {
+      if (event.type !== 'eventReverted') return event;
+      const { placesStayOpen: _new, ...old } = event;
+      return old;
+    }),
+  };
+}
+
 export function errorCode(result: CommandResult): string | null {
   return result.ok ? null : result.error.code;
 }
@@ -62,4 +83,20 @@ export function started(count: number, settings: SettingsOverrides = {}, seed: n
   let state = deepFreeze(createTournament(makeConfig(settings, seed)));
   state = run(state, finaliseTeams(state, { teams: makeTeams(count), standby: ['sub1', 'sub2'] }, system()));
   return run(state, freezeLayout(state, system()));
+}
+
+/** What becomes of the encounters that wait for a player: the council fills the place, or they are forfeited. */
+export function settleShort(state: TournamentState, substitute: string, fill: boolean): CommandResult {
+  const [encounter] = encountersWaitingForPlayers(state);
+  const team = [encounter?.teamA, encounter?.teamB].find((id) => isShort(state, id ?? null));
+  if (!encounter || !team) throw new Error(`nothing to do in phase ${getPhase(state)}`);
+  if (fill && getPhase(state) === 'rounds') {
+    const admitted = admitToStandby(state, { playerId: substitute }, council());
+    if (!admitted.ok) return admitted;
+    const applied = applyEvents(state, admitted.events);
+    if (!applied.ok) return applied;
+    const filled = fillPlace(applied.state, { teamId: team, playerId: substitute }, council());
+    return filled.ok ? { ok: true, events: [...admitted.events, ...filled.events] } : filled;
+  }
+  return forfeitEncounter(state, { encounterId: encounter.id, by: encounter.teamA === team ? 'A' : 'B' }, council());
 }

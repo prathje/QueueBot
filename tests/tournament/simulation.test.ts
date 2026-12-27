@@ -23,6 +23,7 @@ import {
   getStandings,
   getWarnings,
   isComplete,
+  isShort,
   nextGameNumber,
   openEncounters,
   overrideGame,
@@ -49,7 +50,7 @@ import {
   withdrawTeam,
 } from '../../src/tournament';
 import { formatCurrentEncounters, formatRounds, formatStandings } from '../../src/tournament/format';
-import { council, deepFreeze, MINUTE, player, run, started, system, T0 } from './helpers';
+import { council, deepFreeze, MINUTE, player, run, settleShort, started, system, T0 } from './helpers';
 
 const pick = <T>(rng: Rng, items: readonly T[]): T =>
   items[Math.min(items.length - 1, Math.floor(rng() * items.length))];
@@ -238,6 +239,10 @@ class Simulation {
     const withdrawn = new Set(state.teams.filter((team) => team.withdrawn).map((team) => team.id));
     for (const encounter of openEncounters(state)) {
       check(!withdrawn.has(encounter.teamA) && !withdrawn.has(encounter.teamB as string), 'a withdrawn team plays');
+    }
+    // A team that is short of a player starts nothing.
+    for (const { encounter } of activeEncounters(state)) {
+      check(!isShort(state, encounter.teamA) && !isShort(state, encounter.teamB), 'a team that is short plays');
     }
     // Nobody is asked to play two encounters at once.
     const busy = activeEncounters(state).flatMap((entry) => [entry.encounter.teamA, entry.encounter.teamB]);
@@ -478,7 +483,8 @@ class Simulation {
           continue;
         }
         if (isComplete(this.state)) break;
-        throw new Error(`nothing to do in phase ${getPhase(this.state)}`);
+        this.attempt(settleShort(this.state, `filler-${++this.substitutes}`, rng() < 0.6));
+        continue;
       }
       const { encounter, gameNumber } = pick(rng, active);
       // Now and then somebody reports a draw: accepted only where draws are allowed, never in the final.

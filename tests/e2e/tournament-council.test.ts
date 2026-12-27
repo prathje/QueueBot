@@ -12,6 +12,7 @@ import {
   decide,
   dismiss,
   expectRatingsFollowLog,
+  fillOpenPlace,
   lastPost,
   openMenu,
   postWith,
@@ -299,7 +300,7 @@ describe('results', () => {
 });
 
 describe('players and teams', () => {
-  it('removes a player with a standby player in between rounds; undo restores the team and the standby list', async () => {
+  it('removes a player between rounds, gives the place to a standby player; undo restores both, in any order', async () => {
     await begin(9);
     for (const match of liveMatches(world)) await playMatch(world, match, 'red');
     await world.advance(CLOSE_MS + MESSAGE_UPDATE_MS);
@@ -307,36 +308,47 @@ describe('players and teams', () => {
     const team = stateOf(world).teams[0];
     const out = world.playerById(team.players[0]);
     const substitute = world.player('p9');
+    const now = () => stateOf(world).teams.find((candidate) => candidate.id === team.id)!;
 
     await decide(world, judge, 'Players & teams', [team.id, `p:${out.id}`, 'remove:banned']);
-    let now = stateOf(world).teams.find((candidate) => candidate.id === team.id)!;
-    expect(now.players).toContain(substitute.id);
-    expect(now.players).not.toContain(out.id);
-    expect(lastTournament(world).events.find((event) => event.type === 'playerSubstituted')).toMatchObject({
+    const removal = postWith(world, 'removed <@');
+    // Nobody gets the place by themselves.
+    expect(now()).toMatchObject({ players: team.players.slice(1), withdrawn: false });
+    expect(stateOf(world).standby).toEqual([substitute.id]);
+    expect(lastTournament(world).events.find((event) => event.type === 'playerWithdrawn')).toMatchObject({
       actor: judge.id,
       reason: 'banned',
     });
     expect(queueBlockOf(world, out)).toBeNull();
     expect(dmTexts(out).some((text) => text.includes('has taken you out of **Test Cup**'))).toBe(true);
+
+    await fillOpenPlace(world, deputy);
+    const filling = postWith(world, 'the open place in');
+    expect(now().players).toEqual([...team.players.slice(1), substitute.id]);
     expect(dmTexts(substitute).some((text) => text.includes('The council has put you into'))).toBe(true);
 
-    await undo(world, deputy, lastPost(world));
+    // The removal alone: the player is back, and who had the place waits again.
+    await undo(world, deputy, removal);
     expect(comparable(stateOf(world))).toEqual(before);
-    now = stateOf(world).teams.find((candidate) => candidate.id === team.id)!;
-    expect(now.players).toContain(out.id);
     expect(queueBlockOf(world, out)).not.toBeNull();
+    // The undo of that undo: removed and replaced once more. Then the replacement alone: the place is open.
+    await undo(world, judge, lastPost(world));
+    expect(now().players).toEqual([...team.players.slice(1), substitute.id]);
+    await undo(world, judge, filling);
+    expect(now().players).toEqual(team.players.slice(1));
+    expect(stateOf(world).standby).toEqual([substitute.id]);
   });
 
-  it('without a standby player the team is out; one undo takes back the removal, the withdrawal and the no-show', async () => {
+  it('a removal without a standby player leaves the team short; one undo takes back the removal and the no-show', async () => {
     await begin(8);
     const before = comparable(stateOf(world));
     const team = stateOf(world).teams[0];
     const out = world.playerById(team.players[0]);
     const match = liveMatchOf(world, out);
     const panel = await openMenu(world, judge, 'Players & teams', team.id, `p:${out.id}`, 'remove:noshow');
-    expect(panel.content).toContain('is out** too');
+    expect(panel.content).toContain('you decide who gets it');
     await confirmMenu(world, judge, panel);
-    expect(stateOf(world).teams.find((candidate) => candidate.id === team.id)?.withdrawn).toBe(true);
+    expect(stateOf(world).teams.find((candidate) => candidate.id === team.id)?.withdrawn).toBe(false);
     expect(stateOf(world).noShows).toHaveLength(1);
     expect(match.doc().outcome).toBe('cancelled');
     // One decision, one post.

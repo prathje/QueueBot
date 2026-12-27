@@ -6,7 +6,15 @@ import { ActionRowBuilder, ButtonBuilder, ButtonStyle, EmbedBuilder, StringSelec
 import { encounterOutcome } from '../encounter';
 import { formatDuration, formatFinal, formatLayoutPreview, formatRounds, formatStandings, inlineName } from '../format';
 import { planLayout } from '../planning';
-import { getFinalRanking, getPhase, nextActionFor, PlayerAction, totalRounds } from '../queries';
+import {
+  encountersWaitingForPlayers,
+  getFinalRanking,
+  getPhase,
+  isShort,
+  nextActionFor,
+  PlayerAction,
+  totalRounds,
+} from '../queries';
 import { getSchedule } from '../schedule';
 import { resolveSettings } from '../settings';
 import type { TournamentRecord } from '../storage/types';
@@ -476,6 +484,16 @@ function renderRunStatus(
       live.push(`${name(encounter.teamA)} v ${name(encounter.teamB)}: <#${channelId}>`);
     }
     if (live.length > 0) embed.addFields({ name: 'Matches', value: clipLines(live, 'match') });
+    const waiting = encountersWaitingForPlayers(state, now)
+      .filter((encounter) => run.channelOf(encounter.id) === null)
+      .flatMap((encounter) =>
+        [encounter.teamA, encounter.teamB]
+          .filter((teamId) => isShort(state, teamId))
+          .map((teamId) => `**${inlineName(state.teams.find((team) => team.id === teamId)?.name ?? '?', 40)}**`),
+      );
+    if (waiting.length > 0) {
+      embed.addFields({ name: 'Short of a player (the council decides)', value: clipLines(waiting, 'team') });
+    }
     if (state.standby.length > 0 && standbyInUse(state)) {
       embed.addFields({
         name: `Standby (${state.standby.length})`,
@@ -509,11 +527,13 @@ export function withdrawConfirmRow(tournamentId: string): ActionRowBuilder<Butto
 
 /** What a player has to do now, in words, for the "My match" button. */
 export function nextActionText(state: TournamentState, playerId: string, now: number, run: RunView): string {
-  let action: PlayerAction = nextActionFor(state, playerId, now);
+  // A game that is running goes on, whoever left.
+  const running = new Set(Object.keys(state.encounters).filter((id) => run.channelOf(id) !== null));
+  let action: PlayerAction = nextActionFor(state, playerId, now, running);
   let paused = '';
   if (action.kind === 'paused') {
     // A game that is running is played to its end.
-    const next = nextActionFor({ ...state, paused: null }, playerId, now);
+    const next = nextActionFor({ ...state, paused: null }, playerId, now, running);
     if (next.kind === 'play' && run.channelOf(next.encounterId)) {
       action = next;
       paused = ' The tournament is paused by the council: finish this game, then wait for it to go on.';
@@ -530,11 +550,11 @@ export function nextActionText(state: TournamentState, playerId: string, now: nu
       return 'You are not playing in this tournament.';
     case 'standby':
       if (!standbyInUse(state)) {
-        return 'You were on standby. Only the final is left, and nobody is replaced in it: you can join queues again.';
+        return 'You were on standby. Only the final is left: you do not have to wait any longer and can join queues again.';
       }
       return (
-        `You are on standby (place ${state.standby.indexOf(playerId) + 1}): if a player drops out, you take the ` +
-        'place and get a DM. Stay around!'
+        `You are on standby (place ${state.standby.indexOf(playerId) + 1}): if a player drops out, the ` +
+        'council can put you into the team; you get a DM then. Stay around!'
       );
     case 'waitForStart':
       return `You play in ${teamName(action.teamId)}${mates(action.teamId)}. The first round is about to be paired.`;
@@ -564,6 +584,11 @@ export function nextActionText(state: TournamentState, playerId: string, now: nu
       );
     case 'waitForServer':
       return `Your match against ${teamName(action.opponentId)} starts as soon as everybody is free.`;
+    case 'waitForPlayer':
+      return (
+        `Your match against ${teamName(action.opponentId)} waits: ${teamName(action.shortTeamId)} is short of a player, and ` +
+        'the council decides who gets the place. If that takes too long, the team forfeits the match.'
+      );
     case 'bye':
       return `Your team ${teamName(action.teamId)} has a bye in round ${action.round}: nothing to play, it counts as a win.`;
     case 'waitForNextRound':
@@ -806,18 +831,22 @@ export const TEXT = {
   notRunning: (name: string): string => `**${inlineName(name, 100)}** is not being played right now.`,
   notParticipant: 'You are not playing in this tournament.',
   withdrawConfirm: (name: string): string =>
-    `Do you really want to **withdraw from ${inlineName(name, 100)}**? You cannot come back. If no standby ` +
-    'player can take your place, **your team is out** and forfeits its match. In the final nobody is replaced. A ' +
-    'game that is being played goes on: a vote you have cast counts, but you cannot vote any more.',
+    `Do you really want to **withdraw from ${inlineName(name, 100)}**? You cannot come back. Your ` +
+    'team is short of a player then: the council decides whether somebody takes your place, and if nobody does in ' +
+    'time, **your team forfeits**. A game that is being played goes on: a vote you have cast counts, but you cannot ' +
+    'vote any more.',
   droppedStandby: (name: string): string => `You are off the standby list of **${inlineName(name, 100)}**.`,
-  droppedSubstituted: (name: string, gameGoesOn: boolean): string =>
-    `You have withdrawn from **${inlineName(name, 100)}**. ` +
+  droppedShort: (name: string, gameGoesOn: boolean): string =>
+    `You have withdrawn from **${inlineName(name, 100)}**. The council decides who takes your place. ` +
     (gameGoesOn
-      ? 'The game that is being played goes on without a vote from you (one you have cast counts); a standby player ' +
-        'takes your place from the next game on. You can join queues again when this game is over.'
-      : 'A standby player takes your place. You can join queues again.'),
+      ? 'The game that is being played goes on without a vote from you (one you have cast counts). You can join queues ' +
+        'again when it is over.'
+      : 'You can join queues again.'),
+  teamShortDm: (name: string, teamName: string): string =>
+    `🪑 A player has left your team **${inlineName(teamName, 60)}** in **${inlineName(name, 100)}**. The council decides ` +
+    'who takes the place; a game that is being played goes on. Stay around!',
   droppedTeamOut: (name: string): string =>
-    `You have withdrawn from **${inlineName(name, 100)}**. There was no standby player, so your team is out. ` +
+    `You have withdrawn from **${inlineName(name, 100)}**. Nobody is left in your team, so it is out. ` +
     'You can join queues again.',
   dropOver: 'There is nothing to withdraw from: the tournament is over for you already.',
   startedDm: (name: string, teamName: string, mates: string[]): string =>
@@ -826,22 +855,14 @@ export const TEXT = {
     '. You get the link to each of your matches by DM; until the tournament is over for you, you cannot join queues.',
   standbyDm: (name: string, place: number): string =>
     `▶️ **${inlineName(name, 100)}** has started. You are on **standby** (place ${place}): the checked-in players ` +
-    'did not fill another team. If somebody drops out you take the place and get a DM. Until only the final is left ' +
-    'you cannot join queues; ' +
-    'press Withdraw on the tournament message if you do not want to wait.',
+    'did not fill another team. If somebody drops out the council can put you into the team; you get a DM then. Until ' +
+    'only the final is left you cannot join queues; press Withdraw on the tournament message if you do not want to wait.',
   broughtInDm: (name: string, place: number): string =>
     `🔁 The council has brought you into **${inlineName(name, 100)}**: you are on **standby** (place ${place}). If ` +
-    'somebody drops out you take the place and get a DM. Until only the final is left you cannot join queues; press ' +
+    'somebody drops out the council can put you into the team; you get a DM then. Until only the final is left you cannot join queues; press ' +
     'Withdraw on the tournament message if you do not want to wait.',
   droppedNoCheckinDm: (name: string): string =>
     `**${inlineName(name, 100)}** has started without you: you did not check in.`,
-  substitutedInDm: (name: string, teamName: string, gameGoesOn: boolean): string =>
-    `🔁 A player of **${inlineName(teamName, 60)}** dropped out of **${inlineName(name, 100)}**: you take the ` +
-    `place${gameGoesOn ? ' from their next game on (the one being played ends without you)' : ''}. You get the link ` +
-    'to your match by DM.',
-  teamOutDm: (name: string, teamName: string): string =>
-    `Your team **${inlineName(teamName, 60)}** is out of **${inlineName(name, 100)}**: a player withdrew and there ` +
-    'was no standby player. You can join queues again.',
   completedDm: (name: string, place: number | null, weeklyChannelId: string): string =>
     `🏁 **${inlineName(name, 100)}** is over` +
     (place !== null ? `: your team finished in place **${place}**` : '') +

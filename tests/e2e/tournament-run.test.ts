@@ -16,6 +16,7 @@ import {
   MESSAGE_UPDATE_MS,
   penaltyOf,
 } from './helpers';
+import { appoint, fillOpenPlace, placeQuestion } from './council_helpers';
 import {
   activeTournament,
   checkIn,
@@ -38,6 +39,7 @@ import {
   runTournament,
   service,
   startNow,
+  statusFields,
   statusMessage,
   TICK_MS,
   TOURNAMENT_READY_MS,
@@ -869,7 +871,7 @@ describe('withdrawing while the tournament runs', () => {
     expect(stranger.content).toBe('You are not playing in this tournament.');
   });
 
-  it('without a standby player takes the team out: it forfeits its match and both players are free', async () => {
+  it('without a standby player leaves the team short: its match waits for the council, then it is forfeited, twice', async () => {
     const players = world.players(...names(8));
     await runTournament(world, players, { options: { rated: false } });
     const quitter = players[0];
@@ -878,33 +880,53 @@ describe('withdrawing while the tournament runs', () => {
     const team = teamOf(before, quitter)!;
     const mate = world.playerById(team.players.find((id) => id !== quitter.id)!);
 
-    expect(await withdrawFromRun(world, quitter)).toMatch(
-      /^You have withdrawn from \*\*Test Cup\*\*\. There was no standby player/,
+    expect(await withdrawFromRun(world, quitter)).toBe(
+      'You have withdrawn from **Test Cup**. The council decides who takes your place. You can join queues again.',
     );
     await world.advance(MESSAGE_UPDATE_MS);
 
-    const state = coreState(activeTournament(world));
-    expect(state.teams.find((found) => found.id === team.id)?.withdrawn).toBeTruthy();
-    expect(state.encounters[match.encounterId].forfeit).toBeDefined();
+    let state = coreState(activeTournament(world));
+    const now = () => coreState(lastTournament(world)).teams.find((found) => found.id === team.id)!;
+    expect(now().withdrawn).toBe(false);
+    expect(state.encounters[match.encounterId].forfeit).toBeNull();
     expect(state.noShows).toMatchObject([{ kind: 'midEventDrop', playerId: quitter.id }]);
-    // Their match ended without a result, the opponents wait for the next round.
+    // Their match had not begun: it ended without a result and waits.
     expect(match.doc().outcome).toBe('cancelled');
     expect(world.results({ matchId: match.id })).toEqual([]);
     expect(liveMatches(world).map((live) => live.id)).not.toContain(match.id);
     expect(queueBlockOf(world, quitter)).toBeNull();
-    expect(queueBlockOf(world, mate)).toBeNull();
-    expect(dmTexts(mate).some((text) => text.includes('is out of **Test Cup**'))).toBe(true);
-    expect(councilNotes(world)[0]).toContain('the team is out');
+    expect(queueBlockOf(world, mate)).not.toBeNull();
+    expect(dmTexts(mate).some((text) => text.includes('A player has left your team'))).toBe(true);
+    expect((await mate.click(statusMessage(world), 'My match')).content).toContain('is short of a player');
+    expect(statusFields(statusMessage(world))['Short of a player']).toContain(team.name);
+    const question = councilNotes(world).find((note) => note.includes('is short of a player (left:'))!;
+    expect(question).toContain(`**${team.name}**`);
+    expect(question).toContain('Nobody is on standby');
+    expect(question).toContain('waits 5 min');
     expect((await quitter.click(statusMessage(world), 'Withdraw')).content).toBe(
       'You are not playing in this tournament.',
     );
+
+    await playMatch(world, liveMatches(world)[0], 'red');
+    await world.advance(3 * MINUTE);
+    expect(coreState(activeTournament(world)).encounters[match.encounterId].forfeit).toBeNull();
+    while (!coreState(activeTournament(world)).encounters[match.encounterId].forfeit) await world.advance(TICK_MS);
+    state = coreState(activeTournament(world));
+    expect(state.encounters[match.encounterId].forfeit).toMatchObject({ by: match.red.includes(mate) ? 'A' : 'B' });
+    expect(now().withdrawn).toBe(false);
+
+    // The next one does not wait again: it is forfeited when it is due, and the team is out.
+    await world.advance(5 * MINUTE);
+    expect(now().withdrawn).toBe(true);
+    expect(queueBlockOf(world, mate)).toBeNull();
+    expect(councilNotes(world).join('\n')).toContain('is out: it missed 2 ready-ups');
 
     // The remaining three teams play to the end.
     await playToEnd(world);
     expect(lastTournament(world).record.status).toBe('completed');
   });
 
-  it('with a standby player substitutes them in list order: a match that has not begun starts again with the new player', async () => {
+  it('with standby players it asks the council, which picks one: a match that has not begun starts again with them', async () => {
     // Teams of three: fourteen players are four teams and two on standby.
     const players = world.players(...names(14));
     await runTournament(world, players, { options: { team_size: 3, rated: false } });
@@ -915,8 +937,17 @@ describe('withdrawing while the tournament runs', () => {
     const substitute = world.player('p13');
     const match = liveMatchOf(world, quitter);
 
-    expect(await withdrawFromRun(world, quitter)).toMatch(/A standby player takes your place/);
-    await world.advance(MESSAGE_UPDATE_MS);
+    expect(await withdrawFromRun(world, quitter)).toMatch(/The council decides who takes your place/);
+    await world.advance(2 * MINUTE);
+    // Nobody takes the place unasked.
+    expect(coreState(activeTournament(world)).standby).toEqual(before.standby);
+    expect(liveMatches(world).map((live) => live.encounterId)).not.toContain(match.encounterId);
+    const judge = appoint(world, 'judge');
+    expect(placeQuestion(world).buttons.map((button) => button.label)).toEqual([
+      'Replace with p13',
+      'Replace with p14',
+    ]);
+    await fillOpenPlace(world, judge, 'p13');
 
     const state = coreState(activeTournament(world));
     const team = state.teams.find((found) => found.id === before.teams[0].id)!;
@@ -933,8 +964,10 @@ describe('withdrawing while the tournament runs', () => {
     expect(again.players).not.toContain(quitter);
     expect(queueBlockOf(world, quitter)).toBeNull();
     expect(queueBlockOf(world, substitute)).not.toBeNull();
-    expect(dmTexts(substitute).some((text) => text.startsWith('🔁 A player of'))).toBe(true);
-    expect(councilNotes(world)[0]).toContain(`Standby player <@${substitute.id}> takes the place`);
+    expect(dmTexts(substitute).some((text) => text.startsWith('🔁 The council has put you into'))).toBe(true);
+    expect(lastTournament(world).events.filter((event) => event.type === 'placeFilled')).toMatchObject([
+      { actor: judge.id, role: 'council', playerId: substitute.id },
+    ]);
 
     await playToEnd(world);
     expect(lastTournament(world).record.status).toBe('completed');

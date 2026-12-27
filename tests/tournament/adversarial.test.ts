@@ -78,6 +78,7 @@ import {
   MINUTE,
   player,
   run,
+  settleShort,
   started,
   system,
   T0,
@@ -240,7 +241,7 @@ function hostileRun(teams: number, seed: number, settings: SettingsOverrides = {
     const active = activeEncounters(state);
     if (active.length === 0) {
       if (isComplete(state)) break;
-      if (!attempt(resume(state, {}, c))) throw new Error(`nothing to do in phase ${getPhase(state)}`);
+      if (!attempt(resume(state, {}, c))) attempt(settleShort(state, `filler-${state.events.length}`, rng() < 0.6));
       continue;
     }
     const { encounter, gameNumber } = pick(rng, active);

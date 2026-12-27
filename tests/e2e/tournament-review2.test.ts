@@ -10,6 +10,7 @@ import type { EventOf, EventType } from '../../src/tournament/types';
 import type { GamemodeConfig } from '../../src/types';
 import { InteractionResult, ScriptedPlayer, TEST_GAMEMODES, World, WorldOptions } from '../emulator';
 import { discordError } from '../emulator/discord';
+import { confirmMenu, decide, fillOpenPlace, postWith } from './council_helpers';
 import { joinQueue, matchOf, MESSAGE_UPDATE_MS } from './helpers';
 import {
   activeTournament,
@@ -272,7 +273,7 @@ describe('the ready-up message cannot be sent (D1)', () => {
 });
 
 describe('a player withdraws while the game is played (A1)', () => {
-  it('A1 the game goes on and is decided by the votes; the substitute plays from the next game', async () => {
+  it('A1 the game goes on and is decided by the votes; who gets the place plays from the next game', async () => {
     await run(9);
     const [match] = liveMatches(world);
     await playOthers(match);
@@ -292,6 +293,8 @@ describe('a player withdraws while the game is played (A1)', () => {
     // Who left cannot vote; two votes are still not enough.
     await match.blue[0].clickIn(match.channel, 'Blue Wins').catch(() => undefined);
     expect(match.doc().votes).toMatchObject({ team1: expect.any(Array), team2: [] });
+    expect(match.doc().state).toBe('in_progress');
+    await fillOpenPlace(world, world.admin());
     expect(match.doc().state).toBe('in_progress');
 
     await match.blue[1].clickIn(match.channel, 'Red Wins');
@@ -318,11 +321,13 @@ describe('a player withdraws while the game is played (A1)', () => {
     expect(events('gameReported')).toMatchObject([{ winner: 'A' }]);
   });
 
-  it('during the ready-up the match starts again with the substitute', async () => {
+  it('during the ready-up the match ends and starts again when the council has filled the place', async () => {
     await run(9);
     const [match] = liveMatches(world);
     await drop(match.blue[0]);
-    await world.advance(MESSAGE_UPDATE_MS);
+    await world.advance(TICK_MS);
+    expect(liveMatches(world).map((live) => live.encounterId)).not.toContain(match.encounterId);
+    await fillOpenPlace(world, world.admin());
     const again = liveMatchOf(world, players[8]);
     expect(again.encounterId).toBe(match.encounterId);
     expect(again.id).not.toBe(match.id);
@@ -343,6 +348,7 @@ describe('a player withdraws while the game is played (A1)', () => {
     expect(ready.errors).toEqual([]);
     expect(dropped.content).toContain('You have withdrawn');
     await world.advance(CLOSE_MS + MESSAGE_UPDATE_MS);
+    await fillOpenPlace(world, world.admin());
     const live = liveMatches(world).filter((candidate) => candidate.encounterId === match.encounterId);
     expect(live).toHaveLength(1);
     const goesOn = live[0].id === match.id;
@@ -353,52 +359,47 @@ describe('a player withdraws while the game is played (A1)', () => {
     expect(events('gameReported').filter((event) => event.encounterId === match.encounterId)).toHaveLength(1);
   });
 
-  it('attack: a 1v1 player who is losing leaves so that no majority is possible: the council is told at once and decides', async () => {
+  it('attack: a 1v1 player who is losing leaves so that no majority is possible: nobody is left in the team, they lose it', async () => {
     await run(5, 1, { gamemodes: [{ ...TEST_GAMEMODES[0], tournament: { settings: { base: { maxTeams: 4 } } } }] });
     const [match] = liveMatches(world);
     await readyMatch(world, match);
     await match.red[0].clickIn(match.channel, 'Red Wins');
     await drop(match.blue[0]);
-    expect(match.doc().state).toBe('in_progress');
-    expect(council('withdrew')[0]).toContain('cannot make a majority any more');
-    expect(council('withdrew')[0]).toContain(`/match_force_result match:${match.id.slice(0, 8)}`);
-    await world
-      .admin()
-      .slash('match_force_result', { in: weeklyChannel(world), options: { match: match.id, team: 'red' } });
-    await world.settle();
+    await world.advance(TICK_MS);
     // What the leaver wanted to avoid: the loss counts.
-    expect(events('gameReported')).toMatchObject([{ winner: 'A', actor: world.admin().id, role: 'council' }]);
+    expect(council('withdrew')[0]).toContain('Nobody is left in the team: it is out');
+    expect(encounterOf(match).forfeit).toMatchObject({ by: 'B', cause: 'withdrawal' });
+    expect(liveMatches(world).map((live) => live.encounterId)).not.toContain(match.encounterId);
   });
 
-  it('attack: the whole losing team leaves, one after the other, with standby players for both: the game is not started again', async () => {
+  it('attack: the whole losing team leaves, one after the other: the game is not started again, and they lose it', async () => {
     await run(10, 2, { gamemodes: [{ ...TEST_GAMEMODES[0], tournament: { settings: { base: { maxTeams: 4 } } } }] });
     const [match] = liveMatches(world);
     await readyMatch(world, match);
     for (const player of match.red) await player.clickIn(match.channel, 'Red Wins');
     await drop(match.blue[0]);
+    expect(match.doc().state).toBe('in_progress');
     await drop(match.blue[1]);
     await world.advance(TICK_MS);
-    expect(liveMatches(world).find((live) => live.encounterId === match.encounterId)?.id).toBe(match.id);
     expect(council('withdrew')).toHaveLength(2);
-    expect(council('withdrew')[0]).not.toContain('cannot make a majority');
-    expect(council('withdrew')[1]).toContain('cannot make a majority any more');
-    // Leaving neither lowers the bar nor ends the match; the council is reminded like for any undecided game.
-    expect(match.doc().state).toBe('in_progress');
-    await world.advance(26 * MINUTE);
-    expect(council('has no result although its time is up')).toHaveLength(1);
-    expect(council('Reminder')).toHaveLength(1);
+    expect(council('withdrew')[1]).toContain('Nobody is left in the team: it is out');
+    expect(encounterOf(match).forfeit).toMatchObject({ by: 'B', cause: 'withdrawal' });
+    expect(liveMatches(world).map((live) => live.encounterId)).not.toContain(match.encounterId);
+    expect(state().standby).toHaveLength(2);
   });
 
-  it('attack: withdrawing in the final to get the standby player in, or the game started again', async () => {
+  it('attack: withdrawing in the final gets nobody in and starts nothing again; the game is decided by the others', async () => {
     await run(9);
     const final = await toTheFinal();
     await readyMatch(world, final);
     for (const player of final.red) await player.clickIn(final.channel, 'Red Wins');
     await drop(final.blue[0]);
+    await world.advance(TICK_MS);
+    expect(final.doc().state).toBe('in_progress');
+    await final.blue[1].clickIn(final.channel, 'Red Wins');
     await world.advance(CLOSE_MS + TICK_MS);
     expect(events('playerSubstituted')).toEqual([]);
-    expect(encounterOf(final).forfeit).toMatchObject({ by: 'B' });
-    expect(getPhase(state())).toBe('completed');
+    expect(encounterOf(final)).toMatchObject({ forfeit: null, games: [{ result: { winner: 'A' } }] });
   });
 });
 
@@ -420,7 +421,9 @@ describe('a result the tournament refuses (14, 15)', () => {
       }
       return result;
     };
-    await drop(match.blue[0]);
+    const admin = world.admin();
+    const team = teamOf(match.blue[0])!;
+    await decide(world, admin, 'Players & teams', [team.id, 'withdraw']);
     await world.advance(CLOSE_MS + TICK_MS);
     expect(hit).toBe(true);
     expect(world.results({ matchId: match.id })).toMatchObject([
@@ -479,7 +482,7 @@ describe('who is kept out of the queues (D3, A5, A6)', () => {
       expect((await drop(player)).content).toContain('nothing to withdraw from');
     }
     expect(events('noShowRecorded')).toHaveLength(before);
-    expect((await players[8].click(statusMessage(world), 'My match')).content).toContain('you can join queues again');
+    expect((await players[8].click(statusMessage(world), 'My match')).content).toContain('can join queues again');
     await joinQueue(world.channel('duel-1v1'), out.slice(0, 2));
     expect(world.matches().filter((match) => match.queueId === 'duel_1v1')).toHaveLength(1);
   });
@@ -749,22 +752,29 @@ describe('no-shows (D6, D7)', () => {
     expect(lastTournament(world).record.status).toBe('completed');
   });
 
-  it('D7 after a missed ready-up the standby player takes over, by an event the council can revert', async () => {
+  it('D7 after a missed ready-up nobody is replaced unasked; the council does it with one click, and can undo it', async () => {
     await run(9);
     const [match, other] = liveMatches(world);
     const ghost = match.red[0];
     await playMatch(world, other, 'red');
     await letTimeOut(match, ghost);
     expect(encounterOf(match).forfeit).toMatchObject({ by: 'A' });
+    expect(state().standby).toEqual([players[8].id]);
+    expect(teamOf(ghost)).toBeTruthy();
+    expect(council('has missed 1 of at most 2 ready-ups')).toHaveLength(1);
+    expect(dmTexts(ghost).join('\n')).toContain('the council may replace you');
+    const admin = world.admin();
+    const proposal = postWith(world, 'has missed 1 of at most 2');
+    expect(proposal.buttons.map((button) => button.label)).toEqual([`Replace ${ghost.name} with p9`]);
+    await confirmMenu(world, admin, await admin.click(proposal, /^Replace/));
     expect(teamOf(players[8])?.players).toContain(match.red[1].id);
-    expect(council('missed the ready-up')).toHaveLength(1);
-    expect(dmTexts(players[8]).join('\n')).toContain('no longer on standby');
+    expect(dmTexts(players[8]).join('\n')).toContain('The council has put you into');
     expect(queueBlockOf(world, ghost)).toBeNull();
     await nextMatches();
     expect(liveMatchOf(world, players[8]).players).toContain(match.red[1]);
 
     const [swap] = events('playerSubstituted');
-    expect(swap).toMatchObject({ role: 'council', actor: 'system' });
+    expect(swap).toMatchObject({ role: 'council', actor: admin.id });
     await revert(swap.id);
     expect(teamOf(ghost)).toBeTruthy();
   });
@@ -780,7 +790,7 @@ describe('no-shows (D6, D7)', () => {
       await world.advance(CLOSE_MS);
     }
     expect(state().teams.find((team) => team.id === teamId)?.withdrawn).toBe(true);
-    expect(council('is out: its players missed 2 ready-ups')).toHaveLength(1);
+    expect(council('is out: it missed 2 ready-ups')).toHaveLength(1);
     await revert(events('teamWithdrawn')[0].id);
     expect(state().teams.find((team) => team.id === teamId)?.withdrawn).toBeFalsy();
     await playToEnd(world);
@@ -810,7 +820,7 @@ describe('no-shows (D6, D7)', () => {
     expect(teamOf(victim)).toBeTruthy();
   });
 
-  it('attack: a player cannot make a team-mate look absent: who readied up is never replaced', async () => {
+  it('attack: a player cannot make a team-mate look absent: who readied up is never proposed for a replacement', async () => {
     await run(9);
     const [match] = liveMatches(world);
     const [mate, mallory] = match.red;
@@ -819,8 +829,10 @@ describe('no-shows (D6, D7)', () => {
     await mate.clickIn(match.channel, 'Ready Up!');
     await letTimeOut(match, mallory, mate);
     expect(events('noShowRecorded').map((event) => event.playerId)).toEqual([mallory.id]);
-    expect(teamOf(mate)?.players).toContain(players[8].id);
-    expect(teamOf(mallory)).toBeUndefined();
+    expect(postWith(world, 'has missed 1 of at most 2').buttons.map((button) => button.label)).toEqual([
+      `Replace ${mallory.name} with p9`,
+    ]);
+    expect(teamOf(mate)?.id).toBe(teamOf(mallory)?.id);
   });
 });
 
