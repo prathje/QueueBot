@@ -31,6 +31,7 @@ import { Match } from '../models/Match';
 import { MatchResult } from '../models/MatchResult';
 import { PlayerService } from './players';
 import { evaluateVotes } from './match_votes';
+import { mention } from '../utils/test_players';
 import {
   BanState,
   DEFAULT_MAP_SELECTION_CONFIG,
@@ -290,8 +291,24 @@ export interface MatchHandlerConfig {
    * than VOICE_CLOSE_TIMEOUT_MS; when it fails or takes too long the channels are deleted.
    */
   onVoiceClosing?: ((channelIds: [string | null, string | null]) => Promise<'delete' | 'keep'>) | null;
+  /** Simulated players without an account who play along (a trial tournament); default none. See StandIn. */
+  standIns?: readonly StandIn[];
   /** Overrides for DEFAULT_MATCH_HANDLER_OPTIONS. */
   options?: MatchHandlerOptionOverrides;
+}
+
+/**
+ * A simulated player in a match with real ones. `match.players` and the teams hold the real players only, so whatever
+ * goes by those (permissions, DMs, results, ratings, exports) never meets one. A stand-in is named in the embeds and
+ * counts for the ready-up and the majority: ready from the start (or not at all), and voting like the real players.
+ */
+export interface StandIn {
+  id: string;
+  team: 1 | 2;
+  /** false: never ready, so the match runs into its ready timeout. */
+  ready: boolean;
+  /** false: does not vote. */
+  votes: boolean;
 }
 
 /** A channel name within Discord's 100 UTF-16 units, never cut in the middle of a character. */
@@ -364,9 +381,9 @@ function fitFieldValue(lines: readonly string[]): string {
 }
 
 /** The players of a team as an embed field value, one mention per line: never empty, never too long. */
-function formatPlayerList(playerIds: string[]): string {
+function formatPlayerList(playerIds: readonly string[]): string {
   if (playerIds.length === 0) return EMPTY_TEAM_PLACEHOLDER;
-  return fitFieldValue(playerIds.map((id) => `<@${id}>`));
+  return fitFieldValue(playerIds.map(mention));
 }
 
 /** Discord rejects a button whose label is longer than this. */
@@ -481,6 +498,7 @@ export class MatchHandler {
   private readonly onVoiceClosing: MatchHandlerConfig['onVoiceClosing'];
   /** Players who left while the match goes on, see retirePlayer. */
   private readonly retired = new Set<string>();
+  private readonly standIns: StandIn[];
   private endReported = false;
   /** Whether the message with the result (and the reason) got into the match channel. */
   private resultAnnounced = false;
@@ -516,6 +534,47 @@ export class MatchHandler {
     this.notifyPlayers = config.notifyPlayers !== false;
     this.voiceChannelIds = config.voiceChannelIds ?? null;
     this.onVoiceClosing = config.onVoiceClosing ?? null;
+    this.standIns = (config.standIns ?? []).map((standIn) => ({ ...standIn }));
+  }
+
+  /** Who plays in a team, with the stand-ins. */
+  private lineup(team: 1 | 2): string[] {
+    const real = team === 1 ? this.match.teams.team1 : this.match.teams.team2;
+    return [...real, ...this.standIns.filter((standIn) => standIn.team === team).map(({ id }) => id)];
+  }
+
+  private playerCount(): number {
+    return this.match.players.length + this.standIns.length;
+  }
+
+  private notReady(): string[] {
+    return [
+      ...this.match.players.filter((id) => !this.match.readyPlayers.includes(id)),
+      ...this.standIns.filter(({ ready }) => !ready).map(({ id }) => id),
+    ];
+  }
+
+  /** The votes that count: those of the players, and the stand-ins on the side that leads among them. */
+  private countedVotes(): IMatch['votes'] {
+    const { team1, team2, cancel } = this.match.votes;
+    const voting = this.standIns.filter(({ id, votes }) => votes && !this.retired.has(id)).map(({ id }) => id);
+    if (voting.length === 0 || team1.length === team2.length) return this.match.votes;
+    return team1.length > team2.length
+      ? { team1: [...team1, ...voting], team2, cancel }
+      : { team1, team2: [...team2, ...voting], cancel };
+  }
+
+  /** The stand-ins and the votes that count, for who shows the match elsewhere. */
+  getStandIns(): { players: string[]; votes: IMatch['votes'] } {
+    return { players: this.standIns.map(({ id }) => id), votes: this.countedVotes() };
+  }
+
+  /** Lets a stand-in vote or not. Resolves when what follows from it (the end of the match, even) is reported. */
+  async setStandInVotes(playerId: string, votes: boolean): Promise<void> {
+    const standIn = this.standIns.find(({ id }) => id === playerId);
+    if (!standIn || standIn.votes === votes) return;
+    standIn.votes = votes;
+    await (this.applyVotes() ?? this.updateMatchMessage());
   }
 
   private isTournamentMatch(): boolean {
@@ -899,25 +958,26 @@ export class MatchHandler {
 
     if (this.match.state === MatchState.MAP_SELECTION) {
       embed.addFields(
-        { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
-        { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
+        { name: this.teamLabel(1), value: formatPlayerList(this.lineup(1)), inline: true },
+        { name: this.teamLabel(2), value: formatPlayerList(this.lineup(2)), inline: true },
         this.mapSelectionField(),
       );
     } else if (this.match.state === MatchState.READY_UP) {
-      const notReadyPlayers = this.match.players.filter((id) => !this.match.readyPlayers.includes(id));
+      const notReadyPlayers = this.notReady();
+      const playerCount = this.playerCount();
       const readyStatusValue =
         notReadyPlayers.length === 0
-          ? `✅ All players ready! (${this.match.players.length}/${this.match.players.length})`
+          ? `✅ All players ready! (${playerCount}/${playerCount})`
           : fitFieldValue([
-              `${this.match.readyPlayers.length}/${this.match.players.length}`,
+              `${playerCount - notReadyPlayers.length}/${playerCount}`,
               '',
               '**Waiting for:**',
-              ...notReadyPlayers.map((id) => `<@${id}>`),
+              ...notReadyPlayers.map(mention),
             ]);
 
       embed.addFields(
-        { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
-        { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
+        { name: this.teamLabel(1), value: formatPlayerList(this.lineup(1)), inline: true },
+        { name: this.teamLabel(2), value: formatPlayerList(this.lineup(2)), inline: true },
         {
           name: 'Ready Status',
           value: readyStatusValue,
@@ -925,13 +985,14 @@ export class MatchHandler {
         },
       );
     } else if (this.match.state === MatchState.IN_PROGRESS) {
-      const team1Votes = this.match.votes.team1.length;
-      const team2Votes = this.match.votes.team2.length;
-      const cancelVotes = this.match.votes.cancel.length;
+      const votes = this.countedVotes();
+      const team1Votes = votes.team1.length;
+      const team2Votes = votes.team2.length;
+      const cancelVotes = votes.cancel.length;
 
       embed.addFields(
-        { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
-        { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
+        { name: this.teamLabel(1), value: formatPlayerList(this.lineup(1)), inline: true },
+        { name: this.teamLabel(2), value: formatPlayerList(this.lineup(2)), inline: true },
         {
           name: 'Votes',
           value:
@@ -941,8 +1002,9 @@ export class MatchHandler {
         },
       );
     } else if (this.match.state === MatchState.COMPLETED) {
-      const team1Votes = this.match.votes.team1.length;
-      const team2Votes = this.match.votes.team2.length;
+      const votes = this.countedVotes();
+      const team1Votes = votes.team1.length;
+      const team2Votes = votes.team2.length;
       // The stored winner counts; the vote counts are only a fallback and say nothing about a forced result.
       const winningTeam = this.match.winningTeam ?? (team1Votes > team2Votes ? 1 : 2);
       const resultDetails =
@@ -951,8 +1013,8 @@ export class MatchHandler {
           : `Final Votes:\n${TeamName.TEAM1}: ${team1Votes}\n${TeamName.TEAM2}: ${team2Votes}`;
 
       embed.setColor(0xffd700).addFields(
-        { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
-        { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
+        { name: this.teamLabel(1), value: formatPlayerList(this.lineup(1)), inline: true },
+        { name: this.teamLabel(2), value: formatPlayerList(this.lineup(2)), inline: true },
         {
           name: '🏆 Result',
           value: `**${getTeamName(winningTeam)} Wins!**\n\n${resultDetails}`,
@@ -963,8 +1025,8 @@ export class MatchHandler {
       embed
         .setColor(0xff0000)
         .addFields(
-          { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
-          { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
+          { name: this.teamLabel(1), value: formatPlayerList(this.lineup(1)), inline: true },
+          { name: this.teamLabel(2), value: formatPlayerList(this.lineup(2)), inline: true },
           { name: '❌ Status', value: '**Match Cancelled**\n\nVoting is no longer available.', inline: true },
         );
     }
@@ -997,7 +1059,8 @@ export class MatchHandler {
     if (selection.mode === 'ban') {
       if (selection.bans.length === 0) return '';
       const bans = selection.bans.map(
-        (ban) => `~~${inlineMap(ban.map)}~~ (${getTeamName(ban.team)}${ban.auto ? ', timed out' : ''})`,
+        (ban) =>
+          `~~${inlineMap(ban.map)}~~ (${getTeamName(ban.team)}${ban.auto && !this.banningStandIn(ban.team) ? ', timed out' : ''})`,
       );
       return `Banned: ${listed(bans, 1000)}`;
     }
@@ -1008,6 +1071,13 @@ export class MatchHandler {
       .filter((map) => counts.has(map))
       .map((map) => `${inlineMap(map)} ${counts.get(map)}`);
     return `Map votes: ${listed(tally, 1000)}`;
+  }
+
+  /** The stand-in who bans for a team without real players, by name; null for any other team. */
+  private banningStandIn(team: 1 | 2): string | null {
+    const real = team === 1 ? this.match.teams.team1 : this.match.teams.team2;
+    const standIn = this.standIns.find((candidate) => candidate.team === team);
+    return real.length === 0 && standIn ? mention(standIn.id) : null;
   }
 
   /** The embed field of the running map selection: whose turn it is, until when, and what happened so far. */
@@ -1025,7 +1095,7 @@ export class MatchHandler {
         lines.push('', '**Banned:**');
         for (const ban of state.bans) {
           lines.push(
-            `~~${inlineMap(ban.map)}~~ by ${getTeamName(ban.team)} (${ban.by ? `<@${ban.by}>` : 'timed out'})`,
+            `~~${inlineMap(ban.map)}~~ by ${getTeamName(ban.team)} (${ban.by ? mention(ban.by) : (this.banningStandIn(ban.team) ?? 'timed out')})`,
           );
         }
       }
@@ -1641,7 +1711,7 @@ export class MatchHandler {
       // Decided before anything is awaited: once everyone is ready the match is in progress (or in its map
       // selection) and the ready timer is gone, so the timer can never cancel a match "nobody was not ready" for.
       // As long as the state is READY_UP there is at least one player who is not ready.
-      const allReady = this.match.players.every((id) => this.match.readyPlayers.includes(id));
+      const allReady = this.notReady().length === 0;
       const selectsMap = allReady && this.needsMapSelection();
       if (selectsMap) this.beginMapSelection();
       else if (allReady) this.beginMatch();
@@ -1714,7 +1784,7 @@ export class MatchHandler {
     if (kind === 'vote_timeout' && this.match.state !== MatchState.IN_PROGRESS) return;
     const event: MatchStalledEvent = { matchId: this.match.id, kind };
     if (kind === 'ready_timeout') {
-      event.notReadyPlayers = this.match.players.filter((id) => !this.match.readyPlayers.includes(id));
+      event.notReadyPlayers = this.notReady();
     }
     console.log(`Match ${this.match.id} stalled (${kind}); it stays open`);
     if (this.onStalled) {
@@ -1830,7 +1900,8 @@ export class MatchHandler {
    * apply. Returns false, and changes nothing, unless the match is in progress and the player is in it.
    */
   retirePlayer(playerId: string): boolean {
-    if (this.match.state !== MatchState.IN_PROGRESS || !this.match.players.includes(playerId)) return false;
+    const known = this.match.players.includes(playerId) || this.standIns.some(({ id }) => id === playerId);
+    if (this.match.state !== MatchState.IN_PROGRESS || !known) return false;
     this.retired.add(playerId);
     return true;
   }
@@ -1853,8 +1924,9 @@ export class MatchHandler {
     if (this.match.state !== MatchState.IN_PROGRESS) return null;
 
     // Without the cancel vote, cancel votes are never counted (none can be cast, but a restored match might have some).
-    const votes = this.options.allowCancelVote ? this.match.votes : { ...this.match.votes, cancel: [] };
-    const decision = evaluateVotes(votes, this.match.players.length);
+    const counted = this.countedVotes();
+    const votes = this.options.allowCancelVote ? counted : { ...counted, cancel: [] };
+    const decision = evaluateVotes(votes, this.playerCount());
 
     if (decision === 'cancel') return this.cancelMatch('Match cancelled by player vote', 'cancel_vote');
     if (decision === 'team1') return this.finalizeResult(1, 'votes');
@@ -2094,7 +2166,7 @@ export class MatchHandler {
 
     const event: MatchEndEvent = { matchId: this.match.id, outcome: 'cancelled', reason: endReason };
     if (endReason === 'ready_timeout') {
-      event.notReadyPlayers = this.match.players.filter((id) => !this.match.readyPlayers.includes(id));
+      event.notReadyPlayers = this.notReady();
     }
 
     // The state changes before anything is awaited: from here on no other transition can get in between.
@@ -2573,8 +2645,8 @@ export class MatchHandler {
         { name: 'Match ID', value: this.match.id.slice(0, 8), inline: true },
         { name: 'Map', value: this.match.map ? inlineMap(this.match.map) : this.undecidedMapText(), inline: true },
         { name: 'Result', value: result, inline: true },
-        { name: this.teamLabel(1), value: formatPlayerList(this.match.teams.team1), inline: true },
-        { name: this.teamLabel(2), value: formatPlayerList(this.match.teams.team2), inline: true },
+        { name: this.teamLabel(1), value: formatPlayerList(this.lineup(1)), inline: true },
+        { name: this.teamLabel(2), value: formatPlayerList(this.lineup(2)), inline: true },
       )
       .setColor(statusColor)
       .setTimestamp();

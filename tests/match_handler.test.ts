@@ -3012,4 +3012,124 @@ describe('MatchHandler running a tournament game', () => {
       expect(unrated).toEqual(absent.stored);
     });
   });
+
+  describe('stand-ins (the simulated players of a trial tournament)', () => {
+    type StandInConfig = NonNullable<MatchHandlerConfig['standIns']>;
+    const mate = { id: 'sim-1', team: 1, ready: true, votes: true } as const;
+    const foes = [
+      { id: 'sim-2', team: 2, ready: true, votes: true },
+      { id: 'sim-3', team: 2, ready: true, votes: true },
+    ] as const;
+    /** p1 against nobody but stand-ins: what `createMatch(1)` puts into team 2 moves to team 1. */
+    const alone = async (standIns: StandInConfig, options: Partial<MatchHandlerOptions> = {}) => {
+      const t = await setup(1, { withAutojoin: false, handlerOptions: options, config: { standIns, rated: false } });
+      return t;
+    };
+    const lastEmbed = (channel: { sentMessages: Array<{ payload: any; edits: any[] }> }): string => {
+      const [message] = channel.sentMessages;
+      const { embeds } = message.edits[message.edits.length - 1] ?? message.payload;
+      return JSON.stringify(embeds.map((embed: any) => embed.toJSON?.() ?? embed));
+    };
+
+    it.each([
+      ['a result', 'team1'],
+      ['a cancel vote', 'cancel'],
+    ] as const)('without any nothing is different, through a whole match with %s', async (_what, choice) => {
+      const play = async (config: Partial<MatchHandlerConfig>) => {
+        jest.setSystemTime(new Date('2026-01-10T12:00:00Z'));
+        MatchModel.fake.reset();
+        MatchResultModel.fake.reset();
+        const t = await setup(4, { config });
+        await t.readyAll();
+        await advanceTime(1000);
+        await t.vote([
+          ['p1', choice],
+          ['p2', choice],
+          ['p3', choice],
+        ]);
+        await advanceTime(CLOSE_DELAY);
+        const messages = (channel: any) => channel.sentMessages.map(({ payload, edits }: any) => [payload, edits]);
+        return JSON.stringify([
+          messages(t.textChannel),
+          messages(t.resultsChannel),
+          t.order,
+          t.onMatchEnd.mock.calls,
+          MatchModel.fake.docs,
+          MatchResultModel.fake.docs,
+        ]).replace(/"_id":"[^"]*"/g, '"_id":""');
+      };
+      const without = await play({});
+      expect(without).toContain('<@p1>');
+      expect(await play({ standIns: [] })).toBe(without);
+    });
+
+    it('are named, ready at once, and vote with the real player; nothing stored knows them', async () => {
+      const t = await alone([mate, ...foes]);
+      expect(lastEmbed(t.textChannel)).toContain('3/4');
+      expect(lastEmbed(t.textChannel)).toContain('🤖 Sim 3');
+      await t.readyAll();
+      expect(t.match.state).toBe(MatchState.IN_PROGRESS);
+      await t.vote([['p1', 'team2']]);
+
+      expect(t.onMatchEnd).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'completed', winningTeam: 2 }));
+      expect(MatchResultModel.fake.docs).toHaveLength(1);
+      expect(JSON.stringify([MatchModel.fake.docs, MatchResultModel.fake.docs])).not.toContain('sim-');
+      const asked = JSON.stringify(t.guild.channels.create.mock.calls, (_key, value) =>
+        typeof value === 'bigint' ? String(value) : value,
+      );
+      expect(asked).toContain('"p1"');
+      expect(asked).not.toContain('sim-');
+      expect(lastEmbed(t.textChannel)).not.toContain('<@sim');
+    });
+
+    it('one that is not ready lets the match run into its timeout and is reported', async () => {
+      const t = await alone([{ ...mate, ready: false }, ...foes]);
+      await t.readyAll();
+      expect(t.match.state).toBe(MatchState.READY_UP);
+      await advanceTime(READY_TIMEOUT);
+      expect(t.onMatchEnd).toHaveBeenCalledWith(
+        expect.objectContaining({ reason: 'ready_timeout', notReadyPlayers: ['sim-1'] }),
+      );
+    });
+
+    it('those who do not vote keep the majority away until they do', async () => {
+      const t = await alone([mate, ...foes.map((foe) => ({ ...foe, votes: false }))]);
+      await t.readyAll();
+      await t.vote([['p1', 'team1']]);
+      expect(t.match.state).toBe(MatchState.IN_PROGRESS);
+      expect(t.handler.getStandIns().votes.team1).toEqual(['p1', 'sim-1']);
+      await t.handler.setStandInVotes('sim-9', true);
+      expect(t.match.state).toBe(MatchState.IN_PROGRESS);
+      await t.handler.setStandInVotes('sim-2', true);
+      expect(t.onMatchEnd).toHaveBeenCalledWith(expect.objectContaining({ winningTeam: 1, resultSource: 'votes' }));
+    });
+
+    it('follow the first real vote where there are two real players: three of four decide', async () => {
+      const t = await setup(2, {
+        withAutojoin: false,
+        config: {
+          standIns: [mate, foes[0]],
+          rated: false,
+        },
+      });
+      await t.readyAll();
+      await t.vote([
+        ['p1', 'team1'],
+        ['p2', 'team2'],
+      ]);
+      // The first vote alone made three of four.
+      expect(t.onMatchEnd).toHaveBeenCalledWith(expect.objectContaining({ winningTeam: 1 }));
+      expect(t.handler.getStandIns().players).toEqual(['sim-1', 'sim-2']);
+    });
+
+    it('one who left casts no vote', async () => {
+      const t = await alone([mate, ...foes]);
+      await t.readyAll();
+      expect(t.handler.retirePlayer('sim-2')).toBe(true);
+      expect(t.handler.retirePlayer('sim-3')).toBe(true);
+      expect(t.handler.retirePlayer('sim-4')).toBe(false);
+      await t.vote([['p1', 'team1']]);
+      expect(t.match.state).toBe(MatchState.IN_PROGRESS);
+    });
+  });
 });
