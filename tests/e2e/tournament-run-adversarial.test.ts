@@ -22,6 +22,7 @@ import {
   WorldOptions,
 } from '../emulator';
 import {
+  isDead,
   bannedMaps,
   isBlocked,
   joinQueue,
@@ -127,7 +128,8 @@ async function forge(
 async function deadClick(player: ScriptedPlayer, customId: string): Promise<void> {
   const reply = await staleClick(world, player, weeklyChannel(world).history[0], customId);
   expect(reply.errors).toEqual([]);
-  expect(reply.acknowledged).toBe(false);
+  // Nothing listens for it any more; the one listener that is always there says so, in private.
+  expect(isDead(reply)).toBe(true);
 }
 
 function expectRefusal(reply: InteractionResult, content: string): void {

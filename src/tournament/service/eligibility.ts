@@ -13,7 +13,8 @@
 import type { GamemodeConfig } from '../../types';
 import type { CycleData } from './cycle_data';
 import type { PostRecord } from './seat_record';
-import { withTimeout } from './timeout';
+import { withTimeout } from '../../utils/timeout';
+import { plural } from '../../utils/text';
 
 export const MAX_MIN_MATCHES = 1000;
 /** Looking one player up may take this long before they are let through; the count looks again. */
@@ -135,7 +136,7 @@ export function withoutRule(
   ]);
 }
 
-const matches = (needed: number): string => `${needed} rated queue match${needed === 1 ? '' : 'es'}`;
+const matches = (needed: number): string => plural(needed, 'rated queue match');
 
 export const ELIGIBILITY_TEXT = {
   rule: (needed: number): string => (needed === 0 ? 'everybody' : `players with at least ${matches(needed)}`),

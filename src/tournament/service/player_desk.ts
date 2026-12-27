@@ -37,6 +37,9 @@ const PLAYER_ID = /^\d{1,20}$/;
 const picked = ({ interaction }: ButtonContext): string[] | null =>
   interaction.isStringSelectMenu() ? interaction.values : null;
 
+/** Whom or what a click is about: what its button carries, or the one thing picked in a menu. */
+const chosen = (context: ButtonContext): string => context.arg ?? picked(context)?.[0] ?? '';
+
 export interface PlayerDeskHost {
   guild: Guild;
   knownMaps(teamSize: number): string[];
@@ -150,7 +153,7 @@ export class PlayerDesk {
           context,
           (meta, record) => {
             const wasIn = isActive(meta.enrolments[playerId]);
-            const result = acceptInvite(meta, playerId, context.arg ?? '', capacityRulesOf(record), this.host.now());
+            const result = acceptInvite(meta, playerId, chosen(context), capacityRulesOf(record), this.host.now());
             captain = result.ok ? result.team.captain : null;
             // The answer tells them their status, as for a click on Enrol.
             return result.ok && !wasIn
@@ -172,7 +175,7 @@ export class PlayerDesk {
         ),
       ),
       tr: team((context, playerId) => {
-        const invited = context.arg ?? '';
+        const invited = chosen(context);
         return this.changeTeam(
           context,
           (meta) => revokeInvite(meta, playerId, invited),
@@ -183,7 +186,7 @@ export class PlayerDesk {
         this.changeTeam(context, (meta) => leaveTeam(meta, playerId), PLAYER_TEXT.leftTeam),
       ),
       tk: team((context, playerId) => {
-        const member = context.arg ?? '';
+        const member = chosen(context);
         return this.changeTeam(
           context,
           (meta) => dismissMember(meta, playerId, member),
@@ -215,11 +218,16 @@ export class PlayerDesk {
   }
 
   /** Why nothing can be changed (any more), null when it can. */
-  private refusal(meta: ServiceMeta, record: TournamentRecord, feature: Feature): string | null {
+  private refusal(
+    { clickedAt }: ButtonContext,
+    meta: ServiceMeta,
+    record: TournamentRecord,
+    feature: Feature,
+  ): string | null {
     if (record.status !== 'active' || meta.phase === 'cancelled' || meta.phase === 'completed') {
       return TEXT.over(record.name, record.status === 'active' ? meta.phase : record.status);
     }
-    if (!signUpOpen(meta, this.host.now())) return PLAYER_TEXT.closed;
+    if (!signUpOpen(meta, clickedAt)) return PLAYER_TEXT.closed;
     const settings = settingsOf(record);
     if (!runSettingsOf(settings)[feature]) return PLAYER_TEXT.off;
     return feature === 'premadeTeams' && settings.teamSize < 2 ? PLAYER_TEXT.off : null;
@@ -234,7 +242,7 @@ export class PlayerDesk {
     const found: { refusal: string | null } = { refusal: null };
     try {
       const stored = await this.host.change(context.tournamentId, (meta, record) => {
-        found.refusal = this.refusal(meta, record, feature);
+        found.refusal = this.refusal(context, meta, record, feature);
         if (found.refusal) return null;
         const next = change(meta, record);
         if (typeof next !== 'string') return next;
@@ -286,7 +294,7 @@ export class PlayerDesk {
   private async mapPanel(context: ButtonContext, notice: string | null): Promise<ButtonReply> {
     const found = await this.host.read(context.tournamentId);
     if (!found) return TEXT.unknownTournament;
-    const refusal = this.refusal(found.meta, found.record, 'mapVoting');
+    const refusal = this.refusal(context, found.meta, found.record, 'mapVoting');
     if (refusal) return refusal;
     const settings = settingsOf(found.record);
     const known = this.host.knownMaps(settings.teamSize);
@@ -304,7 +312,7 @@ export class PlayerDesk {
   private async electionPanel(context: ButtonContext, notice: string | null, page: number): Promise<ButtonReply> {
     const found = await this.host.read(context.tournamentId);
     if (!found) return TEXT.unknownTournament;
-    const refusal = this.refusal(found.meta, found.record, 'councilElection');
+    const refusal = this.refusal(context, found.meta, found.record, 'councilElection');
     if (refusal) return refusal;
     const { shown } = candidatePage(found.meta, page);
     const names = new Map(Object.entries(await this.host.lookUpNames(shown)));
@@ -368,7 +376,7 @@ export class PlayerDesk {
     const playerId = interaction.user.id;
     const found = await this.host.read(tournamentId);
     if (!found) return TEXT.unknownTournament;
-    const refusal = this.refusal(found.meta, found.record, 'premadeTeams');
+    const refusal = this.refusal(context, found.meta, found.record, 'premadeTeams');
     if (refusal) return refusal;
     const team = teamOfPlayer(found.meta, playerId);
     const others = team

@@ -8,8 +8,7 @@ import { buttonId } from './ids';
 import type { StatusPayload } from './render';
 import { discordTime, discordTimeWithRelative } from './time';
 import { countVoters, votersOf } from './weekly';
-
-const plural = (count: number, word: string, many = `${word}s`): string => `${count} ${count === 1 ? word : many}`;
+import { plural, safeCut } from '../../utils/text';
 
 export const playersNeeded = (poll: Pick<Poll, 'minTeams' | 'teamSize'>): number => poll.minTeams * poll.teamSize;
 
@@ -35,7 +34,7 @@ export function renderPoll(poll: Poll, mode: string, now: number, minMatches: nu
     lines.push(
       `Pick **every** time you could play (${size}). You can change your picks until the poll closes ` +
         `${discordTimeWithRelative(poll.closesAt)}.`,
-      `The time with the most players wins if at least **${needed} players** picked it.`,
+      `The time with the most players wins if at least **${plural(needed, 'player')}** picked it.`,
       ...(minMatches > 0 ? [`Only votes of ${ELIGIBILITY_TEXT.rule(minMatches)} here count.`] : []),
     );
   } else if (poll.state === 'open') {
@@ -57,7 +56,7 @@ export function renderPoll(poll: Poll, mode: string, now: number, minMatches: nu
 
   const embed = new EmbedBuilder()
     .setTitle(`🗳️ ${mode} Weekly: when do you play?`.slice(0, 256))
-    .setDescription(`${lines.join('\n')}\n\n${slotLines(poll)}`.slice(0, 4096))
+    .setDescription(safeCut(`${lines.join('\n')}\n\n${slotLines(poll)}`, 4096))
     .setColor(open ? 0x00ae86 : 0x95a5a6);
   if (open)
     embed.setFooter({ text: `${plural(countVoters(poll), 'player')} voted. Your picks are only shown to you.` });

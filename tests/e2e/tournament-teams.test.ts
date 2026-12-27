@@ -397,3 +397,27 @@ describe('strength and places', () => {
     }
   });
 });
+
+it('a team of 8: every invitation and every member can be reached by its captain', async () => {
+  const names = Array.from({ length: 8 }, (_, index) => `p${index + 1}`);
+  await begin(names, { team_size: 8 });
+  const [ann, ...others] = players;
+  await make(ann, 'Night Shift');
+  for (const other of others) await inviteTo(ann, other);
+  const menu = async (action: RegExp) => {
+    const { message } = await open(ann);
+    const found = message!.selects.find(({ customId }) => action.test(customId))!;
+    return { message: message!, found, labels: found.options.map(({ label }) => label) };
+  };
+  const invitations = await menu(/:tr$/);
+  expect(invitations.labels).toEqual(others.map(({ name }) => `Take back: invitation of ${name}`));
+  await ann.sendSelect(invitations.message, invitations.found.customId, [others[6].id]);
+  expect((await menu(/:tr$/)).labels).toHaveLength(6);
+  await inviteTo(ann, others[6]);
+  for (const other of others) await join(other, 'Night Shift');
+  const members = await menu(/:tk$/);
+  expect(members.labels).toEqual(others.map(({ name }) => `Take out ${name}`));
+  await ann.sendSelect(members.message, members.found.customId, [others[6].id]);
+  expect((await open(ann)).content).toContain('(7/8)');
+  expect((await open(ann)).content).not.toContain(others[6].mention);
+});

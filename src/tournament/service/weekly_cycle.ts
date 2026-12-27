@@ -26,7 +26,7 @@ import type { StatusPayload } from './render';
 import type { ButtonContext } from './service';
 import { isGone, StatusMessage } from './status_message';
 import { discordTime, discordTimeWithRelative } from './time';
-import { forEachBounded } from './timeout';
+import { forEachBounded } from '../../utils/timeout';
 import { countVoters, decidePoll, pollTimes, vote, weeklySetupOf, WeeklySettings } from './weekly';
 import {
   closePanel,
@@ -39,6 +39,7 @@ import {
   votedDm,
   waitingPost,
 } from './weekly_render';
+import { plural } from '../../utils/text';
 
 /** The council has this long to take back that a poll was closed early, before the time is decided. */
 export const EARLY_CLOSE_DELAY_MS = 10 * 60 * 1000;
@@ -90,6 +91,8 @@ export interface CycleHost {
   dmLater(playerIds: readonly string[], content: string): void;
   /** Something became due: the tick should come soon (and often). */
   kick(): void;
+  /** Whether a click that was made before this deadline is not dealt with yet, see Clicks. */
+  clicksWaiting(deadline: number): boolean;
 }
 
 export class WeeklyCycle {
@@ -243,7 +246,10 @@ export class WeeklyCycle {
     }
 
     let created = false;
-    if (poll?.state === 'open' && this.host.now() >= poll.decidesAt) {
+    // A vote from before the end that is still being stored counts: the step after it decides.
+    const undecided = poll?.state === 'open' && this.host.now() >= poll.decidesAt;
+    if (poll && undecided && this.host.clicksWaiting(poll.closesAt)) this.host.detached(() => this.host.kick());
+    else if (poll && undecided) {
       poll = await this.decide(poll, setup.settings);
       created = poll.state === 'decided';
     }
@@ -399,7 +405,10 @@ export class WeeklyCycle {
     if (counted.first) {
       await this.mutatePoll(poll.id, (current) => ({ ...current, countFailedAt: counted.since }));
       const minutes = Math.round(settings.countPatienceMs / 60_000);
-      alertAdmins(`WEEKLY POLL WAITS: ${what}. It is tried again; in ${minutes} minutes every vote counts`, error);
+      alertAdmins(
+        `WEEKLY POLL WAITS: ${what}. It is tried again; in ${plural(minutes, 'minute')} every vote counts`,
+        error,
+      );
     }
     return 'wait';
   }
@@ -583,7 +592,7 @@ export class WeeklyCycle {
             return null;
           }
           if (slots === null) return null;
-          if (this.host.now() >= poll.closesAt) {
+          if (context.clickedAt >= poll.closesAt) {
             found.answer = POLL_TEXT.closed;
             return null;
           }

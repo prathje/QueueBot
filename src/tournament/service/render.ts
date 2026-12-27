@@ -42,8 +42,9 @@ import { rankMaps } from './map_vote';
 import { teamLines } from './player_render';
 import { closeCheckIn, runSettingsOf, standbyInUse } from './running';
 import { discordTime, discordTimeWithRelative } from './time';
+import { plural, pluralWord, safeCut, titleName, wholeLines } from '../../utils/text';
 
-export { BUTTON_PREFIX, buttonId };
+export { BUTTON_PREFIX, buttonId, plural };
 
 /** Discord: at most 1024 characters per embed field. The lists stay well below, the rest is "+N more". */
 const LIST_BUDGET = 900;
@@ -51,7 +52,6 @@ const LIST_BUDGET = 900;
 const EMBED_BUDGET = 5700;
 const MAX_ENCOUNTER_FIELDS = 14;
 
-export const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`;
 const mention = (playerId: string): string => `<@${playerId}>`;
 
 /** The settings of a tournament as they are now: what it was created with, and what the council changed since. */
@@ -96,23 +96,14 @@ export function layoutPreviewOf(record: TournamentRecord, teamCount: number): st
   const { minTeams } = resolveSettings(levels);
   const smallest = planLayout(minTeams, levels);
   return (
-    `${plural(teamCount, 'team')} -> no layout yet, at least ${minTeams} teams are needed` +
+    `${plural(teamCount, 'team')} -> no layout yet, at least ${plural(minTeams, 'team')} ${minTeams === 1 ? 'is' : 'are'} needed` +
     (smallest.chosen ? `\nWith ${formatLayoutPreview(smallest, minTeams).replace(' -> ', ': ')}` : '')
   );
 }
 
 /** Lines joined up to the budget; what does not fit is counted in a last line. */
 function clipLines(lines: string[], unit: string, budget: number = LIST_BUDGET): string {
-  const kept: string[] = [];
-  let used = 0;
-  for (const line of lines) {
-    if (used + line.length + 1 > budget) break;
-    kept.push(line);
-    used += line.length + 1;
-  }
-  const left = lines.length - kept.length;
-  if (left > 0) kept.push(`… +${left} more ${unit}${left === 1 ? '' : 's'}`);
-  return kept.join('\n');
+  return wholeLines(lines, budget, (left) => `… +${left} more ${pluralWord(left, unit)}`);
 }
 
 /** During check-in a player who has confirmed is marked. */
@@ -219,15 +210,28 @@ export interface RunView {
 
 /** Discord: at most 4096 characters in an embed description. */
 const DESCRIPTION_BUDGET = 3900;
+/** The standings always get at least this much, so that the best teams are on the message whatever else is. */
+const MIN_STANDINGS = 400;
 
-const codeBlock = (lines: string): string => lines;
+/** The first block of a table, and how many of its rows are not in there. `head`: the lines every block repeats. */
+function firstBlock(chunks: readonly string[], head: number, unit: string): string {
+  const rows = (chunk: string): number => chunk.split('\n').length - 2 - head;
+  const left = chunks.slice(1).reduce((sum, chunk) => sum + rows(chunk), 0);
+  return left === 0 ? chunks[0] : `${chunks[0]}\n… +${left} more ${pluralWord(left, unit)}`;
+}
 
 /**
  * THE overview of a tournament that is being played, as text: where it is and the schedule, and (unless `withImages`)
  * the standings, the rounds and the final as the formatter's tables in code blocks. With images the picture next to
- * the text shows those (images.ts); this is also what stands there when no picture can be made.
+ * the text shows those (images.ts); this is also what stands there when no picture can be made. `hasRounds`: the rounds
+ * are in there; otherwise the message lists them in fields of its own, see encounterFields.
  */
-export function renderOverview(state: TournamentState, now: number, withImages = false): { text: string } {
+export function renderOverview(
+  state: TournamentState,
+  now: number,
+  withImages = false,
+  budget: number = DESCRIPTION_BUDGET,
+): { text: string; hasRounds: boolean } {
   const phase = getPhase(state);
   const lines: string[] = [];
   const schedule = phase === 'cancelled' ? null : getSchedule(state, now);
@@ -254,20 +258,20 @@ export function renderOverview(state: TournamentState, now: number, withImages =
     if (state.paused) lines.push('⏸️ **Paused by the council.**');
   }
 
-  if (withImages) return { text: lines.join('\n') };
+  if (withImages) return { text: lines.join('\n'), hasRounds: false };
 
-  const blocks: string[] = [];
-  const standings = formatStandings(state, { maxLength: 1500 });
-  blocks.push(codeBlock(standings[0]));
-  if (state.final) blocks.push(codeBlock(formatFinal(state, { maxLength: 700 })[0]));
+  const final = state.final ? firstBlock(formatFinal(state, { maxLength: 900 }), 0, 'line') : null;
+  const used = [...lines, ...(final ? [final] : [])].join('\n').length;
+  // 30 characters for the line that says how many teams are missing.
+  const room = Math.max(MIN_STANDINGS, Math.min(2600, budget - used - 30));
+  const text = [
+    ...lines,
+    firstBlock(formatStandings(state, { maxLength: room }), 1, 'team'),
+    ...(final ? [final] : []),
+  ];
   const rounds = formatRounds(state, { maxLength: 1200 });
-  // When they do not all fit, the message lists them in fields of its own, see encounterFields.
-  if (state.rounds.length > 0 && rounds.length === 1) blocks.push(codeBlock(rounds[0]));
-
-  let text = [...lines, ...blocks].join('\n');
-  if (text.length > DESCRIPTION_BUDGET) text = [...lines, blocks[0], blocks[blocks.length - 1]].join('\n');
-  if (text.length > DESCRIPTION_BUDGET) text = [...lines, blocks[0]].join('\n').slice(0, DESCRIPTION_BUDGET);
-  return { text };
+  const hasRounds = state.rounds.length > 0 && rounds.length === 1 && [...text, rounds[0]].join('\n').length <= budget;
+  return { text: [...text, ...(hasRounds ? rounds : [])].join('\n'), hasRounds };
 }
 
 /** One encounter with how it stands, and the scores of its games when there are any. */
@@ -324,7 +328,7 @@ export function encounterFields(state: TournamentState, budget: number): Array<{
       const rest = stages.slice(index).map((stage) => stage.name.toLowerCase());
       fields.push({
         name: 'Earlier results',
-        value: `No room here for ${rest.reverse().join(', ')}.`.slice(0, LIST_BUDGET),
+        value: safeCut(`No room here for ${rest.reverse().join(', ')}.`, LIST_BUDGET),
       });
       break;
     }
@@ -385,7 +389,7 @@ export function renderStatus(
   ].filter((line): line is string => line !== null);
 
   const embed = new EmbedBuilder()
-    .setTitle(`🏆 ${record.name}`.slice(0, 256))
+    .setTitle(`🏆 ${titleName(record.name)}`)
     .setDescription(description.join('\n'))
     .setColor(COLORS[meta.phase])
     .addFields({ name: 'Format', value: formatText(settings, finalSettings) });
@@ -545,8 +549,7 @@ function renderRunStatus(
   ].filter((line): line is string => line !== null);
 
   const embed = new EmbedBuilder()
-    .setTitle(`🏆 ${record.name}`.slice(0, 256))
-    .setDescription([...head, renderOverview(state, now, withImages).text].join('\n').slice(0, 4096))
+    .setTitle(`🏆 ${titleName(record.name)}`)
     .setColor(COLORS[meta.phase])
     .addFields({ name: 'Format', value: formatText(settings, finalSettings) });
 
@@ -585,7 +588,12 @@ function renderRunStatus(
     embed.setFooter({ text: 'My match: what you have to do now. Withdraw: leave the tournament for good.' });
   }
 
-  if (withImages || formatRounds(state, { maxLength: 1200 }).length > 1) {
+  // The fields above are lists that say what they leave out; the tables get what is left of the embed.
+  const before = [...head, ''].join('\n').length;
+  const budget = Math.min(DESCRIPTION_BUDGET, EMBED_BUDGET - embedLength(embed.toJSON())) - before;
+  const overview = renderOverview(state, now, withImages, budget);
+  embed.setDescription([...head, overview.text].join('\n'));
+  if (!overview.hasRounds && state.rounds.length > 0) {
     const used = embedLength(embed.toJSON());
     embed.addFields(encounterFields(state, EMBED_BUDGET - used));
   }
@@ -823,7 +831,7 @@ export function completedAnnouncement(record: TournamentRecord, state: Tournamen
   const shown = ranking.slice(0, 16);
   while (shown.length > 1 && [head, ...shown].join('\n').length > MAX_POST - 30) shown.pop();
   const left = ranking.length - shown.length;
-  return [head, ...shown, ...(left > 0 ? [`… +${left} more teams`] : [])].join('\n');
+  return [head, ...shown, ...(left > 0 ? [`… +${left} more ${pluralWord(left, 'team')}`] : [])].join('\n');
 }
 
 export function cancelledAnnouncement(record: TournamentRecord, meta: ServiceMeta): string {
@@ -962,7 +970,7 @@ export const TEXT = {
     (place !== null ? `: your team finished in place **${place}**` : '') +
     `. The ranking is in <#${weeklyChannelId}>. Thanks for playing! You can join queues again.`,
   tooFewTeams: (teams: number, minTeams: number, teamSize: number): string =>
-    `Only ${plural(teams, 'team')} checked in; at least ${minTeams} teams of ${teamSize} are needed.`,
+    `Only ${plural(teams, 'team')} checked in; at least ${plural(minTeams, 'team')} of ${teamSize} ${minTeams === 1 ? 'is' : 'are'} needed.`,
   cancelledDm: (name: string, reason: string): string =>
     `🚫 **${inlineName(name, 100)}**, which you signed up for, has been cancelled.` +
     (reason ? ` Reason: ${inlineName(reason, 300)}` : ''),

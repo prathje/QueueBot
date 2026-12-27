@@ -18,6 +18,8 @@ import {
 import { enterScore } from '../commands';
 import { inlineName, plainName } from '../format';
 import type { CommandResult, GameScore, Side, TournamentState } from '../types';
+import { plural } from '../../utils/text';
+import { CLICK_WAIT_MS } from '../../utils/clicks';
 import { buttonId } from './ids';
 
 /** A decided game whose score can be entered. */
@@ -40,9 +42,16 @@ export interface ScorableTeam {
 
 export class ScorableGames {
   private readonly games = new Map<string, ScorableGame>();
+  /** Games that cannot get a score any more, and since when: for a form that was sent before that, see get(). */
+  private readonly past = new Map<string, { game: ScorableGame; until: number }>();
 
-  get(tournamentId: string, matchId: string | undefined): ScorableGame | null {
-    const game = matchId === undefined ? undefined : this.games.get(matchId);
+  constructor(private readonly now: () => number) {}
+
+  /** `sentAt`: also a game that could still get a score then. */
+  get(tournamentId: string, matchId: string | undefined, sentAt?: number): ScorableGame | null {
+    let game = matchId === undefined ? undefined : this.games.get(matchId);
+    const past = matchId === undefined ? undefined : this.past.get(matchId);
+    if (!game && past && sentAt !== undefined && sentAt < past.until) game = past.game;
     return game?.tournamentId === tournamentId ? game : null;
   }
 
@@ -55,8 +64,15 @@ export class ScorableGames {
     for (const game of [...this.games.values()]) {
       if (game.shownIn !== matchId) continue;
       if (goesOn && game.matchId === matchId) game.shownIn = null;
-      else this.games.delete(game.matchId);
+      else this.end(game);
     }
+  }
+
+  private end(game: ScorableGame): void {
+    const now = this.now();
+    this.games.delete(game.matchId);
+    for (const [matchId, { until }] of this.past) if (now - until > CLICK_WAIT_MS) this.past.delete(matchId);
+    this.past.set(game.matchId, { game, until: now });
   }
 
   /** The next game of an encounter has its match: the game right before it, if that can still get a score. */
@@ -65,7 +81,7 @@ export class ScorableGames {
     for (const game of [...this.games.values()]) {
       if (game.encounterId !== encounterId || game.matchId === matchId) continue;
       if (game.gameNumber === gameNumber - 1) (found = game).shownIn = matchId;
-      else this.games.delete(game.matchId);
+      else this.end(game);
     }
     return found;
   }
@@ -95,7 +111,7 @@ export const SCORE_TEXT = {
   offer: (game: ScorableGame, minutes: number | null): string =>
     `📝 ${game.shownIn === game.matchId ? 'If you like, enter the score' : `If you like, enter the score of **game ${game.gameNumber}**`}` +
     ` (${name(game.teams[0])} : ${name(game.teams[1])}). Nobody has to: it only breaks ties in the standings and is shown with the ` +
-    `result. ${minutes === null ? 'This is possible until this channel closes' : `The channel stays up to ${minutes === 1 ? 'one minute' : `${minutes} minutes`} for that`}.`,
+    `result. ${minutes === null ? 'This is possible until this channel closes' : `The channel stays up to ${minutes === 1 ? 'one minute' : plural(minutes, 'minute')} for that`}.`,
   entered: (game: ScorableGame, score: GameScore, by: string): string =>
     `📝 <@${by}> entered the score: ${versus(game, score)}. If that is wrong, somebody of the other team can enter another ` +
     'one while this channel is there: then none is stored, and the council decides.',

@@ -19,7 +19,7 @@ import type {
   TournamentMatchSpec,
   TournamentPorts,
 } from '../tournament/service/ports';
-import { withTimeout } from '../tournament/service/timeout';
+import { withTimeout } from '../utils/timeout';
 import { IMatch, IMatchResult, MatchState, tournamentQueueId } from '../types';
 import { alertAdmins } from './admin_alerts';
 import { MatchHandler, MatchMapSelectionOptions, UNDECIDED_MAP } from './match_handler';

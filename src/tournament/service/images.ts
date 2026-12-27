@@ -39,6 +39,7 @@ import type { ServiceMeta } from './meta';
 import { registrationHint, rosterOf, settingsLevelsOf, settingsOf, signUpOpen } from './render';
 import { runSettingsOf } from './running';
 import { allTeams, MAX_TEAM_NAME, membersOf, teamOfPlayer } from './teams';
+import { plural } from '../../utils/text';
 
 /** Draws the pictures. Every method returns null when it cannot (the caller then shows text). */
 export interface TournamentImageRenderer {
@@ -131,7 +132,7 @@ export function registrationImages(input: RegistrationImageInput): ImageSet {
   const hint = registrationHint(view, settings, checkin);
   const layoutPreview = plan
     ? formatLayoutPreview(plan, teamCount).replace('->', '·')
-    : `At least ${settings.minTeams} teams${settings.teamSize === 1 ? '' : ` of ${settings.teamSize}`} are needed`;
+    : `At least ${plural(settings.minTeams, 'team')}${settings.teamSize === 1 ? '' : ` of ${settings.teamSize}`} ${settings.minTeams === 1 ? 'is' : 'are'} needed`;
 
   const premade = settings.teamSize > 1 && runSettingsOf(settings).premadeTeams;
   const teamNameOf = (playerId: string): string => {

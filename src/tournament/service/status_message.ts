@@ -19,7 +19,7 @@
 import { AttachmentBuilder, Message } from 'discord.js';
 import { ESTIMATE_TOLERANCE_MS, ImageFile, ImageSet } from './images';
 import type { StatusPayload } from './render';
-import { withTimeout } from './timeout';
+import { withTimeout } from '../../utils/timeout';
 
 export const TEXT_DELAY_MS = 750;
 /** A Refresh with nothing new to show edits the message at most this often. */

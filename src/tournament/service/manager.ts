@@ -24,7 +24,7 @@ import {
 } from 'discord.js';
 import { alertAdmins } from '../../services/admin_alerts';
 import type { GamemodeConfig } from '../../types';
-import { inlineName } from '../format';
+import { inlineName, plainName } from '../format';
 import type { TournamentStore } from '../storage/types';
 import type { TournamentPorts } from './ports';
 import type { TournamentImageRenderer } from './images';
@@ -33,7 +33,10 @@ import { settingsOf, TEXT } from './render';
 import type { CouncilInteraction } from './council';
 import { ButtonReply, Clock, systemClock, TournamentService } from './service';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, parseLocalDateTime } from './time';
-import { withTimeout } from './timeout';
+import { withTimeout } from '../../utils/timeout';
+import { clickTime } from '../../utils';
+import { claimInteraction } from '../../utils/interactions';
+import { plural, safeCut } from '../../utils/text';
 
 /** How often the due transitions are looked for. Deadlines are stored; the timer only decides how late they fire. */
 export const TICK_INTERVAL_MS = 30 * 1000;
@@ -293,8 +296,9 @@ export class TournamentManager {
   private async onInteraction(interaction: Interaction): Promise<void> {
     if (!isTournamentComponent(interaction)) return;
     if (!isTournamentButton(interaction.customId)) return;
+    claimInteraction(interaction);
     const parsed = parseButtonId(interaction.customId);
-    // The place in the order of the clicks is taken before anything is awaited, see TournamentService.arrive().
+    // The place in the order of the clicks is taken before anything is awaited, see Clicks.
     const service =
       this.getServices().find((candidate) => candidate.getActive()?.record.id === parsed?.tournamentId) ??
       this.getServices().find((candidate) => parsed !== null && candidate.knowsPoll(parsed.tournamentId));
@@ -320,7 +324,8 @@ export class TournamentManager {
       }
       return;
     }
-    const place = service?.arrive() ?? null;
+    const clickedAt = clickTime(interaction.createdTimestamp, this.clock.now());
+    const place = service?.clicks.arrive(clickedAt) ?? null;
 
     // Acknowledge within Discord's three seconds before anything else; everything after it answers with editReply:
     // with a new message only the user sees, or on the menu the click came from.
@@ -330,7 +335,7 @@ export class TournamentManager {
       else await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     } catch (error) {
       console.error('Failed to ack tournament interaction:', error);
-      place?.leave();
+      place?.done();
       return;
     }
 
@@ -338,12 +343,14 @@ export class TournamentManager {
     try {
       await place?.turn;
       // Whatever needs the lock asks for it right here, before the call returns.
-      const answer = this.handleButton(interaction, parsed, service);
+      const answer = this.handleButton(interaction, parsed, service, clickedAt);
       place?.leave();
       reply = await answer;
     } catch (error) {
       console.error(`Error handling tournament button ${String(interaction.customId).slice(0, 100)}:`, error);
       reply = TEXT.failed;
+    } finally {
+      place?.done();
     }
     try {
       await interaction.editReply(
@@ -372,6 +379,7 @@ export class TournamentManager {
     interaction: CouncilInteraction,
     parsed: ParsedButtonId | null,
     known: TournamentService | undefined,
+    clickedAt: number,
   ): Promise<ButtonReply> {
     if (!parsed) return TEXT.malformed;
     const { tournamentId, action, arg } = parsed;
@@ -387,7 +395,7 @@ export class TournamentManager {
       }
       if (!service) return TEXT.unknownTournament;
     }
-    return service.handleButton({ interaction, tournamentId, arg }, action);
+    return service.handleButton({ interaction, tournamentId, arg, clickedAt }, action);
   }
 
   // --- slash commands ----------------------------------------------------------------------------------------------
@@ -417,7 +425,7 @@ export class TournamentManager {
   }
 
   private async runCommand(interaction: ChatInputCommandInteraction): Promise<void> {
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    if (!interaction.deferred) await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const answer = (content: string) => interaction.editReply({ content, allowedMentions: { parse: [] } });
 
     const service = this.resolveService(interaction);
@@ -433,7 +441,7 @@ export class TournamentManager {
           await answer(TEXT.councilOnly);
           return;
         }
-        await answer((await service.info()).slice(0, 1900));
+        await answer(safeCut(await service.info(), 1900));
         return;
       }
       case 'tournament_log':
@@ -487,13 +495,13 @@ export class TournamentManager {
           [
             `Created **${inlineName(record.name, 100)}** for ${gamemode.displayName}: registration is open in ` +
               `<#${meta.channels.weeklyChannelId}>.`,
-            `**Start:** ${discordTimeWithRelative(meta.startAt)} — you typed \`${typed.trim().slice(0, 40)}\`, read as ` +
+            `**Start:** ${discordTimeWithRelative(meta.startAt)} — you typed \`${plainName(typed, 40)}\`, read as ` +
               `${timezone} time. This line shows it in your own time zone: check that it is what you meant.` +
               (start.ambiguous
                 ? ' That hour exists twice on this day (the clocks go back); the earlier one was taken.'
                 : ''),
-            `**Check-in opens:** ${discordTime(meta.checkinOpensAt, 'f')} (${meta.checkinMinutes} minutes before).`,
-            `${settings.teamSize === 1 ? '1v1' : `Teams of ${settings.teamSize}`}, at least ${settings.minTeams} teams, ` +
+            `**Check-in opens:** ${discordTime(meta.checkinOpensAt, 'f')} (${plural(meta.checkinMinutes, 'minute')} before).`,
+            `${settings.teamSize === 1 ? '1v1' : `Teams of ${settings.teamSize}`}, at least ${plural(settings.minTeams, 'team')}, ` +
               `${settings.rated ? 'rated' : '**unrated** (a test)'}.`,
           ].join('\n'),
         );

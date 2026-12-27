@@ -104,6 +104,7 @@ import { allTeams, membersOf, teamById } from './teams';
 import { discordTime, discordTimeWithRelative, parseLocalDateTime, START_FORMAT } from './time';
 import { takeBack } from './undo';
 import { settingsOf } from './render';
+import { plural } from '../../utils/text';
 
 const MINUTE = 60_000;
 /** Discord: at most this many options in a menu; two are kept for turning the page. */
@@ -679,7 +680,7 @@ function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
         ...allTeams(meta).map((team) => ({
           value: `team:${team.id}`,
           label: `Team ${plainName(team.name, 40)}`,
-          description: `premade, ${membersOf(meta, team.id).length} of ${rules.teamSize} players`,
+          description: `premade, ${membersOf(meta, team.id).length} of ${plural(rules.teamSize, 'player')}`,
         })),
         ...active.map((enrolment) => ({
           value: enrolment.playerId,
@@ -856,7 +857,7 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
             label: plainTeam(ctx, team.id),
             description: team.withdrawn
               ? 'withdrawn'
-              : `${isShort(state, team.id) ? 'SHORT OF A PLAYER, ' : ''}${team.players.length} players${team.formerPlayers.length > 0 ? `, ${team.formerPlayers.length} left` : ''}`,
+              : `${isShort(state, team.id) ? 'SHORT OF A PLAYER, ' : ''}${plural(team.players.length, 'player')}${team.formerPlayers.length > 0 ? `, ${team.formerPlayers.length} left` : ''}`,
           })),
         ...(state.standby.length > 0 || outsidersOf(ctx).length > 0
           ? [
@@ -872,7 +873,7 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
               {
                 value: 'queues',
                 label: 'Queues: lock or release a player',
-                description: `${keptOutOf(state, meta, ctx.now).players.length} players are kept out of the queues right now`,
+                description: `${plural(keptOutOf(state, meta, ctx.now).players.length, 'player')} kept out of the queues right now`,
               },
             ]
           : []),
@@ -1297,7 +1298,9 @@ function settingsScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const patch = (field.extra ? { extra: { [key]: value } } : { [key]: value }) as SettingsPatch;
   const after = { ...levels, tournament: applySettingsPatch(state.settings, target, patch) };
   const lines = [`${settingName(key)}: ${show(field)} → **${show(field, after)}**`];
-  if (show(field) === show(field, after)) {
+  if (settingValueText(key, value) === show(field)) {
+    lines.push('This is the value it has already: nothing changes for the matches.');
+  } else if (show(field) === show(field, after)) {
     lines.push('⚠️ This makes no difference right now: a stage or a kind of match has a value of its own, which wins.');
   }
   if (!state.layout) {
@@ -1388,7 +1391,7 @@ function postponeScreen(ctx: FlowContext, path: readonly string[]): Screen {
         : `Check-in opens ${discordTime(after.checkinOpensAt, 'f')}.`,
       'It is announced in the weekly channel, and everybody who signed up gets a DM.',
     ],
-    undo: `Undo restores the old start; if that has passed by then, it starts ${MIN_NOTICE_MINUTES} minutes later.`,
+    undo: `Undo restores the old start; if that has passed by then, it starts ${plural(MIN_NOTICE_MINUTES, 'minute')} later.`,
     fingerprint: `start:${meta.startAt}`,
     execute: {
       kind: 'meta',

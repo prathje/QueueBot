@@ -62,6 +62,8 @@ import { ScorableGame, ScorableGames, SCORE_TEXT, scoreRow } from './scores';
 import { holdsOf, keptOutOf } from './queue_hold';
 import { BUSY, missedReadyUps, PLACE_OPEN, shortTeamsOf, WaitingEncounter, waitingEncounters } from './short_teams';
 import { VoiceMover } from './voice';
+import { plural, pluralWord, wholeLines } from '../../utils/text';
+import { withTimeout } from '../../utils/timeout';
 
 export interface RunnerSnapshot {
   record: TournamentRecord;
@@ -104,6 +106,9 @@ export interface RunnerHost {
   kick(): void;
 }
 
+/** A step waits this long for the requests to Discord that belong to its matches; then others get the lock. */
+const SETUP_WAIT_MS = 10 * 1000;
+
 interface LiveEntry {
   tournamentId: string;
   matchId: string;
@@ -117,8 +122,12 @@ interface LiveEntry {
   title: string;
   /** Whether its players are moved between the lounge and its voice channels (setting `autoMoveVoice`). */
   autoMove: boolean;
-  /** null while the match is being set up. */
+  /** null while the match is being set up; that may go on after the step that asked for it, see setUp. */
   handle: LiveMatch | null;
+  /** The step that asked for the match did not wait for it any longer. */
+  late?: boolean;
+  /** Nobody wants the match any more, although it is still being set up: it ends as soon as it is there. */
+  unwanted?: string;
   /** The voice channels of the game before that it takes over. */
   kept?: KeptVoice;
   /** The match has an outcome (completed or cancelled); its channels are still there until it closes. */
@@ -244,8 +253,8 @@ const sameMembers = (a: readonly string[], b: readonly string[]): boolean =>
 /** How a game stood: "Red 1, Blue 2 (4 players, 3 votes needed)". */
 export function votesText(game: Pick<GameSnapshot, 'votes' | 'players'>): string {
   return (
-    `Red ${game.votes.team1.length}, Blue ${game.votes.team2.length} (${game.players.length} players, ` +
-    `${Math.floor(game.players.length / 2) + 1} votes needed)`
+    `Red ${game.votes.team1.length}, Blue ${game.votes.team2.length} (${plural(game.players.length, 'player')}, ` +
+    `${plural(Math.floor(game.players.length / 2) + 1, 'vote')} needed)`
   );
 }
 
@@ -334,6 +343,9 @@ export class TournamentRunner {
   /** The live match of each encounter, by encounter id. At most one per encounter. */
   private readonly live = new Map<string, LiveEntry>();
   /** Outcomes of matches that are not in the log yet, oldest first. */
+  /** Until when the current step waits for new matches, and the ones that are being set up. */
+  private setUpBy = 0;
+  private readonly settingUp = new Set<Promise<unknown>>();
   private outcomes: Outcome[] = [];
   private stalls: Stall[] = [];
   /** Since when an encounter cannot get its match because a player is still in another one. */
@@ -370,11 +382,12 @@ export class TournamentRunner {
   /** See noteForced. */
   private readonly forcedNotes = new Map<string, Map<string, ForcedNote>>();
   /** The decided games that can get a score from their players, see scores.ts. */
-  private readonly scorable = new ScorableGames();
+  private readonly scorable: ScorableGames;
   private readonly voice: VoiceMover;
   private stopped = false;
 
   constructor(private readonly host: RunnerHost) {
+    this.scorable = new ScorableGames(() => host.now());
     this.voice = new VoiceMover({
       guild: host.guild,
       lounge: () => host.lounge(),
@@ -407,8 +420,8 @@ export class TournamentRunner {
   }
 
   /** A decided game whose players can enter the score, by the match it was played in; null when they cannot. */
-  scorableGame(tournamentId: string, matchId: string | undefined): ScorableGame | null {
-    return this.stopped ? null : this.scorable.get(tournamentId, matchId);
+  scorableGame(tournamentId: string, matchId: string | undefined, sentAt?: number): ScorableGame | null {
+    return this.stopped ? null : this.scorable.get(tournamentId, matchId, sentAt);
   }
 
   /** Says something in the channel in which the score of this game is entered. In the background, best effort. */
@@ -479,6 +492,7 @@ export class TournamentRunner {
   async step(input: RunnerSnapshot): Promise<StepResult> {
     let snapshot = input;
     const tournamentId = snapshot.record.id;
+    this.setUpBy = Date.now() + SETUP_WAIT_MS;
 
     if (!this.recovered.has(tournamentId)) {
       // Not before this worked: a game whose result is stored must not get a new match.
@@ -507,7 +521,7 @@ export class TournamentRunner {
         // Nothing is left to play (the finalists withdrew, say): a match that still runs ends without a result.
         // One that has its result is left alone, it shows the result until it closes.
         for (const entry of [...this.live.values()]) {
-          if (entry.tournamentId === tournamentId && !entry.ended && entry.handle) {
+          if (entry.tournamentId === tournamentId && !entry.ended) {
             await this.endMatch(entry, 'The tournament is over');
           }
         }
@@ -893,7 +907,7 @@ export class TournamentRunner {
       `🏁 ${where}: ${winner} (${redWon ? 'Red' : 'Blue'}) wins against ${loser}. ${facts}${link}` +
       (short
         ? `\n⚠️ **Suspiciously short game**: decided ${gameDurationText(game.playedMs as number)} after the start ` +
-          `(less than ${limit} minutes). Was it really played?`
+          `(less than ${plural(limit, 'minute')}). Was it really played?`
         : '')
     );
   }
@@ -1636,13 +1650,47 @@ export class TournamentRunner {
 
     // Registered before the match exists: whatever it reports while it is being set up finds its entry.
     this.live.set(encounter.id, entry);
+    const work = this.setUp(entry, spec, snapshot, encounter, settings.bestOf, placeText(placeOf(state, encounter)));
+    this.settingUp.add(work);
+    void work.finally(() => this.settingUp.delete(work));
+    try {
+      // Its answer never rejects, so this is the time limit.
+      return await withTimeout(work, Math.max(0, this.setUpBy - Date.now()), `setting up match ${entry.matchId}`);
+    } catch {
+      entry.late = true;
+      console.warn(`Tournament ${tournamentId}: match ${entry.matchId} (${names.title}) is still being set up`);
+      return null;
+    }
+  }
+
+  /**
+   * The slow part of a new match: the requests to Discord. The step (and with it the lock of the gamemode, which every
+   * click needs) waits for it only until `setUpBy`. After that it goes on by itself: its entry in `live` keeps the
+   * encounter from getting a second match, and a step is asked for when it is there, which also ends it if the
+   * tournament has moved on. Never rejects.
+   */
+  private async setUp(
+    entry: LiveEntry,
+    spec: TournamentMatchSpec,
+    snapshot: RunnerSnapshot,
+    encounter: EncounterState,
+    bestOf: number,
+    place: string,
+  ): Promise<LiveEntry | null> {
+    const { tournamentId, gameNumber, teamA, teamB, kept } = entry;
+    const { teamNames } = spec;
     try {
       entry.handle = await this.host.ports.createMatch(spec);
     } catch (error) {
       if (this.live.get(encounter.id) === entry) this.live.delete(encounter.id);
+      if (entry.unwanted !== undefined || this.stopped) return null;
       // The next attempt takes the channels over, or the players get back to the lounge should none come soon.
       if (kept?.channelIds.some((id) => this.host.guild.channels.cache.has(id))) this.keptVoice.set(encounter.id, kept);
-      await this.creationFailed(tournamentId, names.title, encounter.id, error);
+      await this.creationFailed(tournamentId, entry.title, encounter.id, error);
+      return null;
+    }
+    if (entry.unwanted !== undefined || this.stopped) {
+      await this.endMatch(entry, entry.unwanted ?? 'The bot is restarting');
       return null;
     }
     this.creating.delete(encounter.id);
@@ -1653,7 +1701,7 @@ export class TournamentRunner {
     }
     const channelId = entry.handle.getMatch().discordChannelId;
     if (channelId) {
-      const game = settings.bestOf > 1 ? `, game ${gameNumber} of ${settings.bestOf}` : '';
+      const game = bestOf > 1 ? `, game ${gameNumber} of ${bestOf}` : '';
       // Once per game: a game that starts again (the council cancelled the match, say) mentions its players in the
       // new channel, that is enough.
       const linkKey = (playerId: string): string => `${encounter.id}:${gameNumber}:${playerId}`;
@@ -1661,7 +1709,7 @@ export class TournamentRunner {
       toTell.forEach((playerId) => this.linked.add(linkKey(playerId)));
       this.host.dmLater(
         toTell,
-        `🎮 **${inlineName(snapshot.record.name, 100)}** — ${placeText(placeOf(state, encounter))}${game}: ` +
+        `🎮 **${inlineName(snapshot.record.name, 100)}** — ${place}${game}: ` +
           `**${inlineName(teamNames[0], 60)}** (Red) vs **${inlineName(teamNames[1], 60)}** (Blue). ` +
           `Your match: <#${channelId}> — ready up there.`,
       );
@@ -1670,6 +1718,7 @@ export class TournamentRunner {
       `Tournament ${tournamentId}: match ${entry.matchId} runs ${encounter.id} game ${gameNumber} ` +
         `(${teamNames[0]} v ${teamNames[1]})`,
     );
+    if (entry.late) this.host.kick();
     return entry;
   }
 
@@ -1691,7 +1740,10 @@ export class TournamentRunner {
       error,
     );
     if (attempts > 1) return;
-    alertAdmins(`TOURNAMENT MATCH CREATION FAILED: ${title} could not be set up; it is tried again`, error);
+    alertAdmins(
+      `TOURNAMENT MATCH CREATION FAILED: ${inlineName(title, 100)} could not be set up; it is tried again`,
+      error,
+    );
     await this.host.tellCouncil(
       tournamentId,
       `⚠️ The match for **${inlineName(title, 100)}** could not be created. The bot keeps trying: after 30 seconds, ` +
@@ -1701,9 +1753,13 @@ export class TournamentRunner {
 
   /** Ends a live match without a result. Its outcome ('force_cancel') adds nothing to the log. Never throws. */
   private async endMatch(entry: LiveEntry, reason: string): Promise<void> {
-    if (!entry.handle) return;
+    if (!entry.handle) {
+      entry.unwanted = reason;
+      return;
+    }
     try {
-      await entry.handle.forceCancel(reason);
+      // The match is over when this returns; only the deleting of its channels takes time, and goes on if need be.
+      await withTimeout(entry.handle.forceCancel(reason), SETUP_WAIT_MS, `closing match ${entry.matchId}`);
     } catch (error) {
       console.error(`Could not end tournament match ${entry.matchId}:`, error);
     }
@@ -1922,15 +1978,17 @@ export class TournamentRunner {
     }
     const round = state.rounds.find((candidate) => `r${candidate.number}` === key);
     if (!round) return `▶️ **${name}**: the next matches are ready.`;
-    const lines = [`▶️ **Round ${round.number} of ${totalRounds(state)}** of ${name}:`];
+    const head = `▶️ **Round ${round.number} of ${totalRounds(state)}** of ${name}:`;
+    const last = 'Everybody gets the link to their match by DM. Ready up in your match channel!';
+    const lines: string[] = [];
     for (const id of round.encounterIds) {
       const encounter = state.encounters[id];
       if (encounter.teamB === null) lines.push(`${team(encounter.teamA)} has a bye.`);
       else lines.push(`${team(encounter.teamA)} vs ${team(encounter.teamB)} — ${where(encounter)}`);
     }
-    lines.push('Everybody gets the link to their match by DM. Ready up in your match channel!');
-    const text = lines.join('\n');
-    return text.length <= 1900 ? text : `${text.slice(0, 1890)}\n…`;
+    const room = 1900 - head.length - last.length - 2;
+    const more = (left: number): string => `… +${left} more ${pluralWord(left, 'match')}, see the tournament message.`;
+    return [head, wholeLines(lines, room, more), last].join('\n');
   }
 
   // --- withdrawing -------------------------------------------------------------------------------------------------
@@ -2108,7 +2166,7 @@ export class TournamentRunner {
     for (const entry of [...this.live.values()]) {
       if (entry.tournamentId !== tournamentId) continue;
       if (entry.ended) entry.handle?.closeSoon();
-      if (!entry.ended && entry.handle) await this.endMatch(entry, reason);
+      if (!entry.ended) await this.endMatch(entry, reason);
       // It shows its result for some more seconds, but its channels go now with the category.
       else if (entry.autoMove && entry.handle) {
         const { discordVoiceChannel1Id, discordVoiceChannel2Id } = entry.handle.getMatch();
@@ -2156,8 +2214,12 @@ export class TournamentRunner {
     }
     this.stopped = true;
     for (const entry of [...this.live.values()]) {
-      if (!entry.ended && entry.handle) await this.endMatch(entry, 'The bot is restarting');
+      if (!entry.ended) await this.endMatch(entry, 'The bot is restarting');
     }
+    // What is still being set up ends itself when it is there.
+    await withTimeout(Promise.all(this.settingUp), SETUP_WAIT_MS, 'setting up the last matches').catch((error) =>
+      console.error('The tournament stops while a match is still being set up:', error),
+    );
     for (const kept of this.keptVoice.values()) await this.deleteKeptVoice(kept);
     this.keptVoice.clear();
     await this.host.ports.drain();

@@ -61,8 +61,9 @@ import { capacityRulesOf, TEXT } from './render';
 import type { PlaceProposal, RunnerSnapshot } from './runner';
 import { PostRecord, seatActionsOf, seatsOf, withSeatAction } from './seat_record';
 import { isGone } from './status_message';
-import { withTimeout } from './timeout';
+import { withTimeout } from '../../utils/timeout';
 import { withAction } from './undo';
+import { linesInParts, safeCut, wholeLines } from '../../utils/text';
 
 /** A menu that was not touched for this long has expired. */
 export const FLOW_TTL_MS = 15 * 60 * 1000;
@@ -168,8 +169,12 @@ interface Flow {
   touchedAt: number;
   /** Who clicked last, for asking again whether they are in the council when it is their turn. */
   member: GuildMember | null;
+  /** The step that is being taken, or was taken last: what the menu shows then. A second click gets the same. */
+  taken: Promise<Panel> | null;
 }
 
+/** The longest answer; Discord takes 2000 characters. */
+const MAX_ANSWER = 1990;
 const TOO_LATE = 'The match was decided a moment ago.';
 const EXPIRED =
   'This menu has expired (it was left open too long, or the bot was restarted). Nothing was changed. Open it again from ' +
@@ -251,18 +256,27 @@ export class CouncilDesk {
       state: 'open',
       touchedAt: now,
       member: null,
+      taken: null,
     };
     this.flows.set(flow.token, flow);
     return flow;
   }
 
-  /** The flow a custom id belongs to, if it is this user's, about this tournament, and has not expired. */
-  private flowOf(userId: string, tournamentId: string, arg: string | undefined): { flow: Flow; step: string } | null {
+  /**
+   * The flow a custom id belongs to, if it is this user's, about this tournament, and has not expired. `stale`: it was
+   * clicked on something the menu has shown before (a double click, as a rule).
+   */
+  private flowOf(
+    userId: string,
+    tournamentId: string,
+    arg: string | undefined,
+  ): { flow: Flow; step: string; stale: boolean } | null {
     const [token, step, revision] = (arg ?? '').split(':');
     const flow = this.flows.get(token);
     if (!flow || flow.userId !== userId || flow.tournamentId !== tournamentId) return null;
-    if (this.host.now() - flow.touchedAt > FLOW_TTL_MS || Number(revision) !== flow.revision) return null;
-    return { flow, step: step ?? '' };
+    if (this.host.now() - flow.touchedAt > FLOW_TTL_MS || !/^\d{1,6}$/.test(revision ?? '')) return null;
+    if (Number(revision) > flow.revision) return null;
+    return { flow, step: step ?? '', stale: Number(revision) !== flow.revision };
   }
 
   /** Whether the click comes from the menu it belongs to, which is then edited instead of answered. */
@@ -276,7 +290,7 @@ export class CouncilDesk {
    */
   modalFor(userId: string, tournamentId: string, arg: string | undefined): ModalBuilder | null {
     const found = this.flowOf(userId, tournamentId, arg);
-    if (!found || found.flow.state !== 'open') return null;
+    if (!found || found.stale || found.flow.state !== 'open') return null;
     const { flow, step } = found;
     const { screen } = flow;
     const field = (id: string, label: string, max: number, required: boolean): TextInputBuilder =>
@@ -314,12 +328,12 @@ export class CouncilDesk {
   /** A button of the console. */
   async start(userId: string, tournamentId: string, root: string): Promise<Panel> {
     if (!CONSOLE_ROOTS.includes(root)) return TEXT.unknownAction;
-    return this.show(this.open(userId, tournamentId, [root]));
+    return this.begin(this.open(userId, tournamentId, [root]));
   }
 
   /** An Undo button, or /tournament_undo. */
   async startUndo(userId: string, tournamentId: string, id: string | undefined): Promise<Panel> {
-    return this.show(this.open(userId, tournamentId, ['undo', (id ?? '').trim().slice(0, 20)]));
+    return this.begin(this.open(userId, tournamentId, ['undo', (id ?? '').trim().slice(0, 20)]));
   }
 
   /**
@@ -333,18 +347,32 @@ export class CouncilDesk {
     const teamId = out ? loaded.state.teams.find(({ players }) => players.includes(out))?.id : team;
     if (!teamId) return `<@${inlineName(out, 20)}> is not in a team (any more): there is nobody to replace.`;
     const step = out ? [`p:${out}`, `sub:${substitute}`] : [`fill:${substitute}`];
-    return this.show(this.open(userId, tournamentId, ['people', teamId, ...step]));
+    return this.begin(this.open(userId, tournamentId, ['people', teamId, ...step]));
   }
 
-  /** Something was pressed, picked or sent in an opened menu. */
+  /** The first screen of a menu. */
+  private begin(flow: Flow): Promise<Panel> {
+    return (flow.taken = this.show(flow));
+  }
+
+  /**
+   * Something was pressed, picked or sent in an opened menu. One step at a time: the click takes the step it was made
+   * for before anything is awaited, and another click on the same screen (a double click) or on one before only gets
+   * what the menu shows then. So nobody goes two steps back, and no pick is applied to a screen it was not made on.
+   */
   async step(interaction: CouncilInteraction, tournamentId: string, arg: string | undefined): Promise<Panel> {
     const found = this.flowOf(interaction.user.id, tournamentId, arg);
     if (!found) return EXPIRED;
-    const { flow, step } = found;
-    if (flow.state === 'busy') return 'This is being carried out already.';
-    if (flow.state === 'done') return 'This was carried out already.';
+    const { flow, step, stale } = found;
+    if (stale || flow.state !== 'open') return (await flow.taken) ?? EXPIRED;
     flow.touchedAt = this.host.now();
     flow.member = memberOf(this.host.guild, interaction);
+    flow.revision++;
+    flow.taken = this.take(flow, step, interaction);
+    return flow.taken;
+  }
+
+  private async take(flow: Flow, step: string, interaction: CouncilInteraction): Promise<Panel> {
     const { screen } = flow;
 
     if (step === 'pick' && interaction.isStringSelectMenu() && screen?.kind === 'menu') {
@@ -447,7 +475,6 @@ export class CouncilDesk {
     if (!ctx) return TEXT.unknownTournament;
     const screen = screenOf(ctx, flow.path);
     flow.screen = screen;
-    flow.revision++;
     flow.seen = {
       events: ctx.state.events.length,
       actions: ctx.meta.council?.actions?.length ?? 0,
@@ -458,8 +485,9 @@ export class CouncilDesk {
     const back = flow.path.length > 1 && flow.path[0] !== 'undo' ? [button('back', '◀ Back')] : [];
     const row = (...buttons: ButtonBuilder[]): Row =>
       new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons, ...back, button('close', 'Close'));
+    const lead = notice ? `${notice}\n\n` : '';
     const reply = (content: string, ...components: Row[]): Panel => ({
-      content: `${notice ? `${notice}\n\n` : ''}${content}`.slice(0, 1990),
+      content: safeCut(`${lead}${content}`, MAX_ANSWER),
       components,
     });
 
@@ -480,13 +508,14 @@ export class CouncilDesk {
     }
     const { proposal } = screen;
     const style = proposal.danger ? ButtonStyle.Danger : ButtonStyle.Success;
+    const head = `**Confirm:** ${proposal.title}`;
+    const last = [`↩️ ${proposal.undo}`, ...(proposal.needsReason ? ['A reason is needed.'] : [])];
+    // What it does may be a long list; that it can be undone, and how, is always there.
+    const room = MAX_ANSWER - [lead, head, ...last].join('\n').length - 2;
+    const list = proposal.lines.map((line) => `• ${line}`);
+    const what = list.length > 0 ? [wholeLines(list, room, (left) => `• … +${left} more`)] : [];
     return reply(
-      [
-        `**Confirm:** ${proposal.title}`,
-        ...proposal.lines.map((line) => `• ${line}`),
-        `↩️ ${proposal.undo}`,
-        ...(proposal.needsReason ? ['A reason is needed.'] : []),
-      ].join('\n'),
+      [head, ...what, ...last].join('\n'),
       row(
         ...(proposal.needsReason ? [] : [button('ok', 'Confirm', style)]),
         button(
@@ -508,11 +537,11 @@ export class CouncilDesk {
       const done = await this.carryOut(flow, shown, reason, note);
       flow.state = 'done';
       this.request(flow.tournamentId);
-      return `✅ ${shown.title}\n${done}`.slice(0, 1990);
+      return safeCut(`✅ ${shown.title}\n${done}`, MAX_ANSWER);
     } catch (error) {
       if (error instanceof RefusedError) {
         flow.state = 'done';
-        return `Nothing was changed. ${error.message}`.slice(0, 1990);
+        return safeCut(`Nothing was changed. ${error.message}`, MAX_ANSWER);
       }
       console.error(`Could not carry out a council decision for tournament ${flow.tournamentId}:`, error);
       flow.state = 'done';
@@ -708,14 +737,11 @@ export class CouncilDesk {
       ...(shown.page > 0 ? [turn(shown.page - 1, '◀ Newer')] : []),
       ...(shown.page < shown.pages - 1 ? [turn(shown.page + 1, 'Older ▶')] : []),
     ];
-    const about = ctx ? `in ${plainName(ctx.record.name, 80)}` : 'about the weekly';
+    const about = ctx ? `in ${inlineName(ctx.record.name, 80)}` : 'about the weekly';
     const heading = `**Decisions ${about}** (page ${shown.page + 1} of ${shown.pages}, newest first)`;
     const hint = 'Undo one with its button above, or with `/tournament_undo event:<id>`.';
-    // Whole lines only: half a mention would be garbage.
-    let body = shown.text;
-    while (body.length > 1700) body = body.slice(0, body.lastIndexOf('\n'));
     return {
-      content: `${heading}\n${body}\n${hint}`,
+      content: `${heading}\n${shown.text}\n${hint}`,
       components: buttons.length > 0 ? [new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons)] : [],
     };
   }
@@ -744,7 +770,7 @@ export class CouncilDesk {
         ...(undo ? [undoRow(tournamentId, undo)] : []),
       ];
       const message = await channel.send({
-        content: content.slice(0, 1800),
+        content: safeCut(content, 1800),
         allowedMentions: { parse: [] },
         ...(components.length > 0 ? { components } : {}),
       });
@@ -1124,7 +1150,9 @@ export class CouncilDesk {
       for (const entry of before) {
         if (!now.includes(entry)) lines.push(`➖ ${who(entry)} was removed from the council${by(entry)}.`);
       }
-      await answer(channel.send({ content: lines.join('\n').slice(0, 1990), allowedMentions: { parse: [] } }));
+      for (const content of linesInParts(lines, MAX_ANSWER)) {
+        await answer(channel.send({ content, allowedMentions: { parse: [] } }));
+      }
     }
     if (same && meta.council?.members !== undefined && !this.unsavedMembers.has(record.id)) return;
     this.unsavedMembers.set(record.id, now);

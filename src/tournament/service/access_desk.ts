@@ -251,7 +251,7 @@ export class AccessDesk {
       '**The council**',
       ...(members.length > 0 ? members : ['• Nobody was elected or added.']),
       ...roles,
-      `• always: every administrator of the server${admins.length > 0 ? ` (${admins.slice(0, 10).join(', ')})` : ''}`,
+      `• always: every administrator of the server${admins.length > 0 ? ` (${admins.slice(0, 10).join(', ')}${admins.length > 10 ? ` +${admins.length - 10} more` : ''})` : ''}`,
       ...(out.length > 0 ? ['**Kept out by an administrator**', ...out] : []),
     ];
     let length = 0;

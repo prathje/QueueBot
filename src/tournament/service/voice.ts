@@ -13,7 +13,7 @@
  */
 import { Guild, PermissionFlagsBits, VoiceChannel } from 'discord.js';
 import { fetchMember } from './channels';
-import { forEachBounded } from './timeout';
+import { forEachBounded } from '../../utils/timeout';
 
 /** So often a player is moved from the lounge into one match. */
 export const MAX_MOVES_PER_MATCH = 3;

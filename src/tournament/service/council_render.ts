@@ -18,6 +18,7 @@ import { placeOf } from './running';
 import { discordTime, discordTimeWithRelative } from './time';
 import { settingsOf } from './render';
 import { runSettingsOf } from './running';
+import { safeCut, titleName } from '../../utils/text';
 
 const mention = (id: string): string =>
   /^\d+$/.test(id) ? `<@${id}>` : id === 'system' ? 'the bot' : inlineName(id, 40);
@@ -81,7 +82,9 @@ export const targetName = (target: SettingsTarget): string =>
 
 export function settingValueText(key: string, value: unknown): string {
   if (value === undefined || value === null) return 'no limit';
-  if (key === 'mapSelection') return String((value as { mode?: unknown }).mode ?? '?');
+  // In the config it is a mode or a whole configuration with one.
+  if (key === 'mapSelection')
+    return String((typeof value === 'object' ? (value as { mode?: unknown }).mode : value) ?? '?');
   if (key === 'readyTimeoutSeconds') return `${value} s`;
   if (typeof value === 'boolean') return value ? 'on' : 'off';
   if (key === 'onReadyTimeout') return value === 'council' ? 'the council decides' : 'the team forfeits';
@@ -299,19 +302,19 @@ export const UNDONE_MARK = '\n↩️ **Undone** by ';
 
 /** The post about a decision that nobody has posted yet. */
 export function auditText(decision: Decision): string {
-  if (decision.said) return decision.said.slice(0, 1800);
+  if (decision.said) return safeCut(decision.said, 1800);
   const lines = [`🛠️ ${mention(decision.actor)} ${decision.text}. \`${decision.id}\``];
   if (decision.reason) lines.push(`**Reason:** ${inlineName(decision.reason, 300)}`);
   if (decision.publicNote) lines.push(`**Public note:** ${inlineName(decision.publicNote, 200)}`);
   if (!decision.undoable) lines.push('This cannot be undone.');
-  return lines.join('\n').slice(0, 1800);
+  return safeCut(lines.join('\n'), 1800);
 }
 
 /** The text of a post (whoever wrote it) with what became of the decision. */
 export function markedText(content: string, undone: Decision['undone']): string {
   const at = content.indexOf(UNDONE_MARK);
   const plain = at < 0 ? content : content.slice(0, at);
-  return undone ? `${plain.slice(0, 1900)}${UNDONE_MARK}${mention(undone.by)} (\`${undone.id}\`).` : plain;
+  return undone ? `${safeCut(plain, 1900)}${UNDONE_MARK}${mention(undone.by)} (\`${undone.id}\`).` : plain;
 }
 
 export function undoRow(tournamentId: string, decisionId: string): ActionRowBuilder<ButtonBuilder> {
@@ -324,20 +327,38 @@ export function undoRow(tournamentId: string, decisionId: string): ActionRowBuil
   );
 }
 
+/** Decisions on one page of the log at most; with long names and reasons fewer. */
 export const LOG_PAGE_SIZE = 10;
+/** The entries of a page together; heading and hint come on top. */
+const LOG_PAGE_LENGTH = 1700;
 
-/** /tournament_log: the decisions, newest first. */
+/** One entry of the log. Only the text in the middle is ever cut: its id is what an undo needs. */
+function logEntry(decision: Decision): string {
+  const status = decision.undone ? ` — ↩️ undone by ${mention(decision.undone.by)} (\`${decision.undone.id}\`)` : '';
+  const reason = decision.reason ? ` · ${inlineName(decision.reason, 50)}` : '';
+  const line = `\`${decision.id}\` ${discordTime(decision.at, 'f')} ${mention(decision.actor)} ${decision.text}`;
+  return `${safeCut(line, 300)}${reason}${status}`;
+}
+
+/**
+ * /tournament_log: the decisions, newest first. A page holds as many entries as fit, so every decision is on one, and
+ * none is cut in two.
+ */
 export function logPage(decisions: readonly Decision[], page: number): { text: string; page: number; pages: number } {
-  const newest = [...decisions].reverse();
-  const pages = Math.max(1, Math.ceil(newest.length / LOG_PAGE_SIZE));
-  const shown = Math.min(Math.max(0, page), pages - 1);
-  const lines = newest.slice(shown * LOG_PAGE_SIZE, (shown + 1) * LOG_PAGE_SIZE).map((decision) => {
-    const status = decision.undone ? ` — ↩️ undone by ${mention(decision.undone.by)} (\`${decision.undone.id}\`)` : '';
-    const reason = decision.reason ? ` · ${inlineName(decision.reason, 50)}` : '';
-    const line = `\`${decision.id}\` ${discordTime(decision.at, 't')} ${mention(decision.actor)} ${decision.text}`;
-    return `${line.length > 260 ? `${line.slice(0, 259)}…` : line}${reason}${status}`;
-  });
-  return { text: lines.join('\n') || 'Nothing has been decided yet.', page: shown, pages };
+  const pages: string[][] = [[]];
+  let used = 0;
+  for (const entry of [...decisions].reverse().map(logEntry)) {
+    const current = pages[pages.length - 1];
+    if (current.length > 0 && (current.length >= LOG_PAGE_SIZE || used + entry.length + 1 > LOG_PAGE_LENGTH)) {
+      pages.push([entry]);
+      used = entry.length;
+    } else {
+      current.push(entry);
+      used += entry.length + 1;
+    }
+  }
+  const shown = Math.min(Math.max(0, page), pages.length - 1);
+  return { text: pages[shown].join('\n') || 'Nothing has been decided yet.', page: shown, pages: pages.length };
 }
 
 // --- what a decision changes -------------------------------------------------------------------------------------
@@ -532,7 +553,7 @@ export function renderConsole(
   }[meta.phase];
   const started = meta.phase === 'running' || over;
   const embed = new EmbedBuilder()
-    .setTitle(`🛠️ Council console: ${record.name}`.slice(0, 256))
+    .setTitle(`🛠️ Council console: ${titleName(record.name)}`)
     .setDescription(
       [
         `**${phase}**${started ? '' : ` · start ${discordTimeWithRelative(meta.startAt)}`}`,

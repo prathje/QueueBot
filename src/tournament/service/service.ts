@@ -95,6 +95,7 @@ import {
   registrationImages,
   TournamentImageRenderer,
 } from './images';
+import { Clicks } from '../../utils/clicks';
 import { ServiceLock } from './lock';
 import {
   DEFAULT_CHECKIN_MINUTES,
@@ -166,7 +167,7 @@ import {
 import { EditOutcome, isGone, renderImages, StatusMessage, StatusView, uploadOf } from './status_message';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, formatLocalDateTime, isValidTimeZone } from './time';
 import { settleTeams, teamById } from './teams';
-import { forEachBounded, withTimeout } from './timeout';
+import { forEachBounded, withTimeout } from '../../utils/timeout';
 import { DEFAULT_WEEKLY_NAME, enrolVoters, weeklyName } from './weekly';
 import { WATCH_MS, WeeklyCycle, WeeklyOrder } from './weekly_cycle';
 
@@ -272,6 +273,8 @@ export interface ButtonContext {
   tournamentId: string;
   /** What follows the action in the custom id, if anything. */
   arg: string | undefined;
+  /** When it was clicked. Every deadline is compared with this and not with the time the bot gets to it. */
+  clickedAt: number;
 }
 
 /**
@@ -291,8 +294,6 @@ const MAX_WRITE_ATTEMPTS = 6;
  * from being closed, and with it the next one from being created.
  */
 const MAX_ATTEMPTS = 5;
-/** A click waits at most this long for the acknowledgement of the clicks that arrived before it. */
-export const CLICK_TURN_MS = 2500;
 /** Looking up the display names of the players: this many at a time, and no longer than this in total. */
 const NAME_LOOKUPS = 8;
 /** The newest election is among the last so many tournaments, or it is stored already. */
@@ -393,6 +394,9 @@ function slugify(text: string): string {
   return slug || 'tournament';
 }
 
+/** The lock is not held longer than this for a category that is being created. */
+const CATEGORY_WAIT_MS = 10 * 1000;
+
 export class TournamentService {
   private readonly client: Client;
   private readonly guild: Guild;
@@ -415,6 +419,8 @@ export class TournamentService {
   private unsavedStatusMessage: { tournamentId: string; message: Message } | null = null;
   /** A match category that is created but not stored yet: used (and stored) the next time, not created again. */
   private unsavedCategory: { tournamentId: string; id: string } | null = null;
+  /** The category that is being created right now. */
+  private newCategory: { tournamentId: string; request: Promise<CategoryChannel> } | null = null;
   private readonly actions = new Map<string, ButtonAction>();
   /** Failed attempts at things that are given up at some point, see MAX_ATTEMPTS. Only spares retries. */
   private readonly attempts = new Map<string, number>();
@@ -430,8 +436,8 @@ export class TournamentService {
   private finalImages: { tournamentId: string; drawn?: ImageFile[] | null } | null = null;
   /** The display names the bot has seen last (from clicks and lookups). Only for texts and pictures. */
   private readonly displayNames = new Map<string, string>();
-  /** Resolves when every click that has arrived so far has had its turn, see arrive(). */
-  private arrivals: Promise<unknown> = Promise.resolve();
+  /** The clicks that are being worked on: their order, and what has to be waited for at a deadline. */
+  readonly clicks = new Clicks();
   private stopped = false;
   /** When the active tournament was last changed (or found) and when a tick last failed, see wantsFrequentTicks. */
   private busyAt = 0;
@@ -586,6 +592,7 @@ export class TournamentService {
       mode: shortNameOf(this.gamemode),
       store: this.store,
       now: () => this.clock.now(),
+      clicksWaiting: (deadline) => this.clicks.waiting(deadline, this.clock.now()),
       teamSize: () => defaultTeamSize(this.gamemode),
       weeklyChannel: () => this.permanentWeekly(),
       councilChannel: () => this.councilChannel(),
@@ -848,26 +855,6 @@ export class TournamentService {
     this.actions.set(name, action);
   }
 
-  /**
-   * A click has arrived: takes its place in the order of the clicks. Called before anything is awaited, because
-   * acknowledging a click takes a request, and those overtake each other. `turn` resolves when all clicks that came
-   * before have had their turn (an acknowledgement that hangs holds the others up for CLICK_TURN_MS at most);
-   * `leave` is called once the click has asked for the lock, or is given up.
-   */
-  arrive(): { turn: Promise<unknown>; leave: () => void } {
-    const turn = this.arrivals;
-    let leave!: () => void;
-    const left = new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, CLICK_TURN_MS);
-      leave = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-    });
-    this.arrivals = Promise.all([turn, left]);
-    return { turn, leave };
-  }
-
   /** Runs the action of a click that was already deferred and returns the answer. Never throws. */
   async handleButton(context: ButtonContext, actionName: string): Promise<ButtonReply> {
     const action = this.actions.get(actionName);
@@ -964,10 +951,10 @@ export class TournamentService {
   }
 
   /** A player sent the form with the score of their game. */
-  private async handleScore({ interaction, tournamentId, arg }: ButtonContext): Promise<string> {
+  private async handleScore({ interaction, tournamentId, arg, clickedAt }: ButtonContext): Promise<string> {
     if (!interaction.isModalSubmit()) return TEXT.unknownAction;
     const by = interaction.user.id;
-    const known = this.runner.scorableGame(tournamentId, arg);
+    const known = this.runner.scorableGame(tournamentId, arg, clickedAt);
     if (!known) return SCORE_TEXT.gone;
     // Who has no business here does not get to the lock.
     if (!sideOf(known, null, by)) return SCORE_TEXT.notYours;
@@ -981,7 +968,7 @@ export class TournamentService {
         by,
         detail: true,
         change: (state) => {
-          const game = this.runner.scorableGame(tournamentId, arg);
+          const game = this.runner.scorableGame(tournamentId, arg, clickedAt);
           if (!game) throw new RefusedError(SCORE_TEXT.gone);
           most = runSettingsOf(currentSettings(state)).maxGameScore;
           const read = typedScore(...typed, most);
@@ -1033,7 +1020,7 @@ export class TournamentService {
         // Somebody who is not (or no longer) in the guild cannot play. Withdrawing is always fine. The click
         // carries the member as Discord knows it: nothing has to be looked up while others wait for the lock.
         if (type === 'enrol' && !interaction.member) return { refusal: TEXT.notMember };
-        return this.signUp(tournamentId, type, playerId);
+        return this.signUp(tournamentId, type, playerId, context.clickedAt);
       });
     } catch (error) {
       if (error instanceof TournamentGoneError) return TEXT.unknownTournament;
@@ -1077,6 +1064,7 @@ export class TournamentService {
     tournamentId: string,
     type: 'enrol' | 'withdraw',
     playerId: string,
+    clickedAt: number,
   ): Promise<{ refusal: string } | { result: EnrolmentResult; snapshot: TournamentSnapshot }> {
     const now = this.clock.now();
     // `change` can run more than once; what it found out last is what was stored.
@@ -1088,7 +1076,7 @@ export class TournamentService {
         found.refusal = TEXT.over(record.name, record.status === 'active' ? meta.phase : record.status);
         return null;
       }
-      if (!signUpOpen(meta, now)) {
+      if (!signUpOpen(meta, clickedAt)) {
         found.refusal = meta.phase === 'running' ? TEXT.notOpen(record.name, meta.phase) : TEXT.closed(record.name);
         return null;
       }
@@ -1107,7 +1095,7 @@ export class TournamentService {
 
   /**
    * Check in / undo: only for oneself (the id of whoever clicked), only while check-in is open and the start time
-   * has not come. Under the lock, so a click at the deadline is either before the draft (and counts) or after it.
+   * had not come when they clicked. The draft waits for the clicks that were made before it, see Clicks.
    */
   private async handleCheckIn(context: ButtonContext, checkIn: boolean): Promise<string> {
     const { interaction, tournamentId } = context;
@@ -1126,7 +1114,7 @@ export class TournamentService {
             answer = TEXT.checkinNotOpen(record.name, meta.checkinOpensAt);
             return null;
           }
-          if (meta.phase !== 'checkin' || now >= meta.startAt) {
+          if (meta.phase !== 'checkin' || context.clickedAt >= meta.startAt) {
             answer = meta.phase === 'running' ? TEXT.checkinOver(record.name) : TEXT.checkinClosed(record.name);
             return null;
           }
@@ -1575,7 +1563,10 @@ export class TournamentService {
       } catch (error) {
         // The cancellation stands (it is stored); the tick finishes what is left.
         console.error(`Could not finish the cancellation of tournament ${record.id}:`, error);
-        alertAdmins(`TOURNAMENT CANCELLATION NOT FINISHED: ${record.name}, the next tick tries again`, error);
+        alertAdmins(
+          `TOURNAMENT CANCELLATION NOT FINISHED: ${inlineName(record.name, 100)}, the next tick tries again`,
+          error,
+        );
         return { ok: true, value: snapshot };
       }
     });
@@ -1693,7 +1684,7 @@ export class TournamentService {
       return;
     }
     const alert =
-      `TOURNAMENT STATUS MESSAGE NOT UPDATED: ${record.name} is ${snapshot.meta.phase}, but its message in ` +
+      `TOURNAMENT STATUS MESSAGE NOT UPDATED: ${inlineName(record.name, 100)} is ${snapshot.meta.phase}, but its message in ` +
       `<#${snapshot.meta.channels.weeklyChannelId}> could not be edited. Delete it by hand.`;
     if (!this.giveUp(key, alert)) throw new Error('the status message does not show the final state yet');
   }
@@ -1729,8 +1720,20 @@ export class TournamentService {
       category = cache.get(this.unsavedCategory.id) as CategoryChannel | undefined;
     }
     if (!category) {
-      category = await createMatchCategory(this.client, this.guild, name);
-      this.unsavedCategory = { tournamentId: id, id: category.id };
+      // Whoever asks again after the time limit waits for the same request instead of creating a second category.
+      if (this.newCategory?.tournamentId !== id) {
+        const request = createMatchCategory(this.client, this.guild, name).then((created) => {
+          this.unsavedCategory = { tournamentId: id, id: created.id };
+          return created;
+        });
+        const pending = { tournamentId: id, request };
+        this.newCategory = pending;
+        const done = (): void => {
+          if (this.newCategory === pending) this.newCategory = null;
+        };
+        request.then(done, done);
+      }
+      category = await withTimeout(this.newCategory!.request, CATEGORY_WAIT_MS, 'creating the match category');
     }
     const categoryId = category.id;
     const next = await this.mutate(id, (meta) => {
@@ -1795,6 +1798,7 @@ export class TournamentService {
    * TICK_INTERVAL_MS, once right after startup, and after a creation. Never throws.
    */
   async tick(): Promise<void> {
+    await this.clicksInTime();
     await this.lock.runExclusive(() => this.runTick());
   }
 
@@ -1874,7 +1878,7 @@ export class TournamentService {
         this.reported.add(`meta:${record.id}`);
         console.error(`Tournament ${record.id} is left alone:`, error);
         alertAdmins(
-          `TOURNAMENT NOT LOADED: ${record.name} (${record.id}) ` +
+          `TOURNAMENT NOT LOADED: ${inlineName(record.name, 100)} (${record.id}) ` +
             (error instanceof MetaVersionError ? 'was written by a newer version of the bot' : 'has damaged data'),
           error,
         );
@@ -1947,17 +1951,31 @@ export class TournamentService {
   // --- playing -----------------------------------------------------------------------------------------------------
 
   /**
+   * Waits, outside the lock, for the clicks that were made before a deadline that has come: the start of the
+   * tournament, the end of the poll. What is due then happens in the step that follows.
+   */
+  private async clicksInTime(): Promise<void> {
+    const now = (): number => this.clock.now();
+    const { meta } = this.active ?? {};
+    if (meta?.phase === 'checkin' && now() >= meta.startAt) await this.clicks.settled(meta.startAt, now);
+    const poll = this.weekly.getPoll();
+    if (poll?.state === 'open' && now() >= poll.decidesAt) await this.clicks.settled(poll.closesAt, now);
+  }
+
+  /**
    * A match ended (or closed): the next step should not wait for the timer. Runs a tick as soon as the lock is
    * free; requests that come while one is waiting are covered by it. Always called detached from the lock.
    */
   private kick(): void {
     if (this.kickQueued || this.stopped) return;
     this.kickQueued = true;
-    void this.lock
-      .runExclusive(async () => {
-        this.kickQueued = false;
-        await this.runTick();
-      })
+    void this.clicksInTime()
+      .then(() =>
+        this.lock.runExclusive(async () => {
+          this.kickQueued = false;
+          await this.runTick();
+        }),
+      )
       .catch((error) => {
         this.kickQueued = false;
         console.error(`Tournament step failed for gamemode ${this.gamemode.id}:`, error);
@@ -2339,7 +2357,14 @@ export class TournamentService {
       }
     }
     if (current.meta.phase !== 'checkin') return current;
-    if (now >= current.meta.startAt) return this.onStartDue(current);
+    if (now >= current.meta.startAt) {
+      if (this.clicks.waiting(current.meta.startAt, now)) {
+        // Somebody checked in (or signed up) in time and is still waiting for the lock: the next step starts it.
+        this.lock.detached(() => this.kick());
+        return current;
+      }
+      return this.onStartDue(current);
+    }
     const seenAt = current.meta.checkin?.seenAt;
     if (seenAt === undefined || now - seenAt < CHECKIN_NOTE_MS) return current;
     return this.mutate(current.record.id, (meta) =>
@@ -2398,7 +2423,7 @@ export class TournamentService {
       `Tournament ${record.name} (${record.id}): the bot was down during check-in, start moved to ${startAt}`,
     );
     alertAdmins(
-      `TOURNAMENT POSTPONED: ${record.name} starts ${discordTime(startAt, 'f')}, the bot was down during check-in`,
+      `TOURNAMENT POSTPONED: ${inlineName(record.name, 100)} starts ${discordTime(startAt, 'f')}, the bot was down during check-in`,
     );
     this.dmLater(
       activeEnrolments(postponed.meta).map((enrolment) => enrolment.playerId),
@@ -2462,7 +2487,10 @@ export class TournamentService {
         } catch (error) {
           // Better a draft without ratings than no tournament.
           console.error(`Tournament ${record.id}: could not read the ratings for the draft:`, error);
-          alertAdmins(`TOURNAMENT DRAFT WITHOUT RATINGS: ${record.name}, the ratings could not be read`, error);
+          alertAdmins(
+            `TOURNAMENT DRAFT WITHOUT RATINGS: ${inlineName(record.name, 100)}, the ratings could not be read`,
+            error,
+          );
         }
       }
       const together = runSettingsOf(settings).premadeTeams ? outcome.teams : [];
@@ -2539,7 +2567,7 @@ export class TournamentService {
     });
     if (started.meta.phase !== 'running') return started;
     console.log(
-      `Tournament ${record.name} (${record.id}): started with ${state.teams.length} teams, ` +
+      `Tournament ${record.name} (${record.id}): started with ${plural(state.teams.length, 'team')}, ` +
         `${state.standby.length} standby, ${outcome.dropped.length} dropped, ${outcome.gone.length} left the server`,
     );
 
@@ -2596,7 +2624,7 @@ export class TournamentService {
       now: () => this.clock.now(),
     });
     if (counted.kind === 'known') return counted.tooNew;
-    const what = `the matches of the voters of ${record.name} (${record.id}) cannot be counted`;
+    const what = `the matches of the voters of ${inlineName(record.name, 100)} (${record.id}) cannot be counted`;
     console.error(`Tournament: ${what}:`, counted.error);
     if (counted.kind === 'everybody') {
       alertAdmins(`TOURNAMENT VOTES COUNTED WITHOUT THE MINIMUM OF MATCHES: ${what}`, counted.error);
@@ -2609,7 +2637,10 @@ export class TournamentService {
           : null,
       );
       const minutes = Math.round(patienceMs / 60_000);
-      alertAdmins(`TOURNAMENT START WAITS: ${what}. It starts in ${minutes} minutes at the latest`, counted.error);
+      alertAdmins(
+        `TOURNAMENT START WAITS: ${what}. It starts in ${plural(minutes, 'minute')} at the latest`,
+        counted.error,
+      );
     }
     return 'wait';
   }
@@ -2906,7 +2937,7 @@ export class TournamentService {
         note(message.id);
       } catch (error) {
         console.error(`Could not post the ${kind} announcement of tournament ${record.id} (${key}):`, error);
-        const alert = `TOURNAMENT ANNOUNCEMENT NOT POSTED: ${kind} of ${record.name} in <#${channel.id}>`;
+        const alert = `TOURNAMENT ANNOUNCEMENT NOT POSTED: ${kind} of ${inlineName(record.name, 100)} in <#${channel.id}>`;
         if (errorCode(error) === UNKNOWN_CHANNEL) this.attempts.set(postKey, MAX_ATTEMPTS);
         if (this.giveUp(postKey, alert, error)) note(null);
       }
@@ -3215,7 +3246,7 @@ export class TournamentService {
           this.postedIds.set(key, message?.id ?? null);
         } catch (error) {
           console.error('Could not post the corrected ranking:', error);
-          if (!this.giveUp(key, `CORRECTED RANKING NOT POSTED: ${record.name}`, error)) throw error;
+          if (!this.giveUp(key, `CORRECTED RANKING NOT POSTED: ${inlineName(record.name, 100)}`, error)) throw error;
         }
       }
       await this.weekly.mutate((data) => {
@@ -3570,7 +3601,7 @@ export class TournamentService {
     const removed = Object.values(meta.enrolments).filter((enrolment) => enrolment.status === 'removed').length;
     return [
       `**${plainName(record.name, MAX_NAME_LENGTH)}** · ${record.kind}${record.number !== undefined ? ` #${record.number}` : ''} · ` +
-        `${settings.rated ? 'rated' : 'unrated'} · teams of ${settings.teamSize}, at least ${settings.minTeams} teams`,
+        `${settings.rated ? 'rated' : 'unrated'} · teams of ${settings.teamSize}, at least ${plural(settings.minTeams, 'team')}`,
       `id \`${record.id}\` · slug \`${record.slug}\` · gamemode \`${record.gamemodeId}\``,
       `status \`${record.status}\` · phase \`${meta.phase}\` (cached \`${record.phase}\`) · meta v${meta.v}, ` +
         `version ${record.metaVersion} · ${record.eventCount} events`,

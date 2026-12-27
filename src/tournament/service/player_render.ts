@@ -30,9 +30,9 @@ import {
   TeamRefusal,
   teamOfPlayer,
 } from './teams';
-import { plural } from './render';
 import type { RunSettings } from './running';
 import type { PanelRow } from './service';
+import { plural, safeCut, wholeLines } from '../../utils/text';
 
 const mention = (playerId: string): string => `<@${playerId}>`;
 const bold = (name: string): string => `**${inlineName(name, 60)}**`;
@@ -51,10 +51,40 @@ const button = (id: string, action: string, label: string, style = ButtonStyle.S
     .setStyle(style);
 const row = (...buttons: ButtonBuilder[]): ActionRowBuilder<ButtonBuilder> =>
   new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons);
-export const panel = (notice: string | null, lines: string[], components: PanelRow[]): PlayerPanel => ({
-  content: [...(notice ? [notice, ''] : []), ...lines].join('\n').slice(0, 1990),
-  components,
-});
+/** The longest text of a panel; Discord takes 2000 characters. */
+const MAX_PANEL = 1990;
+/** `lines`: a list in there is what gets shorter when it is too much, by whole lines and with "+N more". */
+export const panel = (notice: string | null, lines: Array<string | string[]>, components: PanelRow[]): PlayerPanel => {
+  const all = [...(notice ? [notice, ''] : []), ...lines];
+  const fixed = all.filter((line): line is string => typeof line === 'string');
+  const lists = all.filter((line) => Array.isArray(line) && line.length > 0).length;
+  const room = MAX_PANEL - fixed.join('\n').length - 1 - lists;
+  const text = all.flatMap((line) => {
+    if (typeof line === 'string') return [line];
+    return line.length === 0 ? [] : [wholeLines(line, Math.floor(room / lists), (left) => `… +${left} more`)];
+  });
+  return { content: safeCut(text.join('\n'), MAX_PANEL), components };
+};
+
+interface Choice {
+  value: string;
+  label: string;
+}
+
+/** A menu for one of many. Discord takes 25 options; no team has more players or invitations. */
+const chooseFrom = (id: string, action: string, placeholder: string, choices: Choice[]): PanelRow =>
+  new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+    new StringSelectMenuBuilder()
+      .setCustomId(buttonId(id, action))
+      .setPlaceholder(placeholder)
+      .addOptions(choices.slice(0, 25).map(({ value, label }) => ({ value, label: plainName(label, 90) }))),
+  );
+
+/** One click for one of them: a row of buttons while they fit, else a menu, so that everybody can be reached. */
+const chooseOne = (id: string, action: string, placeholder: string, choices: Choice[]): PanelRow =>
+  choices.length <= 5
+    ? row(...choices.map(({ value, label }) => button(id, action, label, ButtonStyle.Secondary, value)))
+    : chooseFrom(id, action, placeholder, choices);
 
 // --- premade teams -----------------------------------------------------------------------------------------------
 
@@ -99,7 +129,9 @@ export function teamPanel(
             `(${members.length}/${teamSize}). Joining signs you up, too.`
           );
         }),
-        ...(open.length > shown.length ? [`… and ${open.length - shown.length} more; answer these first.`] : []),
+        ...(open.length > shown.length
+          ? [`… and ${open.length - shown.length} more; the menu has them, or answer these first.`]
+          : []),
       ],
       [
         ...shown.map((invited) =>
@@ -108,6 +140,16 @@ export function teamPanel(
             button(id, 'td', `Decline ${plainName(invited.name, MAX_TEAM_NAME)}`, ButtonStyle.Secondary, invited.id),
           ),
         ),
+        ...(open.length > shown.length
+          ? [
+              chooseFrom(
+                id,
+                'ta',
+                'Join another team that invited you',
+                open.slice(shown.length).map((invited) => ({ value: invited.id, label: invited.name })),
+              ),
+            ]
+          : []),
         row(button(id, 'tc', 'Make a team', ButtonStyle.Primary), button(id, 'tm', '🔄 Refresh')),
       ],
     );
@@ -116,7 +158,7 @@ export function teamPanel(
   const captain = team.captain === playerId;
   const invited = Object.keys(team.invites);
   const complete = members.length >= teamSize;
-  const others = members.filter((member) => member.playerId !== playerId).slice(0, 5);
+  const others = members.filter((member) => member.playerId !== playerId);
   return panel(
     notice,
     [
@@ -143,21 +185,21 @@ export function teamPanel(
         : []),
       ...(captain && others.length > 0
         ? [
-            row(
-              ...others.map((member) =>
-                button(id, 'tk', `Take out ${nameOf(member.playerId)}`, ButtonStyle.Secondary, member.playerId),
-              ),
+            chooseOne(
+              id,
+              'tk',
+              'Take a player out of the team',
+              others.map(({ playerId: other }) => ({ value: other, label: `Take out ${nameOf(other)}` })),
             ),
           ]
         : []),
       ...(captain && invited.length > 0
         ? [
-            row(
-              ...invited
-                .slice(0, 5)
-                .map((other) =>
-                  button(id, 'tr', `Take back: invitation of ${nameOf(other)}`, ButtonStyle.Secondary, other),
-                ),
+            chooseOne(
+              id,
+              'tr',
+              'Take an invitation back',
+              invited.map((other) => ({ value: other, label: `Take back: invitation of ${nameOf(other)}` })),
             ),
           ]
         : []),
@@ -215,7 +257,7 @@ export function mapPanel(
     [
       `**Maps** — the ${mapPoolSize} with the most votes are played. With fewer than ` +
         `${Math.min(mapPoolSize, minVotedMaps)} it is the usual pool.`,
-      ...ranked.map((map) => tally(map.votes, `${inlineName(map.map, 60)}${own.includes(map.map) ? ' ✅' : ''}`)),
+      ranked.map((map) => tally(map.votes, `${inlineName(map.map, 60)}${own.includes(map.map) ? ' ✅' : ''}`)),
       ...(ranked.length === 0 ? ['*Nobody has proposed a map yet.*'] : []),
       enrolled
         ? mine
@@ -292,11 +334,11 @@ export function electionPanel(
   return panel(
     notice,
     [
-      `**Council election** — ${seats === 1 ? 'one seat' : `${seats} seats`}. The council settles disputes and can ` +
+      `**Council election** — ${seats === 1 ? 'one seat' : plural(seats, 'seat')}. The council settles disputes and can ` +
         'change results. The votes are counted when check-in closes; **only who has checked in counts**, voters and ' +
         `candidates. A candidate needs at least ${plural(councilMinVotes, 'vote')} for a seat; a seat nobody has enough ` +
         'votes for stays empty.',
-      ...list
+      list
         .slice(0, CANDIDATES_SHOWN)
         .map((entry) =>
           tally(entry.votes, `${mention(entry.playerId)}${entry.playerId === vote ? ' ✅ your vote' : ''}`),
