@@ -44,7 +44,13 @@ export interface TournamentMatchSpec {
 export interface LiveMatch {
   getId(): string;
   getState(): string;
-  getMatch(): { discordChannelId: string | null; players: string[] };
+  getMatch(): {
+    discordChannelId: string | null;
+    players: string[];
+    outcome?: 'completed' | 'cancelled' | null;
+    winningTeam?: 1 | 2 | null;
+    resultSource?: 'votes' | 'forced' | null;
+  };
   forceCancel(reason?: string): Promise<void>;
   setExtraAccess(extra: readonly MatchExtraAccess[]): Promise<boolean>;
 }

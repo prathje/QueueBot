@@ -48,7 +48,8 @@ export class PlayerService {
   private queuePlaces: Map<string, Map<string, number>> = new Map();
   private nextQueuePlace = 1;
   /** Who is kept out of the queues by a running tournament, see setTournamentBlock. In memory only. */
-  private tournamentBlocks: Map<string, TournamentQueueBlock> = new Map();
+  /** Per player, per tournament id: a player can take part in tournaments of several gamemodes at once. */
+  private tournamentBlocks: Map<string, Map<string, TournamentQueueBlock>> = new Map();
 
   private constructor() {}
 
@@ -338,7 +339,9 @@ export class PlayerService {
   async setTournamentBlock(discordIds: readonly string[], block: TournamentQueueBlock): Promise<void> {
     const affectedQueues = new Set<string>();
     for (const discordId of discordIds) {
-      this.tournamentBlocks.set(discordId, block);
+      const blocks = this.tournamentBlocks.get(discordId) ?? new Map<string, TournamentQueueBlock>();
+      blocks.set(block.tournamentId, block);
+      this.tournamentBlocks.set(discordId, blocks);
       try {
         const player = await this.getPlayer(discordId);
         if (!player || player.currentQueues.length === 0) continue;
@@ -359,25 +362,29 @@ export class PlayerService {
   /** Lifts the tournament block of these players, if it is the one of this tournament. */
   clearTournamentBlock(discordIds: readonly string[], tournamentId: string): void {
     for (const discordId of discordIds) {
-      if (this.tournamentBlocks.get(discordId)?.tournamentId === tournamentId) this.tournamentBlocks.delete(discordId);
+      const blocks = this.tournamentBlocks.get(discordId);
+      if (!blocks?.delete(tournamentId)) continue;
+      if (blocks.size === 0) this.tournamentBlocks.delete(discordId);
     }
   }
 
   /** Lifts every block of this tournament (it is over). */
   clearTournamentBlocksOf(tournamentId: string): void {
-    for (const [discordId, block] of this.tournamentBlocks) {
-      if (block.tournamentId === tournamentId) this.tournamentBlocks.delete(discordId);
+    for (const [discordId, blocks] of this.tournamentBlocks) {
+      blocks.delete(tournamentId);
+      if (blocks.size === 0) this.tournamentBlocks.delete(discordId);
     }
   }
 
   /** The tournament that keeps this player out of the queues right now, or null. */
   getTournamentBlock(discordId: string): TournamentQueueBlock | null {
-    return this.tournamentBlocks.get(discordId) ?? null;
+    const blocks = this.tournamentBlocks.get(discordId);
+    return blocks ? (blocks.values().next().value ?? null) : null;
   }
 
   /** The players a tournament keeps out of the queues. */
   getTournamentBlockedPlayers(tournamentId: string): string[] {
-    return [...this.tournamentBlocks].filter(([, block]) => block.tournamentId === tournamentId).map(([id]) => id);
+    return [...this.tournamentBlocks].filter(([, blocks]) => blocks.has(tournamentId)).map(([id]) => id);
   }
 
   /**

@@ -83,7 +83,7 @@ import {
   withdrawConfirmRow,
 } from './render';
 import type { TournamentPorts } from './ports';
-import { TournamentRunner } from './runner';
+import { TournamentRunner, WithdrawalResult } from './runner';
 import { buildTeams, closeCheckIn, participantsOf } from './running';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, formatLocalDateTime, isValidTimeZone } from './time';
 
@@ -547,7 +547,17 @@ export class TournamentService {
         if (loaded.record.status !== 'active' || snapshot.meta.phase !== 'running') {
           return TEXT.notRunning(loaded.record.name);
         }
-        const result = await this.runner.withdraw(snapshot, playerId);
+        let result: WithdrawalResult;
+        try {
+          result = await this.runner.withdraw(snapshot, playerId);
+        } catch (error) {
+          // The store failed. The withdrawal may have arrived all the same (a lost reply): then everybody is told
+          // as usual. If it did not, the player is told that nothing was stored.
+          console.error(`Could not store the withdrawal of ${playerId} from tournament ${tournamentId}:`, error);
+          const arrived = await this.runner.withdrawalInLog(tournamentId, playerId);
+          if (!arrived) return TEXT.notStored;
+          result = arrived;
+        }
         const { record } = snapshot;
         const teamName = result.team?.name ?? '?';
         let answer: string;

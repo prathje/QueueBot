@@ -95,6 +95,8 @@ interface Outcome {
   entry: LiveEntry;
   event: MatchEndEvent;
   attempts: number;
+  /** What the council was to be told by an attempt whose append failed (it may have arrived all the same). */
+  unsentNotes?: string[];
 }
 
 interface Stall {
@@ -190,6 +192,7 @@ export class TournamentRunner {
     const tournamentId = snapshot.record.id;
 
     if (!this.recovered.has(tournamentId)) {
+      // Not before this worked: a game whose result is stored must not get a new match.
       await this.recover(snapshot);
       this.recovered.add(tournamentId);
     }
@@ -203,7 +206,16 @@ export class TournamentRunner {
       state = loaded.state;
       await this.host.ports.syncQueueBlock({ id: tournamentId, name: snapshot.record.name }, participantsOf(state));
       const phase = getPhase(state);
-      if (phase === 'completed' || phase === 'cancelled') break;
+      if (phase === 'completed' || phase === 'cancelled') {
+        // Nothing is left to play (the finalists withdrew, say): a match that still runs ends without a result.
+        // One that has its result is left alone, it shows the result until it closes.
+        for (const entry of [...this.live.values()]) {
+          if (entry.tournamentId === tournamentId && !entry.ended && entry.handle) {
+            await this.endMatch(entry, 'The tournament is over');
+          }
+        }
+        break;
+      }
 
       const reconciled = await this.reconcile(snapshot, state);
       snapshot = reconciled.snapshot;
@@ -214,7 +226,8 @@ export class TournamentRunner {
 
   /**
    * After a start of the bot: a game whose MatchResult is stored but whose result is not in the log (the process
-   * died between the two) is reported now, so it is neither lost nor played again. Never throws.
+   * died between the two) is reported now, so it is neither lost nor played again. Rejects when that could not be
+   * done: the step then creates no match and the next tick tries again.
    */
   private async recover(snapshot: RunnerSnapshot): Promise<void> {
     const tournamentId = snapshot.record.id;
@@ -258,6 +271,7 @@ export class TournamentRunner {
       }
     } catch (error) {
       console.error(`Tournament ${tournamentId}: could not compare the stored results with the log:`, error);
+      throw error;
     }
   }
 
@@ -278,8 +292,9 @@ export class TournamentRunner {
       if (outcome.entry.tournamentId !== tournamentId) continue;
       if (blocked.has(outcome.entry.encounterId)) continue;
       const notes: string[] = [];
+      let stored: TournamentState;
       try {
-        await appendToLog(
+        const appended = await appendToLog(
           this.host.store,
           tournamentId,
           (state) => {
@@ -288,7 +303,9 @@ export class TournamentRunner {
           },
           this.cacheFor(snapshot.meta),
         );
+        stored = appended.state;
       } catch (error) {
+        if (notes.length > 0) outcome.unsentNotes = [...notes];
         outcome.attempts++;
         blocked.add(outcome.entry.encounterId);
         console.error(
@@ -305,8 +322,22 @@ export class TournamentRunner {
         continue;
       }
       this.outcomes = this.outcomes.filter((candidate) => candidate !== outcome);
-      for (const note of notes) await this.tellCouncil(note);
+      // An earlier attempt whose reply was lost did arrive: the retry had nothing to add, and what that attempt
+      // wanted to say is said now.
+      const said =
+        notes.length === 0 && outcome.unsentNotes && this.isInLog(stored, outcome) ? outcome.unsentNotes : notes;
+      for (const note of said) await this.tellCouncil(note);
     }
+  }
+
+  /** Whether the log shows what this outcome was to add: the game's result by this match, or the forfeit. */
+  private isInLog(state: TournamentState, outcome: Outcome): boolean {
+    const encounter = state.encounters[outcome.entry.encounterId];
+    if (!encounter) return false;
+    if (outcome.event.outcome === 'completed') {
+      return encounter.games.some((game) => game.matchId === outcome.entry.matchId && game.result != null);
+    }
+    return outcome.event.reason === 'ready_timeout' && encounter.forfeit != null;
   }
 
   /** The events an ended match adds to the log; none when it changes nothing (any more). */
@@ -873,7 +904,34 @@ export class TournamentRunner {
    */
   async withdraw(snapshot: RunnerSnapshot, playerId: string): Promise<WithdrawalResult> {
     const tournamentId = snapshot.record.id;
+    // A match that is decided but still busy announcing its result has not reported yet: its result is taken now
+    // (the report that follows repeats as nothing, it carries the same match id).
+    for (const entry of this.live.values()) {
+      if (entry.tournamentId !== tournamentId || entry.ended || !entry.handle) continue;
+      if (this.outcomes.some((outcome) => outcome.entry === entry)) continue;
+      const match = entry.handle.getMatch();
+      if (match.outcome !== 'completed' || (match.winningTeam !== 1 && match.winningTeam !== 2)) continue;
+      this.outcomes.push({
+        entry,
+        event: {
+          matchId: entry.matchId,
+          outcome: 'completed',
+          reason: match.resultSource === 'forced' ? 'forced_result' : 'votes',
+          winningTeam: match.winningTeam,
+          resultSource: match.resultSource === 'forced' ? 'forced' : 'votes',
+        },
+        attempts: 0,
+      });
+    }
     await this.storeOutcomes(snapshot);
+    // A result of the player's own match that could not be stored: the withdrawal waits, it must not turn a game
+    // that was won into a forfeit.
+    const unsaved = this.outcomes.some(
+      (outcome) =>
+        outcome.entry.tournamentId === tournamentId &&
+        (outcome.entry.teamA.includes(playerId) || outcome.entry.teamB.includes(playerId)),
+    );
+    if (unsaved) throw new Error(`a result of ${playerId}'s match is not stored yet; the withdrawal is not done`);
     const result: WithdrawalResult = { kind: 'failed', state: null };
     const outcome = await appendToLog(
       this.host.store,
@@ -957,6 +1015,27 @@ export class TournamentRunner {
     );
     result.state = outcome.state;
     return result;
+  }
+
+  /**
+   * What a withdrawal that is in the log did, for a caller who does not know (the store's reply was lost): null
+   * when the log has no withdrawal of this player.
+   */
+  async withdrawalInLog(tournamentId: string, playerId: string): Promise<WithdrawalResult | null> {
+    const loaded = await loadLog(this.host.store, tournamentId);
+    if (!loaded) return null;
+    const { state, events } = loaded;
+    if (participantsOf(state).includes(playerId)) return null;
+    if (!state.noShows.some((noShow) => noShow.kind === 'midEventDrop' && noShow.playerId === playerId)) return null;
+    const swap = [...events].reverse().find((event) => event.type === 'playerSubstituted' && event.out === playerId);
+    if (swap && swap.type === 'playerSubstituted') {
+      const team = state.teams.find((candidate) => candidate.id === swap.teamId);
+      return { kind: 'substituted', state, substitute: swap.in, ...(team ? { team } : {}) };
+    }
+    const team = state.teams.find((candidate) => candidate.formerPlayers.includes(playerId));
+    if (!team) return { kind: 'standby', state };
+    // As the withdrawal saw the team: with the player still in it.
+    return { kind: 'teamWithdrawn', state, team: { ...team, players: [...team.players, playerId] } };
   }
 
   // --- stopping ----------------------------------------------------------------------------------------------------
