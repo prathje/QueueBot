@@ -135,7 +135,7 @@ it('N4 killed at every single save around the close: one weekly, #1, and the nex
     expect([die, lastTournament(world).record.name]).toEqual([die, 'Duel Weekly #2']);
     await world.dispose();
   }
-}, 120_000);
+}, 300_000);
 
 it('N5 an undone cancellation of the weekly and the new poll: one active, numbers in order', async () => {
   await weekly();

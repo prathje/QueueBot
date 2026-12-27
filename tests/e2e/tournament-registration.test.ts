@@ -118,6 +118,8 @@ describe('creating a tournament', () => {
       announcements: { created: { lfgMessageId: world.channel('duel-lfg').history[0].id } },
       enrolments: {},
       nextSeq: 0,
+      // No rule of the council about who may vote: the config counts.
+      voteRule: null,
     });
     // Only the tournament store was written: nothing in the bot's other collections.
     expect(world.matches()).toEqual([]);

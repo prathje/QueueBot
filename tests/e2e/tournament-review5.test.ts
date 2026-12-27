@@ -8,7 +8,6 @@ import {
   consoleOf,
   decide,
   expectRatingsFollowLog,
-  openMenu,
   postWith,
   stateOf,
   undo,
@@ -328,7 +327,7 @@ it('R7b the same, the store fails to load that tournament once in the first tick
   expect(inCouncil(players[0])).toBe(true);
 });
 
-it('R8 nobody is offered as standby who cannot be brought in (player of a withdrawn team)', async () => {
+it('R8 who is offered as standby can be brought in (player of a withdrawn team)', async () => {
   world = await startWithOneVote();
   players = world.players(...NAMES);
   const judge = appoint(world, 'judge');
@@ -339,10 +338,10 @@ it('R8 nobody is offered as standby who cannot be brought in (player of a withdr
   await passStart(world);
   const team = stateOf(world).teams.find((t) => t.players.includes(players[0].id))!;
   await decide(world, judge, 'Players & teams', [team.id, 'withdraw']);
-  const panel = await openMenu(world, judge, 'Players & teams', 'standby', `admit:${players[0].id}`).catch((e) => ({
-    content: String(e),
-  }));
-  expect(panel.content).toContain('No option standby');
+  // They leave the team that is out with the same decision.
+  await decide(world, judge, 'Players & teams', ['standby', `admit:${players[0].id}`]);
+  expect(stateOf(world).standby).toContain(players[0].id);
+  expect(stateOf(world).teams.find(({ id }) => id === team.id)?.players).not.toContain(players[0].id);
 });
 
 it('R9 the audit log cannot be read for a while: access stays, then goes; a hand-given one stays', async () => {

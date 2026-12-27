@@ -48,6 +48,7 @@ describe('slash commands', () => {
       'tournament_cancel',
       'tournament_start_now',
       'tournament_close_poll',
+      'tournament_council',
       'tournament_info',
       'tournament_log',
       'tournament_undo',
