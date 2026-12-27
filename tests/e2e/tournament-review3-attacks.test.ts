@@ -269,7 +269,7 @@ describe('attacks', () => {
     await decide(world, judge, 'Cancel the tournament', [], { reason: 'x' });
     await createTournament(world, { name: 'Next Cup' });
     await world.advance(TICK_MS);
-    const panel = await openMenu(world, judge, 'Postpone the start');
+    const panel = await openMenu(world, judge, 'Move the start');
     const id = panel.message!.buttons[0].customId;
     const before = facts(first);
     await judge.sendClick(panel.message!, id.replace(tid(), first));

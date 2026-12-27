@@ -553,12 +553,19 @@ describe('the course of the tournament', () => {
     players = world.players('p1', 'p2');
     await createTournament(world, { name: 'Test Cup' });
     await enrol(world, players);
-    await decide(world, judge, 'Postpone the start', ['=+90']);
+    await decide(world, judge, 'Move the start', ['=+90']);
     expect(activeTournament(world).meta.startAt).toBe(START_AT + 90 * MINUTE);
     expect(dmTexts(players[0]).some((text) => text.includes('now starts'))).toBe(true);
     await undo(world, world.admin(), postWith(world, 'moved the start'));
     expect(activeTournament(world).meta).toMatchObject({ startAt: START_AT, phase: 'registration' });
-    expect((await openMenu(world, judge, 'Postpone the start', '=2020-01-01 10:00')).content).toContain('later than');
+    expect((await openMenu(world, judge, 'Move the start', '=2020-01-01 10:00')).content).toContain(
+      'a minute from now',
+    );
+    // Ahead as well as back: an earlier start, and its undo.
+    await decide(world, judge, 'Move the start', ['=-45']);
+    expect(activeTournament(world).meta.startAt).toBe(START_AT - 45 * MINUTE);
+    await undo(world, world.admin(), postWith(world, 'moved the start'));
+    expect(activeTournament(world).meta).toMatchObject({ startAt: START_AT, phase: 'registration' });
   });
 
   it('cancels with a reason; undo makes the tournament go on where it was', async () => {
@@ -841,7 +848,7 @@ describe('a storage that fails', () => {
     world = await World.start();
     judge = appoint(world, 'judge');
     await createTournament(world, { name: 'Test Cup' });
-    const panel = await openMenu(world, judge, 'Postpone the start', '=+60');
+    const panel = await openMenu(world, judge, 'Move the start', '=+60');
     const store = (world.bot as any).tournaments.store;
     const original = store.updateMeta.bind(store);
     const lost = jest.spyOn(store, 'updateMeta').mockImplementationOnce(async (...args: unknown[]) => {

@@ -316,7 +316,7 @@ describe('a rated 2v2 tournament with 8 players', () => {
     await world.advance(MESSAGE_UPDATE_MS);
 
     const status = statusMessage(world);
-    expect(status.embed?.description).toContain('▶️ Running');
+    expect(status.embed?.description).toContain('Running');
     expect(status.embed?.description).toContain('**Now:** round 1 of 3.');
     // The standings and the rounds are in the picture.
     expect(status.fileNames).toEqual(['tournament.png']);

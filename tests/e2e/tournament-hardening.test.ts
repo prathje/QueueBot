@@ -126,7 +126,7 @@ describe('one failing step does not stop the others (A1)', () => {
 
     allow();
     await world.advance(TICK_MS);
-    expect(statusMessage(world).embed?.description).toContain('▶️ Running');
+    expect(statusMessage(world).embed?.description).toContain('Running');
   });
 
   it('the queue block cannot be written: the matches are created', async () => {

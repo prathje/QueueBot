@@ -72,7 +72,7 @@ it('A1-A6 forged undo, menus and commands', async () => {
   await elected();
   const judge = appoint(world, 'judge');
   const [ann, bob] = players;
-  await decide(world, judge, 'Postpone the start', ['=30']);
+  await decide(world, judge, 'Move the start', ['=30']);
   await start();
   await decide(world, judge, 'Maps & election', [`seat:${ann.id}`]);
   await world.advance(TICK_MS);

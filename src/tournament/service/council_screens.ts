@@ -1351,18 +1351,22 @@ function pauseScreen(ctx: FlowContext, on: boolean): Screen {
   });
 }
 
-/** "+30" (minutes) or a date and time in the time zone of the tournament. */
+/** The least time between a decision to start earlier and that start. */
+const MIN_START_AHEAD_MS = MINUTE;
+
+/** "+30" or "-30" (minutes from the start as it is) or a date and time in the time zone of the tournament. */
 export function parsePostponement(meta: ServiceMeta, raw: string, now: number): { at: number } | { error: string } {
   const typed = raw.trim();
-  const minutes = /^\+?\s*(\d{1,5})$/.exec(typed);
+  const minutes = /^([+-])?\s*(\d{1,5})$/.exec(typed);
   let at: number;
-  if (minutes) at = meta.startAt + Number(minutes[1]) * MINUTE;
+  if (minutes) at = meta.startAt + (minutes[1] === '-' ? -1 : 1) * Number(minutes[2]) * MINUTE;
   else {
     const parsed = parseLocalDateTime(typed, meta.timezone);
     if (!parsed.ok) return { error: parsed.error };
     at = parsed.at;
   }
-  if (at <= meta.startAt) return { error: `the new start has to be later than ${discordTime(meta.startAt)}` };
+  if (at === meta.startAt) return { error: `that is the start as it is, ${discordTime(meta.startAt)}` };
+  if (at - now < MIN_START_AHEAD_MS) return { error: 'the new start has to be at least a minute from now' };
   if (at - now > MAX_START_AHEAD_MS) return { error: 'that is more than a year away' };
   return { at };
 }
@@ -1374,9 +1378,9 @@ function postponeScreen(ctx: FlowContext, path: readonly string[]): Screen {
     return {
       kind: 'input',
       text: `The tournament starts ${discordTimeWithRelative(meta.startAt)}. When should it start instead?`,
-      label: `+minutes, or ${START_FORMAT}`,
+      label: `+/-minutes, or ${START_FORMAT}`,
       button: 'Enter the new start…',
-      hint: `+30, or a time in ${meta.timezone}`,
+      hint: `+30, -15, or a time in ${meta.timezone}`,
       max: 30,
     };
   }
@@ -1394,7 +1398,9 @@ function postponeScreen(ctx: FlowContext, path: readonly string[]): Screen {
       `It was ${discordTime(meta.startAt)}.`,
       open
         ? 'Check-in stays open; who has checked in stays checked in.'
-        : `Check-in opens ${discordTime(after.checkinOpensAt, 'f')}.`,
+        : after.checkinOpensAt <= now
+          ? 'Check-in opens at once.'
+          : `Check-in opens ${discordTime(after.checkinOpensAt, 'f')}.`,
       'It is announced in the weekly channel, and everybody who signed up gets a DM.',
     ],
     undo: `Undo restores the old start; if that has passed by then, it starts ${plural(MIN_NOTICE_MINUTES, 'minute')} later.`,

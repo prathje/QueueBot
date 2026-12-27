@@ -66,17 +66,21 @@ describe('pages of a select menu', () => {
   });
 });
 
-describe('postponing the start', () => {
+describe('moving the start', () => {
   const now = START - 60 * MINUTE;
 
   it.each([
     ['+30', START + 30 * MINUTE],
     ['45', START + 45 * MINUTE],
     ['2026-01-17 20:00', START + 30 * MINUTE],
+    ['-30', START - 30 * MINUTE],
+    ['- 15', START - 15 * MINUTE],
+    ['2026-01-17 19:00', START - 30 * MINUTE],
   ])('reads %s', (typed, at) => expect(parsePostponement(meta(), typed, now)).toEqual({ at }));
 
-  it.each(['0', '-30', '2026-01-17 19:00', '2028-01-17 19:00', 'later', '', '9'.repeat(30)])('refuses "%s"', (typed) =>
-    expect(parsePostponement(meta(), typed, now)).toHaveProperty('error'),
+  it.each(['0', '-60', '-90', '2026-01-17 18:30', '2020-01-01 10:00', '2028-01-17 19:00', 'later', '', '9'.repeat(30)])(
+    'refuses "%s"',
+    (typed) => expect(parsePostponement(meta(), typed, now)).toHaveProperty('error'),
   );
 
   it('moving there and back leaves the times as they were', () => {

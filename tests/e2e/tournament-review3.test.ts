@@ -263,8 +263,8 @@ describe('undo restores what was there', () => {
 
   it('D5 two moves of the start, both undone, oldest first', async () => {
     await signUp(4);
-    await decide(world, judge, 'Postpone the start', ['=+30']);
-    await decide(world, judge, 'Postpone the start', ['=+30']);
+    await decide(world, judge, 'Move the start', ['=+30']);
+    await decide(world, judge, 'Move the start', ['=+30']);
     expect(activeTournament(world).meta.startAt).toBe(START_AT + 60 * MINUTE);
     await byId('m1');
     await byId('m2');

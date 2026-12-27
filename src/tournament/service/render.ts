@@ -122,7 +122,7 @@ function enrolledLines(enrolled: Enrolment[], teamSize: number, checkin: boolean
 const PHASE_TEXT: Record<ServicePhase, string> = {
   registration: '🟢 Registration is open',
   checkin: '🟡 Check-in is open',
-  running: '▶️ Running',
+  running: 'Running',
   completed: '🏁 Completed',
   cancelled: '🚫 Cancelled',
 };
