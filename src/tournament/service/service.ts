@@ -573,6 +573,7 @@ export class TournamentService {
         settleResult: (matchId, verdict) => this.lock.detached(() => this.ports.settleResult(matchId, verdict)),
         correctResults: (tournamentId, games) =>
           this.lock.detached(() => this.ports.correctResults(tournamentId, games)),
+        refreshRatings: () => this.lock.detached(() => this.ports.refreshRatings()),
         drain: () => this.ports.drain(),
         resultsChannel: () => this.ports.resultsChannel(),
       },
@@ -1600,6 +1601,8 @@ export class TournamentService {
   /** The tournament, then the weekly cycle. A failure of one does not keep the other from its step. */
   private async tickAll(): Promise<void> {
     const steps = new Steps(`Tick of ${this.gamemode.id}`);
+    // Before anything else: an update of the ratings that failed is overdue.
+    this.ports.refreshRatings();
     await steps.run('tournament', () => this.tickSteps());
     let created = false;
     await steps.run('weekly', async () => {
@@ -1830,7 +1833,10 @@ export class TournamentService {
     const closing = this.runner.liveMatches().length > 0;
     if (!closing) {
       await steps.run('matches', () => this.runner.endAll(id, 'The tournament is over'));
-      await steps.run('results', () => this.runner.settleRest(id, state));
+      await steps.run('results', async () => {
+        await this.runner.settleRest(id, state);
+        await this.runner.correctResults(id, state);
+      });
       await steps.run('match category', async () => {
         current = await this.removeMatchCategory(current);
       });

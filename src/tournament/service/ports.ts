@@ -130,6 +130,11 @@ export interface TournamentPorts {
    * it changes nothing. Returns how many results changed; rejects when that could not be stored: ask again.
    */
   correctResults(tournamentId: string, games: readonly LoggedGame[]): Promise<number>;
+  /**
+   * Computes the ratings again, in the background, if an update of them failed before. Called with every tick; does
+   * nothing when they are up to date.
+   */
+  refreshRatings(): void;
   /** Resolves when the background work of settled results (the ratings) is done. */
   drain(): Promise<void>;
   /** The gamemode's results channel, null when it has none. */

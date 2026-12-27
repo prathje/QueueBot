@@ -39,7 +39,7 @@ export interface TournamentBridgeOptions {
   ratingService: RatingService;
   /** The gamemode's results channel, asked for when it is needed (it can be recreated). */
   resultsChannel: () => TextChannel | null;
-  /** What a completed, stored result goes through: the gamemode's rating update and leaderboard. */
+  /** What a completed, stored result goes through: the gamemode's rating update and leaderboard. Rejects if it fails. */
   onMatchResult: (result: IMatchResult) => Promise<void>;
   /** Computes all ratings of the gamemode again from the stored results (one of them was corrected). */
   recomputeRatings: () => Promise<void>;
@@ -51,6 +51,15 @@ export class TournamentBridge implements TournamentPorts {
   private readonly live = new Map<string, MatchHandler>();
   /** The rating updates of accepted results, one after the other. Never rejects. */
   private background: Promise<void> = Promise.resolve();
+  /** Something that is rated has changed and the ratings do not know it yet. */
+  private ratingsOutdated = false;
+  private recomputeQueued = false;
+  /** The last attempt failed: the administrators know. */
+  private recomputeFailed = false;
+  /** Results the database did not take, by match id: they are saved when they are settled. */
+  private readonly unsaved = new Map<string, { save(): Promise<unknown> }>();
+  /** Accepted results whose rating update was not started, because the database failed at that moment. */
+  private readonly unrated = new Set<string>();
 
   constructor(private readonly options: TournamentBridgeOptions) {}
 
@@ -124,6 +133,7 @@ export class TournamentBridge implements TournamentPorts {
         },
         // Whether the result counts is for the tournament to say: settleResult rates it.
         resultNeedsAcceptance: true,
+        onResultNotStored: (result) => void this.unsaved.set(match.id, result),
         // No queue penalty ever follows from a tournament match: the event only goes to the tournament.
         onMatchEnd: (event) => report(() => spec.onEnd(event)),
         onStalled: (event) => report(() => spec.onStalled(event)),
@@ -257,7 +267,19 @@ export class TournamentBridge implements TournamentPorts {
    * is an ordinary rated one, and the ratings are computed again from the results at the next start.
    */
   async settleResult(matchId: string, verdict: ResultVerdict): Promise<void> {
-    const stored = await MatchResult.findOne({ matchId });
+    let stored = await MatchResult.findOne({ matchId });
+    const unsaved = this.unsaved.get(matchId);
+    if (!stored && unsaved) {
+      await unsaved.save();
+      stored = await MatchResult.findOne({ matchId });
+    }
+    this.unsaved.delete(matchId);
+    if (stored?.acceptance === 'accepted' && this.unrated.delete(matchId)) {
+      // An attempt before this one got as far as the mark, and then the database failed.
+      this.ratingsOutdated = true;
+      this.recomputeLater();
+      return;
+    }
     if (!stored || stored.acceptance === 'accepted' || stored.acceptance === 'refused') return;
     if (!verdict.accepted) {
       await MatchResult.updateOne(
@@ -267,33 +289,48 @@ export class TournamentBridge implements TournamentPorts {
       console.log(`Result of tournament match ${matchId} refused, it is not rated: ${verdict.reason}`);
       return;
     }
+    // Stored by an older version of the bot, which rated (and posted) every result right away.
+    const isNew = stored.acceptance === 'pending';
+    if (isNew && verdict.rated) this.unrated.add(matchId);
     await MatchResult.updateOne(
       { matchId },
       { $set: { acceptance: 'accepted' }, ...(verdict.rated ? { $unset: { rated: 1 } } : {}) },
     );
-    // Stored by an older version of the bot, which rated (and posted) every result right away.
-    if (stored.acceptance !== 'pending') return;
+    if (!isNew) return;
     const settled = await MatchResult.findOne({ matchId });
     if (!settled) return;
+    // The ratings build on each other in the order in which the matches ended. One that comes late (the store was
+    // down, the bot was) cannot simply be added at the end.
+    const isLate =
+      verdict.rated &&
+      (await MatchResult.findOne({
+        gamemodeId: this.options.gamemodeId,
+        rated: { $ne: false },
+        matchId: { $ne: matchId },
+        completedAt: { $gte: settled.completedAt },
+      })) !== null;
+    this.unrated.delete(matchId);
     this.background = this.background.then(async () => {
       void postMatchResultToWebhook(settled);
+      if (isLate) return;
       try {
         await withTimeout(this.options.onMatchResult(settled), RATING_TIMEOUT_MS, `the rating update of ${matchId}`);
       } catch (error) {
+        this.ratingsOutdated = true;
         console.error(`Error updating the ratings after tournament match ${matchId}:`, error);
-        alertAdmins(
-          `RATINGS NOT UPDATED after tournament match ${matchId.slice(0, 8)}; the next start of the bot does it`,
-          error,
-        );
+        alertAdmins(`RATINGS NOT UPDATED after tournament match ${matchId.slice(0, 8)}; it is tried again`, error);
       }
     });
+    if (isLate) {
+      this.ratingsOutdated = true;
+      this.recomputeLater();
+    }
   }
 
   /** See TournamentPorts. The corrected results are stored first; the start of the bot computes the ratings anyway. */
   async correctResults(tournamentId: string, games: readonly LoggedGame[]): Promise<number> {
     const logged = new Map(games.map((game) => [game.matchId, game]));
     let changed = 0;
-    let rate = false;
     for (const stored of await MatchResult.find({ tournamentId })) {
       const game = logged.get(stored.matchId);
       if (!game) continue;
@@ -316,6 +353,9 @@ export class TournamentBridge implements TournamentPorts {
           ...(game.reason ? { reason: game.reason.slice(0, 500) } : {}),
         },
       ];
+      // Whether it was rated or is now: what it hangs on may be gone from the log. Noted first: a write whose answer is
+      // lost may have arrived.
+      if (game.rated || (counts && stored.rated !== false)) this.ratingsOutdated = true;
       if (game.winningTeam === null) {
         await MatchResult.updateOne(
           { matchId: stored.matchId },
@@ -334,28 +374,32 @@ export class TournamentBridge implements TournamentPorts {
         `Result of tournament match ${stored.matchId} corrected by ${game.by}: ${game.winningTeam ?? 'none'}`,
       );
       changed++;
-      if (game.rated) this.ratingsOutdated = rate = true;
     }
     // Also when an earlier call stored a correction and then failed on the next result.
-    if (rate || this.ratingsOutdated) this.recomputeLater();
+    this.refreshRatings();
     return changed;
   }
 
-  /** Something that was rated has changed and the ratings do not know it yet. */
-  private ratingsOutdated = false;
+  refreshRatings(): void {
+    if (this.ratingsOutdated) this.recomputeLater();
+  }
 
   private recomputeLater(): void {
+    if (this.recomputeQueued) return;
+    this.recomputeQueued = true;
     this.background = this.background.then(async () => {
+      this.recomputeQueued = false;
       if (!this.ratingsOutdated) return;
       this.ratingsOutdated = false;
       try {
         await withTimeout(this.options.recomputeRatings(), RECOMPUTE_TIMEOUT_MS, 'computing the ratings again');
+        this.recomputeFailed = false;
       } catch (error) {
-        console.error('Error computing the ratings after a corrected tournament result:', error);
-        alertAdmins(
-          'RATINGS NOT UPDATED after a corrected tournament result; the next start of the bot does it',
-          error,
-        );
+        this.ratingsOutdated = true;
+        console.error('Error computing the ratings again after a tournament result, it is tried again:', error);
+        if (this.recomputeFailed) return;
+        this.recomputeFailed = true;
+        alertAdmins('RATINGS NOT UPDATED after a tournament result; it is tried again', error);
       }
     });
   }

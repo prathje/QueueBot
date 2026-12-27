@@ -320,18 +320,19 @@ export class Gamemode {
     }
   }
 
+  /** Rates one match and updates the leaderboard. Rejects when the ratings could not be stored. */
+  async rateMatchResult(matchResult: IMatchResult): Promise<void> {
+    await this.ratingService.processMatchResult(matchResult);
+    await this.leaderboardService.updateLeaderboard();
+  }
+
   async onMatchResult(matchResult: IMatchResult): Promise<void> {
     console.log(
       `onMatchResult callback received for gamemode ${this.config.id}, match ${matchResult.matchId.slice(0, 8)}`,
     );
 
     try {
-      // Process rating changes for all players in the match
-      await this.ratingService.processMatchResult(matchResult);
-
-      // Update leaderboard after rating changes
-      await this.leaderboardService.updateLeaderboard();
-
+      await this.rateMatchResult(matchResult);
       console.log(`Rating changes processed successfully for match ${matchResult.matchId.slice(0, 8)}`);
     } catch (error) {
       console.error(`Error processing rating changes for match ${matchResult.matchId}:`, error);

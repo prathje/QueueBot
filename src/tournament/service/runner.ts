@@ -239,33 +239,43 @@ export function howToDecide(matchId: string): string {
 }
 
 /**
- * What the log says about every game that a match was made for: its winner as it stands, or that it has none (any
- * more). With whoever decided that last, for the games the council had a hand in; the others are left out.
+ * What the log says about every game that a match was made for: its winner as it stands, or that it has none (any more,
+ * or because what it was a game of is gone). With whoever decided that last; empty while the council had no hand in any
+ * result.
  */
 export function loggedGames(state: TournamentState): LoggedGame[] {
   const byId = new Map(state.events.map((event) => [event.id, event]));
   const touched = new Map<string, { by: string; reason?: string }>();
-  const matches = new Map<string, { key: string; encounterId: string; gameNumber: number }>();
+  const matches = new Map<string, { key: string; encounterId: string; gameNumber: number; rated: boolean }>();
+  let last: { by: string; reason?: string } | null = null;
   for (const event of state.events) {
+    if (event.type === 'gameStarted' && event.matchId) {
+      const { encounterId, gameNumber, settings } = event;
+      matches.set(event.matchId, {
+        key: `${encounterId}:${gameNumber}`,
+        encounterId,
+        gameNumber,
+        rated: settings.rated,
+      });
+    }
+    if (event.type !== 'gameOverridden' && event.type !== 'eventReverted') continue;
+    last = { by: event.actor, ...(event.reason ? { reason: event.reason } : {}) };
     let base: TournamentEvent | undefined = event;
     while (base?.type === 'eventReverted') base = byId.get(base.targetId);
-    if (!base || !('gameNumber' in base)) continue;
-    const { encounterId, gameNumber } = base;
-    const key = `${encounterId}:${gameNumber}`;
-    if (event.type === 'gameStarted' && event.matchId) matches.set(event.matchId, { key, encounterId, gameNumber });
-    if (event.type !== 'gameOverridden' && event.type !== 'eventReverted') continue;
-    touched.set(key, { by: event.actor, ...(event.reason ? { reason: event.reason } : {}) });
+    if (base && 'gameNumber' in base) touched.set(`${base.encounterId}:${base.gameNumber}`, last);
   }
+  if (last === null) return [];
   const games: LoggedGame[] = [];
-  for (const [matchId, { key, encounterId, gameNumber }] of matches) {
-    const decided = touched.get(key);
-    if (!decided) continue;
-    const encounter = state.encounters[encounterId];
-    const game = encounter?.games[gameNumber - 1];
+  for (const [matchId, { key, encounterId, gameNumber, rated }] of matches) {
+    const game = state.encounters[encounterId]?.games[gameNumber - 1];
     const winner = game?.matchId === matchId ? game.result?.winner : undefined;
     if (winner === 'draw') continue;
-    const rated = encounter?.settings.rated ?? false;
-    games.push({ matchId, winningTeam: winner === undefined ? null : winner === 'A' ? 1 : 2, rated, ...decided });
+    games.push({
+      matchId,
+      winningTeam: winner === undefined ? null : winner === 'A' ? 1 : 2,
+      rated,
+      ...(touched.get(key) ?? last),
+    });
   }
   return games;
 }

@@ -253,6 +253,8 @@ export interface MatchHandlerConfig {
    * it from here: whoever settles it does that. So a result that is refused was never rated, whenever the bot dies.
    */
   resultNeedsAcceptance?: boolean;
+  /** The database did not take the result of the match: whoever has to accept it saves it when they do. */
+  onResultNotStored?: (result: { save(): Promise<unknown> }) => void;
   /** false: no "Match Found" DM to the players (the tournament sends its own). */
   notifyPlayers?: boolean;
   /**
@@ -438,6 +440,7 @@ export class MatchHandler {
   private readonly channelAccess = new Map<'text' | 'voice1' | 'voice2', string>();
   private readonly rated: boolean;
   private readonly resultNeedsAcceptance: boolean;
+  private readonly onResultNotStored: MatchHandlerConfig['onResultNotStored'];
   private readonly notifyPlayers: boolean;
   private readonly voiceChannelIds: readonly [string, string] | null;
   private readonly onVoiceClosing: MatchHandlerConfig['onVoiceClosing'];
@@ -468,6 +471,7 @@ export class MatchHandler {
     this.extraAccess = this.cleanExtraAccess(config.extraAccess ?? []);
     this.rated = config.rated !== false;
     this.resultNeedsAcceptance = config.resultNeedsAcceptance === true;
+    this.onResultNotStored = config.onResultNotStored;
     this.notifyPlayers = config.notifyPlayers !== false;
     this.voiceChannelIds = config.voiceChannelIds ?? null;
     this.onVoiceClosing = config.onVoiceClosing ?? null;
@@ -1466,7 +1470,8 @@ export class MatchHandler {
   private async sendToChannel(payload: any): Promise<void> {
     if (!this.channel) return;
     try {
-      await this.channel.send(payload);
+      // Some of it was typed by somebody (a reason, the name of a team): it mentions nobody.
+      await this.channel.send({ allowedMentions: { parse: [] }, ...payload });
     } catch (error) {
       console.error(`Error sending to the channel of match ${this.match.id}:`, error);
     }
@@ -1849,6 +1854,7 @@ export class MatchHandler {
       console.log('Saved matchResult toObject displayNames:', matchResult.toObject().displayNames);
     } catch (error) {
       console.error('Error saving match result:', error);
+      this.onResultNotStored?.(matchResult);
     }
 
     const announcement =
@@ -1865,7 +1871,7 @@ export class MatchHandler {
             resultSaved
               ? closingNote
               : this.isTournamentMatch()
-                ? `⚠️ The result could not be saved for the ratings. It still counts for the tournament. ${closingNote}`
+                ? `⚠️ The result could not be saved for the ratings yet. It counts for the tournament. ${closingNote}`
                 : `⚠️ The result could not be saved, so it does not count for the ratings. ${closingNote}`,
           )
           .setColor(0xffd700),

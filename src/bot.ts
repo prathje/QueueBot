@@ -474,7 +474,7 @@ export class QueueBot {
       ratingService: gamemode.getRatingService(),
       resultsChannel: () => gamemode.getResultsChannel(),
       // Exactly what a queue match of the gamemode goes through: ratings, then the leaderboard.
-      onMatchResult: (result) => gamemode.onMatchResult(result),
+      onMatchResult: (result) => gamemode.rateMatchResult(result),
       recomputeRatings: () => gamemode.recomputeRatings(),
     });
     this.tournamentBridges.set(gamemode.getConfig().id, bridge);
