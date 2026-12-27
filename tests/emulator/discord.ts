@@ -105,7 +105,14 @@ function apiError(code: number, message: string, status: number, method: string,
   return new DiscordAPIError({ code, message }, code, status, method, `https://discord.emulated/api/${what}`, {});
 }
 
+/** test-facing: `seen` is told everything the bot shows, `rejected` lists what Discord refused for its size. */
+export const OBSERVER: { seen: ((message: any, kind: string) => void) | null; rejected: string[] } = {
+  seen: null,
+  rejected: [],
+};
+
 function invalidFormBody(what: string, detail: string): Error {
+  OBSERVER.rejected.push(`${what}: ${detail}`);
   return apiError(50035, `Invalid Form Body\n${detail}`, 400, 'POST', what);
 }
 
@@ -173,6 +180,9 @@ function validateEmbed(embed: Json, what: string): void {
   if ((embed.title?.length ?? 0) > 256) throw invalidFormBody(what, 'embeds[].title: Must be 256 or fewer in length.');
   if ((embed.description?.length ?? 0) > 4096) {
     throw invalidFormBody(what, 'embeds[].description: Must be 4096 or fewer in length.');
+  }
+  if ((embed.footer?.text?.length ?? 0) > 2048) {
+    throw invalidFormBody(what, 'embeds[].footer.text: Must be 2048 or fewer in length.');
   }
   const fields: Json[] = embed.fields ?? [];
   if (fields.length > 25) throw invalidFormBody(what, 'embeds[].fields: Must be 25 or fewer in length.');
@@ -696,6 +706,7 @@ export class EmulatedMessage extends Emulated {
       this.files = [...old, ...added].map((entry) => entry.file);
       this.fileIds = [...old, ...added].map((entry) => entry.id);
     }
+    OBSERVER.seen?.(this, 'message');
   }
 
   /** test-facing: the names of the attached files. */
@@ -1601,6 +1612,7 @@ export abstract class EmulatedInteraction extends Emulated {
     const modal = normaliseModal(input);
     await this.acknowledge('showModal');
     this.modal = modal;
+    OBSERVER.seen?.(modal, 'modal');
     this.replied = true;
   }
 
