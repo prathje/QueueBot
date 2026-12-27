@@ -496,6 +496,8 @@ it('the sign-up picture shows who made a team, and says how the others get one',
   await world.advance(UPLOAD_MS);
   const details = (): Array<string | undefined> => list().enrolled.map((entry) => (entry as RegistrationEntry).detail);
   expect(details()).toEqual(['Team Night Shift', undefined, undefined, undefined, undefined]);
+  // Every team has its place in the picture, also one that still looks for somebody.
+  expect(list().teams).toEqual([{ name: 'Night Shift', detail: 'p1 · 1 of 2' }]);
   await startNow(world);
   await checkIn(world, players.slice(0, 1));
   await world.advance(WINDOW_MS);
@@ -510,5 +512,6 @@ it('without premade teams the sign-up picture says that all teams are drafted', 
   await createTournament(world, { ...ONES, team_size: 2 });
   await enrol(world, world.players(...names(2)));
   await world.advance(UPLOAD_MS);
+  expect(list().teams).toBeUndefined();
   expect(list().footer).toContain('teams of 2 are drafted at the start');
 });

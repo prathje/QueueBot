@@ -665,7 +665,10 @@ describe('registration image layout', () => {
 
   it('counts what does not fit, takes teams with their players, and survives an empty list', () => {
     const many = Array.from({ length: 400 }, (_, index) => `Player ${index + 1}`);
-    const crowded = buildRegistrationLayout({ title: 'Cup', enrolled: many, waitlist: many }, { measure: fakeMeasure });
+    const crowded = buildRegistrationLayout(
+      { title: 'Cup', enrolled: many, waitlist: many },
+      { measure: fakeMeasure, maxHeight: 2200 },
+    );
     expect(() => checkLayout(crowded)).not.toThrow();
     expect(crowded.height).toBeLessThanOrEqual(2200);
     expect(textsOf(crowded).filter((text) => /^\+\d+ MORE$/.test(text))).toHaveLength(2);
@@ -684,5 +687,28 @@ describe('registration image layout', () => {
     const empty = buildRegistrationLayout({ title: 'Cup', enrolled: [] }, { measure: fakeMeasure });
     expect(() => checkLayout(empty)).not.toThrow();
     expect(textsOf(empty)).toContain('Nobody yet.');
+  });
+
+  it('shows all teams and all players, however many: the picture gets longer', () => {
+    const players = Array.from({ length: 200 }, (_, index) => `Player ${index + 1}`);
+    const teams = Array.from({ length: 100 }, (_, index) => ({ name: `Team ${index + 1}`, detail: 'Ann & Bob' }));
+    const layout = buildRegistrationLayout({ title: 'Cup', teams, enrolled: players }, { measure: fakeMeasure });
+    expect(() => checkLayout(layout)).not.toThrow();
+    const texts = textsOf(layout);
+    expect(texts).toEqual(expect.arrayContaining([...players, ...teams.map(({ name }) => name), 'TEAMS · 100']));
+    expect(texts.filter((text) => text.includes('MORE'))).toEqual([]);
+    expect(texts.indexOf('TEAMS · 100')).toBeLessThan(texts.indexOf('ENROLLED · 200'));
+  });
+
+  it('after the draft every team is in the first pictures of the message, with the largest fields too', () => {
+    for (const count of [4, 8, 16, 32, 64]) {
+      const state = run(started(count), advance(started(count), { now: T0, actor: 'system', role: 'system' }));
+      const shown = layoutsOf(state)
+        .slice(0, 10)
+        .flatMap((layout) => layout.nodes.filter(isText))
+        .filter((node) => node.role === 'name')
+        .map((node) => node.teamId);
+      expect(new Set(shown)).toEqual(new Set(state.teams.map(({ id }) => id)));
+    }
   });
 });

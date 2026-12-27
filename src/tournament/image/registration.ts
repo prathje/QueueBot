@@ -28,6 +28,8 @@ export interface RegistrationImageData {
   startText?: string;
   /** Preformatted, e.g. formatLayoutPreview(): "8 teams -> Swiss, 4 rounds + final, about 1 h 50". */
   layoutPreview?: string;
+  /** The teams that players have made, complete or not; their own section above the list, left out when there are none. */
+  teams?: RegistrationEntry[];
   /** Heading of the list. Default "ENROLLED". The number of entries is appended. */
   enrolledTitle?: string;
   enrolled: Array<string | RegistrationEntry>;
@@ -40,11 +42,13 @@ export interface RegistrationImageData {
 
 export interface RegistrationOptions {
   width?: number;
-  /** Tallest image in design pixels; names that do not fit are counted in a last "+N more" entry. Default 2200. */
+  /** Tallest image in design pixels; names that do not fit are counted in a last "+N more" entry. Default 8000: everybody. */
   maxHeight?: number;
   theme?: Theme;
 }
 
+/** Nobody is left out for the sake of a short picture: this is some 400 players. */
+const DEFAULT_LIST_HEIGHT = 8000;
 const COLUMNS = 3;
 const GAP = 12;
 const ROW_GAP = 8;
@@ -58,7 +62,7 @@ export function buildRegistrationLayout(
 ): ImageLayout {
   const theme = options.theme ?? LIGHT_THEME;
   const context: LayoutContext = { measure: options.measure, theme };
-  const maxHeight = maxHeightFor(options.maxHeight);
+  const maxHeight = maxHeightFor(options.maxHeight ?? DEFAULT_LIST_HEIGHT);
   const enrolled = data.enrolled.map(toEntry);
   const waitlist = (data.waitlist ?? []).map(toEntry);
 
@@ -142,15 +146,18 @@ export function buildRegistrationLayout(
   const footerHeight = data.footer ? 40 : 0;
   const room = maxHeight - 2 * PAGE_PADDING - header.height - 34 - footerHeight - 10;
   const waitlistReserve = waitlist.length > 0 ? 34 + 42 + 2 * 52 : 0;
+  const teams = data.teams ?? [];
+  const blocks = teams.length > 0 ? [grid('TEAMS', teams, false, (room - waitlistReserve) / 2)] : [];
+  const left = room - blocks.reduce((sum, { height }) => sum + height + 34, 0);
   const enrolledBlock = grid(
     cleanName(data.enrolledTitle ?? 'ENROLLED'),
     enrolled,
     false,
-    room - waitlistReserve,
+    left - waitlistReserve,
     data.hint ? cleanName(data.hint).toUpperCase() : undefined,
   );
-  const blocks = [enrolledBlock];
-  if (waitlist.length > 0) blocks.push(grid('WAITLIST', waitlist, true, room - enrolledBlock.height - 34));
+  blocks.push(enrolledBlock);
+  if (waitlist.length > 0) blocks.push(grid('WAITLIST', waitlist, true, left - enrolledBlock.height - 34));
   if (data.footer) {
     const footer = cleanName(data.footer);
     blocks.push(

@@ -38,7 +38,7 @@ import { MAX_NAME_LENGTH } from './limits';
 import type { ServiceMeta } from './meta';
 import { registrationHint, rosterOf, settingsLevelsOf, settingsOf, signUpOpen } from './render';
 import { runSettingsOf } from './running';
-import { MAX_TEAM_NAME, teamOfPlayer } from './teams';
+import { allTeams, MAX_TEAM_NAME, membersOf, teamOfPlayer } from './teams';
 
 /** Draws the pictures. Every method returns null when it cannot (the caller then shows text). */
 export interface TournamentImageRenderer {
@@ -144,6 +144,10 @@ export function registrationImages(input: RegistrationImageInput): ImageSet {
     teamNameOf(enrolment.playerId),
   ];
   const enrolled = view.enrolled.map(row);
+  const teams = (premade ? allTeams(meta) : []).map((team) => ({
+    name: plainName(team.name, MAX_TEAM_NAME),
+    members: membersOf(meta, team.id).map(({ playerId }) => playerId),
+  }));
   const waitlist = view.waitlist.map(row);
   const time: TimeLabelInput = { timeZone: meta.timezone, now, startAt: meta.startAt };
 
@@ -156,6 +160,7 @@ export function registrationImages(input: RegistrationImageInput): ImageSet {
       layoutPreview,
       enrolled,
       waitlist,
+      teams,
       plan && [plan.format, plan.rounds, plan.teamCount],
       meta.startAt,
       checkin ? null : meta.checkinOpensAt,
@@ -182,6 +187,16 @@ export function registrationImages(input: RegistrationImageInput): ImageSet {
         title,
         status,
         layoutPreview,
+        ...(teams.length > 0
+          ? {
+              teams: teams.map(({ name, members }) => ({
+                name,
+                detail:
+                  members.map((id) => plainName(names.get(id) ?? UNKNOWN_PLAYER, PLAYER_NAME_LENGTH)).join(' & ') +
+                  (members.length < settings.teamSize ? ` · ${members.length} of ${settings.teamSize}` : ''),
+              })),
+            }
+          : {}),
         enrolledTitle: 'ENROLLED PLAYERS',
         enrolled: enrolled.map(entry),
         waitlist: waitlist.map(entry),
