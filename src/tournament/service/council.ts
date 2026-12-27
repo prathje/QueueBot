@@ -31,7 +31,6 @@ import {
 } from 'discord.js';
 import { randomBytes } from 'node:crypto';
 import type { MatchExtraAccess } from '../../services/match_handler';
-import { advance } from '../commands';
 import { plainName } from '../format';
 import { replay } from '../reducer';
 import type { TournamentStore } from '../storage/types';
@@ -59,8 +58,8 @@ import { withTimeout } from './timeout';
 
 /** A menu that was not touched for this long has expired. */
 export const FLOW_TTL_MS = 15 * 60 * 1000;
-/** So many menus are kept at most; the oldest go first. */
-const MAX_FLOWS = 200;
+/** So many menus one person has open at most; their oldest go first, never those of somebody else. */
+const MAX_FLOWS_EACH = 10;
 /** A post that keeps failing is tried again with every sync, but only every so often mentioned in the log of the bot. */
 const LOG_EVERY = 20;
 /** Posts sent in one go at most; the rest follows with the next sync. */
@@ -175,8 +174,10 @@ export class CouncilDesk {
   private open(userId: string, tournamentId: string, path: string[]): Flow {
     const now = this.host.now();
     for (const [token, flow] of this.flows) {
-      if (now - flow.touchedAt > FLOW_TTL_MS || this.flows.size >= MAX_FLOWS) this.flows.delete(token);
+      if (now - flow.touchedAt > FLOW_TTL_MS) this.flows.delete(token);
     }
+    const own = [...this.flows.values()].filter((flow) => flow.userId === userId);
+    for (const flow of own.slice(0, Math.max(0, own.length - MAX_FLOWS_EACH + 1))) this.flows.delete(flow.token);
     const flow: Flow = {
       token: randomBytes(8).toString('hex'),
       userId,
@@ -534,7 +535,7 @@ export class CouncilDesk {
         const lead = bundle(batch.events, fresh.lead);
         const event = batch.events.find((candidate) => candidate.id === lead);
         if (event && note) event.publicNote = note;
-        batch.run((current) => advance(current, { now, actor: 'system', role: 'system' }));
+        batch.advance(now);
         return batch.events;
       },
     });

@@ -284,6 +284,9 @@ function cutChannelName(name: string): string {
 /** The waits between the attempts to post the message with the Ready button; after the last one the setup fails. */
 const FIRST_MESSAGE_RETRY_MS = [1000, 3000];
 
+/** Discord's error code for a channel that does not exist any more. */
+const UNKNOWN_CHANNEL = 10003;
+
 /** How long the close of a match waits for `onVoiceClosing`. */
 export const VOICE_CLOSE_TIMEOUT_MS = 15 * 1000;
 
@@ -2101,6 +2104,8 @@ export class MatchHandler {
       await channel.delete();
       return true;
     } catch (error) {
+      // Somebody was faster (the category of a tournament that was cancelled, say).
+      if ((error as { code?: unknown } | null)?.code === UNKNOWN_CHANNEL) return true;
       console.error(`Error deleting ${what} of match ${this.match.id}:`, error);
       return false;
     }

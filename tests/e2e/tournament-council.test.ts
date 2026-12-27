@@ -425,6 +425,17 @@ describe('players and teams', () => {
   });
 });
 
+it('with only two teams left the final follows, also over rounds in which nobody plays', async () => {
+  // Five teams, everybody against everybody: one of the last two always has a bye when the others are gone.
+  await begin(10);
+  await decide(world, judge, 'Pause');
+  const teams = stateOf(world).teams.map((team) => team.id);
+  for (const id of teams.slice(0, 3)) await decide(world, judge, 'Players & teams', [id, 'withdraw']);
+  await decide(world, judge, 'Resume');
+  await playToEnd(world);
+  expect(lastTournament(world).record.status).toBe('completed');
+});
+
 describe('settings', () => {
   it('a new map time limit applies to later games only, moves the schedule, and undo takes it back', async () => {
     await begin(8);

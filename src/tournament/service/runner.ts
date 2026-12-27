@@ -407,6 +407,21 @@ export class TournamentRunner {
         break;
       }
 
+      if (this.outcomes.length === 0 && !state.paused && this.isDue(state)) {
+        // Whoever decided the last game goes on by themselves. This is for when that did not happen.
+        const { state: next } = await appendToLog(
+          this.host.store,
+          tournamentId,
+          (current) => {
+            const batch = new EventBatch(current);
+            batch.advance(this.host.now());
+            return batch.events;
+          },
+          this.cacheFor(snapshot.meta),
+        );
+        state = next;
+      }
+
       const reconciled = await this.reconcile(snapshot, state, failures);
       snapshot = reconciled.snapshot;
       if (!reconciled.logChanged) break;
@@ -418,6 +433,12 @@ export class TournamentRunner {
       failures.push(error);
     }
     return { snapshot, state: state as TournamentState, failures };
+  }
+
+  /** Whether the next round or the final can be paired. */
+  private isDue(state: TournamentState): boolean {
+    const result = advance(state, SYSTEM(this.host.now()));
+    return result.ok && result.events.length > 0;
   }
 
   /**
@@ -490,7 +511,7 @@ export class TournamentRunner {
               continue;
             }
             verdicts.set(result.matchId, { accepted: true, rated });
-            batch.run((current) => advance(current, SYSTEM(now)));
+            batch.advance(now);
           }
           return batch.events;
         },
@@ -677,7 +698,7 @@ export class TournamentRunner {
         const note = this.resultNote(state, outcome);
         notes.push(decision ? { council: note, undo: decision } : note);
       }
-      batch.run((current) => advance(current, SYSTEM(now)));
+      batch.advance(now);
       return batch.events;
     }
 
@@ -791,7 +812,7 @@ export class TournamentRunner {
         if (playerIds.length > 0) this.afterMissedReadyUp(batch, entry, teamId, playerIds, notes);
       }
     }
-    batch.run((current) => advance(current, SYSTEM(now)));
+    batch.advance(now);
     return decision;
   }
 
@@ -1763,7 +1784,7 @@ export class TournamentRunner {
         );
         const decision = bundle(batch.events, ['playerSubstituted', 'playerWithdrawn']);
         if (decision) result.decision = decision;
-        batch.run((current) => advance(current, SYSTEM(now)));
+        batch.advance(now);
         return batch.events;
       },
       this.cacheFor(snapshot.meta),
@@ -1820,6 +1841,15 @@ export class TournamentRunner {
     for (const entry of [...this.live.values()]) {
       if (entry.tournamentId !== tournamentId) continue;
       if (!entry.ended && entry.handle) await this.endMatch(entry, reason);
+      // It shows its result for some more seconds, but its channels go now with the category.
+      else if (entry.autoMove && entry.handle) {
+        const { discordVoiceChannel1Id, discordVoiceChannel2Id } = entry.handle.getMatch();
+        await this.voice.release(
+          tournamentId,
+          [...entry.teamA, ...entry.teamB],
+          [discordVoiceChannel1Id, discordVoiceChannel2Id],
+        );
+      }
     }
     await this.releaseKeptVoice(tournamentId, () => false);
     this.waitingSince.clear();

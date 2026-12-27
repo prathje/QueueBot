@@ -7,7 +7,6 @@
 import {
   acknowledgeWarning,
   addSwissRound,
-  advance,
   changeSettings,
   dropSwissRound,
   forfeitEncounter,
@@ -164,7 +163,7 @@ function logProposal(
   const error = run(batch, { now: ctx.now, actor: 'preview', role: 'council' });
   if (error) return text(`That is not possible: ${error.message}.`);
   if (batch.events.length === 0) return text('That changes nothing: it is like this already.');
-  batch.run((state) => advance(state, { now: ctx.now, actor: 'system', role: 'system' }));
+  batch.advance(ctx.now);
   return confirm({
     ...rest,
     lines: [...(lines ?? []), ...effectLines(ctx.state, batch.state, ctx.now)],
@@ -1047,7 +1046,8 @@ function undoScreen(ctx: FlowContext, id: string): Screen {
   const action = (meta.council?.actions ?? []).find((candidate) => candidate.id === decision.id) as CouncilAction;
   if (!beforeStart(meta, now)) {
     return text(
-      'The tournament has started (or is over): this cannot be undone any more. Use **Players & teams** instead.',
+      'The tournament has started (or is over): this cannot be undone any more.' +
+        (action.playerId === undefined ? '' : ' Use **Players & teams** instead.'),
     );
   }
   if (action.playerId !== undefined) {

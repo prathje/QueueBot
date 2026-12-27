@@ -30,7 +30,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { alertAdmins } from '../../services/admin_alerts';
 import type { MatchExtraAccess } from '../../services/match_handler';
 import type { GamemodeConfig } from '../../types';
-import { advance, cancelTournament, finaliseTeams, freezeLayout, recordNoShow } from '../commands';
+import { cancelTournament, finaliseTeams, freezeLayout, recordNoShow } from '../commands';
 import { inlineName, plainName } from '../format';
 import { getFinalRanking, getPhase } from '../queries';
 import { applyEvents, replay } from '../reducer';
@@ -2025,7 +2025,7 @@ export class TournamentService {
           const steps = [
             batch.run((before) => finaliseTeams(before, { teams, standby: outcome.standby }, system)),
             batch.run((before) => freezeLayout(before, system)),
-            batch.run((before) => advance(before, system)),
+            batch.advance(now),
           ];
           const failed = steps.find((result) => !result.ok);
           if (failed && !failed.ok) {

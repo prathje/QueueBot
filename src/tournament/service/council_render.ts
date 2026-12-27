@@ -138,6 +138,8 @@ export function describeEvent(state: TournamentState, event: TournamentEvent): s
       return 'acknowledged the warning about the final';
     case 'eventReverted': {
       const target = state.events.find((candidate) => candidate.id === event.targetId);
+      // An undo of an undo of an undo: the ids are in the log, one step of the story is enough.
+      if (target?.type === 'eventReverted') return `undid \`${target.id}\` (the undo of \`${target.targetId}\`)`;
       return target
         ? `undid \`${target.id}\` (${mention(target.actor)} ${describeEvent(state, target)})`
         : `undid \`${event.targetId}\``;
@@ -212,6 +214,7 @@ function describeAction(action: CouncilAction, actions: readonly CouncilAction[]
       return `started ${inlineName(action.title ?? 'a game', 100)} again with a new match`;
     case 'undo': {
       const target = actions.find((candidate) => candidate.id === action.target);
+      if (target?.type === 'undo') return `undid \`${target.id}\` (the undo of \`${target.target}\`)`;
       return `undid \`${action.target}\`${target ? ` (${mention(target.by)} ${describeAction(target, actions)})` : ''}`;
     }
   }

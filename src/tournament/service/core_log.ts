@@ -8,6 +8,7 @@
  * retry after a lost reply, a second process and a repeated callback all end in the same log. The core's commands
  * are built for this (a report with a match id repeats as nothing).
  */
+import { advance } from '../commands';
 import { applyEvents, isRevertible, replay } from '../reducer';
 import type { AppendCache, TournamentRecord, TournamentStore } from '../storage/types';
 import type { CommandResult, EventType, TournamentError, TournamentEvent, TournamentState } from '../types';
@@ -21,6 +22,9 @@ export class TournamentLogGoneError extends Error {
     this.name = 'TournamentLogGoneError';
   }
 }
+
+/** More rounds than any tournament has. */
+const MAX_STEPS = 100;
 
 /** Several commands in a row on one state: each sees what the ones before it did. Their events go out together. */
 export class EventBatch {
@@ -46,6 +50,18 @@ export class EventBatch {
     this.state = applied.state;
     this.events.push(...result.events);
     return result;
+  }
+
+  /**
+   * Goes on with whatever is due by itself: the next round, the final. As often as it takes: a round in which nobody
+   * plays (the others have withdrawn) is over the moment it is paired. Returns what the first step said.
+   */
+  advance(now: number): CommandResult {
+    const step = (): CommandResult => this.run((state) => advance(state, { now, actor: 'system', role: 'system' }));
+    const first = step();
+    let last = first;
+    for (let count = 0; count < MAX_STEPS && last.ok && last.events.length > 0; count++) last = step();
+    return first;
   }
 }
 
