@@ -2513,7 +2513,7 @@ export class TournamentService {
     );
 
     // Out of the queues before anything else; the DMs go out in the background.
-    const kept = keptOutOf(state, started.meta);
+    const kept = keptOutOf(state, started.meta, this.clock.now());
     await this.ports.syncQueueBlock({ id: record.id, name: record.name }, kept.players, kept.byCouncil);
     const started_state = state;
     this.dmLater(participantsOf(state), (playerId) => {

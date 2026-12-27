@@ -303,6 +303,13 @@ function dueEncounters(state: TournamentState, now?: Timestamp): EncounterState[
   );
 }
 
+/** The players of the encounters that are to be played now or before `until`. None while paused. */
+export function playersDue(state: TournamentState, until: Timestamp): Set<PlayerId> {
+  if (state.paused || state.cancelled) return new Set();
+  const teams = new Set(dueEncounters(state, until).flatMap(({ teamA, teamB }) => [teamA, teamB]));
+  return new Set(state.teams.flatMap((team) => (teams.has(team.id) && !team.withdrawn ? team.players : [])));
+}
+
 /** The encounters that are due and wait because a place in one of their teams is open. None while paused. */
 export function encountersWaitingForPlayers(state: TournamentState, now?: Timestamp): EncounterState[] {
   if (state.paused || state.cancelled) return [];

@@ -349,6 +349,8 @@ export class TournamentRunner {
    * their queue match runs. Their encounter waits for them as long as it takes: they did nothing wrong.
    */
   private readonly excused = new Set<string>();
+  /** Per encounter: since when it waits for a queue match of somebody the council released by hand. That has a limit. */
+  private readonly releasedSince = new Map<string, number>();
   /** Results the log has decided on but whose stored MatchResult does not say so yet, by match id. */
   private readonly unsettled = new Map<string, ResultVerdict>();
   /** Since when this process watches the encounters that wait for a place to be filled, by tournament. */
@@ -554,20 +556,15 @@ export class TournamentRunner {
    */
   private async syncQueueBlock(snapshot: RunnerSnapshot, state: TournamentState): Promise<void> {
     const { id, name } = snapshot.record;
-    const { players, byCouncil } = keptOutOf(state, snapshot.meta);
+    const { players, byCouncil } = keptOutOf(state, snapshot.meta, this.host.now());
     const blocked = new Set(players);
     const free = this.released.get(id);
+    const holds = holdsOf(snapshot.meta);
     for (const playerId of blocked) {
+      if (holds.get(playerId) === 'released') continue;
       if (free?.has(playerId) && this.host.ports.isInMatch(playerId)) this.excused.add(playerId);
     }
     this.released.set(id, new Set(participantsOf(state).filter((playerId) => !blocked.has(playerId))));
-    // Released by hand although they have something to play: the same when they are in a match of a queue.
-    for (const [playerId, hold] of holdsOf(snapshot.meta)) {
-      const inQueueMatch =
-        this.host.ports.isInMatch(playerId) &&
-        ![...this.live.values()].some((entry) => [...entry.teamA, ...entry.teamB].includes(playerId));
-      if (hold === 'released' && inQueueMatch) this.excused.add(playerId);
-    }
     for (const playerId of [...this.excused]) {
       if (!this.host.ports.isInMatch(playerId)) this.excused.delete(playerId);
     }
@@ -1312,7 +1309,10 @@ export class TournamentRunner {
     // 3. Encounters without a match. Those of a team with an open place are not in `active`: they wait for the council.
     snapshot = await this.askForPlayers(snapshot, state);
     let logChanged = !state.paused && (await this.forfeitShortTeams(snapshot, state));
-    if (state.paused) this.waitingSince.clear();
+    if (state.paused) {
+      this.waitingSince.clear();
+      this.releasedSince.clear();
+    }
     for (const { encounter, gameNumber } of state.paused ? [] : active) {
       const before = this.live.get(encounter.id);
       if (before?.ended) before.handle?.closeSoon();
@@ -1336,6 +1336,7 @@ export class TournamentRunner {
           continue;
         }
         this.waitingSince.delete(encounter.id);
+        this.releasedSince.delete(encounter.id);
         const failed = this.creating.get(encounter.id);
         if (failed && now < failed.notBefore - DUE_TOLERANCE_MS) continue;
 
@@ -1436,9 +1437,32 @@ export class TournamentRunner {
       }
       return false;
     }
+    const settings = this.settingsFor(state, encounter);
+    const holds = holdsOf(snapshot.meta);
+    const released = [...busyA, ...busyB].filter((playerId) => holds.get(playerId) === 'released');
+    if (released.length > 0) {
+      // Released by hand: they may finish the match they are in, for as long as a match takes. They get no other one
+      // (see keptOutOf). Then it goes on as for everybody who is busy.
+      const from = this.releasedSince.get(encounter.id) ?? now;
+      this.releasedSince.set(encounter.id, from);
+      const most = voteTimeoutMsOf(settings);
+      if (now - from < most) {
+        this.waitingSince.delete(encounter.id);
+        const key = `released:${encounter.id}:${gameNumber}`;
+        if (!this.told.has(key)) {
+          this.told.add(key);
+          await this.host.tellCouncil(
+            snapshot.record.id,
+            `⏱️ **${inlineName(title, 100)}** waits for ${mentions(released)}: the council released them for the queues ` +
+              `and they are still in a match there. They can finish it, for ${gameDurationText(most)} at most; then the ` +
+              'usual time to get ready runs, and after that their team forfeits (`/match_cancel` ends the queue match).',
+          );
+        }
+        return false;
+      }
+    }
     const since = this.waitingSince.get(encounter.id) ?? now;
     this.waitingSince.set(encounter.id, since);
-    const settings = this.settingsFor(state, encounter);
     if (now - since < readyTimeoutMsOf(settings)) return false;
 
     const entry: LiveEntry = {
@@ -1483,6 +1507,7 @@ export class TournamentRunner {
       this.cacheFor(snapshot.meta),
     );
     this.waitingSince.delete(encounter.id);
+    this.releasedSince.delete(encounter.id);
     if (outcome.appended.length === 0) return false;
     const both = busyA.length > 0 && busyB.length > 0;
     await this.host.tellCouncil(
@@ -2097,6 +2122,7 @@ export class TournamentRunner {
     this.scorable.forget(tournamentId);
     await this.releaseKeptVoice(tournamentId, () => false);
     this.waitingSince.clear();
+    this.releasedSince.clear();
     this.creating.clear();
     this.released.delete(tournamentId);
     this.watchingSince.delete(tournamentId);

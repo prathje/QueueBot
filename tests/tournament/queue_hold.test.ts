@@ -2,10 +2,11 @@
 import { queueBlockedOf } from '../../src/tournament/service/running';
 import { applyEffect, CouncilEffect } from '../../src/tournament/service/effects';
 import { newMeta, parseMeta, ServiceMeta, toStoredMeta } from '../../src/tournament/service/meta';
-import { holdOf, keptOutOf } from '../../src/tournament/service/queue_hold';
+import { HOLD_LEAD_MS, holdOf, keptOutOf } from '../../src/tournament/service/queue_hold';
 import { takeBack, withAction } from '../../src/tournament/service/undo';
 import { createRng } from '../../src/tournament/rng';
-import { started } from './helpers';
+import { advance } from '../../src/tournament/commands';
+import { run, started, system } from './helpers';
 
 const RULES = { teamSize: 2, minTeams: 2, maxTeams: 8 };
 const running = (): ServiceMeta => ({
@@ -75,13 +76,17 @@ describe('locking and releasing players for the queues', () => {
   });
 
   it('adds to and takes from what the rule says, and only while the tournament is played', () => {
-    const state = started(4);
+    const state = run(started(4), advance(started(4), system()));
     const [first] = queueBlockedOf(state);
     const meta = decide(decide(running(), 'queueReleased', first), 'queueLocked', 'somebody');
-    const kept = keptOutOf(state, meta);
+    const due = state.rounds[0].scheduledStart;
+    const kept = keptOutOf(state, meta, due - HOLD_LEAD_MS - 1);
     expect(kept.players).not.toContain(first);
     expect(kept.byCouncil).toEqual(['somebody']);
     expect(kept.players).toHaveLength(queueBlockedOf(state).length);
-    expect(keptOutOf({ ...state, cancelled: { at: 1 } as never }, meta).players).toEqual([]);
+    expect(keptOutOf({ ...state, cancelled: { at: 1 } as never }, meta, due).players).toEqual([]);
+    // Released by hand is until their match is due; not while the tournament is paused.
+    expect(keptOutOf(state, meta, due - HOLD_LEAD_MS).players).toContain(first);
+    expect(keptOutOf({ ...state, paused: { at: 1 } as never }, meta, due).players).not.toContain(first);
   });
 });

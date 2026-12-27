@@ -767,12 +767,13 @@ function queuesScreen(ctx: FlowContext, path: readonly string[]): Screen {
     return text('The tournament is over: it keeps nobody out of the queues.');
   }
   const actions = meta.council?.actions ?? [];
-  const kept = new Set(keptOutOf(state, meta).players);
+  const kept = new Set(keptOutOf(state, meta, ctx.now).players);
   const everybody = [
     ...new Set([...state.teams.flatMap((team) => [...team.players, ...team.formerPlayers]), ...state.standby]),
   ];
   const status = (playerId: string): string => {
     const hold = holdOf(actions, playerId);
+    if (hold === 'released' && kept.has(playerId)) return 'released by the council, but their match is due';
     if (hold) return `${hold} by the council`;
     return kept.has(playerId) ? 'kept out: has something to play' : 'free: nothing left to play';
   };
@@ -792,7 +793,9 @@ function queuesScreen(ctx: FlowContext, path: readonly string[]): Screen {
       `<@${playerId}>: ${status(playerId)}.${hold ? ' **Undo** of that decision lets the rule decide again.' : ''}`,
       [
         ...(hold === 'locked' ? [] : [{ value: 'lock', label: 'Lock: no queues until the tournament is over' }]),
-        ...(hold === 'released' ? [] : [{ value: 'release', label: 'Release: free to join queues from now on' }]),
+        ...(hold === 'released'
+          ? []
+          : [{ value: 'release', label: 'Release: free to join queues between their matches' }]),
       ],
       'What should happen?',
     );
@@ -808,9 +811,13 @@ function queuesScreen(ctx: FlowContext, path: readonly string[]): Screen {
       what === 'lock'
         ? ['Also when they have nothing left to play. They leave the queues they wait in; a match they are in goes on.']
         : [
-            'Also when they still have something to play. Nothing else changes: they stay in the tournament.',
+            'Also when they still have something to play. Nothing else changes: they stay in the tournament. Once a ' +
+              'match of theirs is due they are kept out until it is played or forfeited.',
             ...(hasSomethingLeft(state, playerId)
-              ? ['⚠️ Should they be in a queue match when their next match is due, that match waits for them.']
+              ? [
+                  '⚠️ Should they be in a queue match when their next match is due, they can finish it; then they have ' +
+                    'the usual time to get ready.',
+                ]
               : []),
           ],
     undo: 'Undo restores what was decided before, or the rule. It ends with the tournament by itself.',
@@ -855,7 +862,7 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
               {
                 value: 'queues',
                 label: 'Queues: lock or release a player',
-                description: `${keptOutOf(state, meta).players.length} players are kept out of the queues right now`,
+                description: `${keptOutOf(state, meta, ctx.now).players.length} players are kept out of the queues right now`,
               },
             ]
           : []),

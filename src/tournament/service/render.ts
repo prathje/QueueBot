@@ -900,7 +900,8 @@ export const TEXT = {
     'this is a mistake, talk to the council.',
   queueReleasedDm: (name: string): string =>
     `The council of **${inlineName(name, 100)}** has released you: you can join queues although the tournament goes on. ` +
-    'Should you still have a match in it, you get the link by DM as usual.',
+    'Should you still have a match in it, you get the link by DM as usual; from then on you cannot join a queue until ' +
+    'it is played.',
   putIntoTeamDm: (name: string, teamName: string): string =>
     `🔁 The council has put you into **${inlineName(teamName, 60)}** in **${inlineName(name, 100)}**. You get the link to ` +
     'your matches by DM; until the tournament is over for you, you cannot join queues.',

@@ -130,7 +130,8 @@ describe('by hand', () => {
   });
 
   it('two decisions about one player, undone oldest first', async () => {
-    const [player] = players;
+    // Nothing of theirs is due: they are on standby.
+    const player = players[8];
     await decide(world, judge, PEOPLE, ['queues', player.id, 'lock']);
     const first = postWith(world, 'locked <@');
     await decide(world, deputy, PEOPLE, ['queues', player.id, 'release']);
@@ -161,10 +162,74 @@ describe('by hand', () => {
       .find(({ teamA, teamB }) => [teamA, teamB].includes(teamOf(player).id))!;
     expect(world.playerDoc(player)?.currentMatch).toBe(queued.id);
     expect(next.forfeit).toBeNull();
-    expect(councilNotes(world).join('\n')).toContain('they were free to join a queue');
+    expect(councilNotes(world).join('\n')).toContain('the council released them for the queues');
     await voteWinner(world, queued, 'red');
     await world.advance(CLOSE_MS + TICK_MS);
     expect(liveMatchOf(world, player).encounterId).toBe(next.id);
+  });
+
+  /** The player is released, their match of round 1 is over, and they are in a queue match when round 2 is due. */
+  async function busyWhenDue(extra: () => Promise<void> = async () => undefined) {
+    const [player] = players;
+    await playMatch(world, liveMatchOf(world, player), 'red');
+    await decide(world, judge, PEOPLE, ['queues', player.id, 'release']);
+    for (const other of liveMatches(world)) await playMatch(world, other, 'red');
+    await world.advance(CLOSE_MS + TICK_MS);
+    const outsider = world.player('outsider');
+    await joinQueue(world.channel('duel-1v1'), [player, outsider]);
+    const queued = matchOf(world, outsider);
+    await readyMatch(world, queued);
+    await extra();
+    await world.advance(5 * MINUTE);
+    const { rounds, encounters } = stateOf(world);
+    const next = rounds[1].encounterIds.find((id) =>
+      [encounters[id].teamA, encounters[id].teamB].includes(teamOf(player).id),
+    )!;
+    return { player, outsider, queued, next: () => stateOf(world).encounters[next] };
+  }
+
+  it('attack: a queue match without end, with a friend: 15 minutes, the time to get ready, then the forfeit', async () => {
+    const { player, next } = await busyWhenDue();
+    await world.advance(14 * MINUTE);
+    expect(next().forfeit).toBeNull();
+    await world.advance(7 * MINUTE);
+    const mine = teamOf(player).id;
+    expect(next().forfeit).toMatchObject({ by: next().teamA === mine ? 'A' : 'B' });
+    expect(councilNotes(world).join('\n')).toContain('could not start in time');
+  });
+
+  it('attack: no second queue match once their match is due, also not after a restart; free again afterwards', async () => {
+    const { player, queued, next } = await busyWhenDue();
+    expect(blocked(player)).toBe(true);
+    await voteWinner(world, queued, 'red');
+    await world.advance(CLOSE_MS + 100);
+    expect((await join(player)).content).not.toContain('✅');
+    await world.restartBot({ kill: true });
+    expect(blocked(player)).toBe(true);
+    await join(player);
+    expect(inQueue(player)).toBe(false);
+    await world.advance(TICK_MS);
+    const match = liveMatchOf(world, player);
+    expect(match.encounterId).toBe(next().id);
+    await playMatch(world, match, 'red');
+    await world.advance(CLOSE_MS + TICK_MS);
+    expect(blocked(player)).toBe(false);
+  });
+
+  it('attack: who waits in a queue is out of it before their match is due', async () => {
+    const [player] = players;
+    await decide(world, judge, PEOPLE, ['queues', player.id, 'release']);
+    for (const other of liveMatches(world)) await playMatch(world, other, 'red');
+    await world.advance(CLOSE_MS + TICK_MS);
+    await join(player);
+    expect(inQueue(player)).toBe(true);
+    const due = stateOf(world).rounds[1].scheduledStart;
+    await world.advance(due - Date.now() - 1000);
+    expect(liveMatches(world)).toEqual([]);
+    expect(inQueue(player)).toBe(false);
+    expect((await join(player)).content).toContain('Test Cup');
+    await world.advance(TICK_MS + 1000);
+    expect(liveMatchOf(world, player)).toBeDefined();
   });
 
   it('attack: players cannot release themselves or lock others: forged buttons and menus of others do nothing', async () => {

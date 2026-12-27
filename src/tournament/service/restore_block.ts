@@ -19,6 +19,7 @@ const RETRY_MS = 1000;
 async function blockOf(
   store: TournamentStore,
   gamemodeId: string,
+  now: number,
 ): Promise<{ id: string; name: string; players: string[]; byCouncil: string[] } | null> {
   const record = await store.findActiveByGamemode(gamemodeId);
   if (!record) return null;
@@ -36,7 +37,7 @@ async function blockOf(
   const state = replay(loaded.record.config, loaded.events);
   // The layout is in the log from the start on, also when the bot died before the phase said so.
   if (!state.layout) return null;
-  return { id: record.id, name: record.name, ...keptOutOf(state, meta) };
+  return { id: record.id, name: record.name, ...keptOutOf(state, meta, now) };
 }
 
 /**
@@ -56,7 +57,7 @@ export async function restoreQueueBlocks(
   for (const gamemodeId of gamemodeIds) {
     for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
       try {
-        const block = await blockOf(store, gamemodeId);
+        const block = await blockOf(store, gamemodeId, Date.now());
         if (block) {
           const about = { tournamentId: block.id, tournamentName: block.name };
           const { byCouncil } = block;
