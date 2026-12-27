@@ -129,6 +129,30 @@ it('the standby player who has left the server is put in: the team misses the re
   expect(encounter(m).forfeit).not.toBeNull();
 });
 
+it('who is left of a team that is out becomes a standby in one step, plays for another team, and Undo takes it back', async () => {
+  await run(8);
+  const [m, n] = liveMatches(world);
+  const [stays, leaves] = m.red;
+  const old = teamOf(stays).id;
+  await decide(world, judge, 'Players & teams', [old, 'withdraw']);
+  const before = comparable(stateOf(world));
+  expect(queueBlockOf(world, stays)).toBeNull();
+  await decide(world, judge, 'Players & teams', ['standby', `admit:${stays.id}`]);
+  expect(stateOf(world).standby).toEqual([stays.id]);
+  expect(queueBlockOf(world, stays)).not.toBeNull();
+  // One decision with one post.
+  await undo(world, deputy, postWith(world, 'standby'));
+  expect(comparable(stateOf(world))).toEqual(before);
+  await undo(world, judge, postWith(world, 'undid `'));
+  expect(stateOf(world).standby).toEqual([stays.id]);
+  // Their old team comes back without them; they fill a place elsewhere.
+  await decide(world, judge, 'Players & teams', [old, 'reinstate']);
+  expect(stateOf(world).teams.find(({ id }) => id === old)!.players).toEqual([leaves.id]);
+  await drop(n.red[0]);
+  await decide(world, judge, 'Players & teams', [teamOf(n.red[1]).id, `fill:${stays.id}`]);
+  expect(teamOf(stays).players).toContain(n.red[1].id);
+});
+
 it('undo of a filled place while the game runs: the game stands, the place is open afterwards', async () => {
   await run(9);
   const [m] = liveMatches(world);

@@ -752,8 +752,8 @@ function signUpScreen(ctx: FlowContext, path: readonly string[]): Screen {
 /** Who has signed up and is not part of the tournament: removed before the start, not checked in, or out by now. */
 export function outsidersOf({ meta, state }: Pick<FlowContext, 'meta' | 'state'>): string[] {
   if (!standbyInUse(state) || state.teams.length === 0) return [];
-  // Also the players of a team that is out: they come back with their team, not as standby players.
-  const inside = new Set([...state.teams.flatMap((team) => team.players), ...state.standby]);
+  // The players who are left of a team that is out can play for another one; they leave theirs for that.
+  const inside = new Set([...state.teams.flatMap((team) => (team.withdrawn ? [] : team.players)), ...state.standby]);
   return Object.values(meta.enrolments)
     .filter(({ playerId }) => !inside.has(playerId))
     .sort((a, b) => Number(b.status === 'removed') - Number(a.status === 'removed') || a.seq - b.seq)
@@ -935,15 +935,24 @@ function peopleScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const playerId = action.slice(colon + 1);
   if (!team && action.startsWith('admit:')) {
     if (!outsidersOf(ctx).includes(playerId)) return text(STALE);
+    const old = state.teams.find((candidate) => candidate.players.includes(playerId));
     return logProposal(ctx, {
       title: `Bring <@${playerId}> into the tournament as a standby player`,
-      lines: ['They wait at the end of the standby list, cannot join queues meanwhile, and get a DM.'],
+      lines: [
+        'They wait at the end of the standby list, cannot join queues meanwhile, and get a DM.',
+        ...(old
+          ? [`They leave **${teamLabel(state, old.id)}**, which is out: should it come back, it is without them.`]
+          : []),
+      ],
       undo:
         'Undo takes them out again. Should they have a place in a team by then, it is open again and you decide who ' +
         'gets it; who was replaced does not come back.',
       fingerprint: `people:${print}`,
       lead: ['standbyAdded'],
-      run: run((batch, as, reason) => batch.run((s) => admitToStandby(s, { playerId, reason }, as))),
+      run: run((batch, as, reason) => {
+        const left = old ? batch.run((s) => withdrawPlayer(s, { playerId, reason }, as)) : null;
+        return left && !left.ok ? left : batch.run((s) => admitToStandby(s, { playerId, reason }, as));
+      }),
     });
   }
   if (team && action.startsWith('back:')) {
