@@ -113,7 +113,9 @@ export function renderPollConsole(poll: Poll, mode: string, now: number): Status
           : 'Over.',
     )
     .setColor(open ? 0x00ae86 : 0x95a5a6);
-  if (!open) return { embeds: [embed], components: [] };
+  // Here too, not only under the post that says so: that one may have been refused, or deleted.
+  const closed = poll.state === 'open' ? poll.actions.find((action) => !action.undoneBy) : undefined;
+  if (!open) return { embeds: [embed], components: closed ? [undoRow(poll.id, 'pu', closed.id)] : [] };
   return {
     embeds: [embed],
     components: [

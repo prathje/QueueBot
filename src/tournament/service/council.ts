@@ -87,6 +87,12 @@ export type Panel = string | { content: string; components: Row[] };
 
 export const NOT_COUNCIL = 'You are not in the council (any more).';
 
+/** Who clicked. discord.js keeps the member current, so what they may do can be asked again later. */
+export const memberOf = (guild: Guild, interaction: CouncilInteraction): GuildMember | null =>
+  interaction.member && 'displayName' in interaction.member
+    ? interaction.member
+    : (guild.members.cache.get(interaction.user.id) ?? null);
+
 /** Nothing was changed; the message says why. */
 export class RefusedError extends Error {}
 
@@ -289,10 +295,7 @@ export class CouncilDesk {
     if (flow.state === 'busy') return 'This is being carried out already.';
     if (flow.state === 'done') return 'This was carried out already.';
     flow.touchedAt = this.host.now();
-    flow.member =
-      interaction.member && 'displayName' in interaction.member
-        ? interaction.member
-        : (this.host.guild.members.cache.get(interaction.user.id) ?? null);
+    flow.member = memberOf(this.host.guild, interaction);
     const { screen } = flow;
 
     if (step === 'pick' && interaction.isStringSelectMenu() && screen?.kind === 'menu') {

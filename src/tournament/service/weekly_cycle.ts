@@ -14,6 +14,7 @@ import { alertAdmins } from '../../services/admin_alerts';
 import type { GamemodeConfig } from '../../types';
 import type { TournamentStore } from '../storage';
 import type { TournamentRecord } from '../storage/types';
+import { NOT_COUNCIL } from './council';
 import { CycleData, emptyCycle, parseCycle, Poll, PollAction, pollIsDone, withPoll } from './cycle_data';
 import type { ServiceMeta } from './meta';
 import type { StatusPayload } from './render';
@@ -62,6 +63,8 @@ export interface CycleHost {
   teamSize(): number;
   weeklyChannel(): TextChannel | null;
   councilChannel(): TextChannel | null;
+  /** Whether whoever clicked is in the council at this moment. */
+  mayDecide(interaction: ButtonContext['interaction']): boolean;
   locked<T>(work: () => Promise<T>): Promise<T>;
   detached<T>(start: () => T): T;
   lookUpMember(playerId: string): Promise<GuildMember | 'gone' | 'unknown'>;
@@ -507,9 +510,8 @@ export class WeeklyCycle {
   async handleClose(context: ButtonContext): Promise<ButtonReply> {
     const { interaction, tournamentId: pollId } = context;
     const by = interaction.user.id;
-    const now = this.host.now();
-    const decidesAt = now + EARLY_CLOSE_DELAY_MS;
-    return this.council(pollId, (poll) => {
+    return this.council(interaction, pollId, (poll, now) => {
+      const decidesAt = now + EARLY_CLOSE_DELAY_MS;
       if (now >= poll.closesAt) return 'The poll is closed already.';
       const action: PollAction = {
         id: `p${poll.actions.length + 1}`,
@@ -532,8 +534,7 @@ export class WeeklyCycle {
   async handleUndo(context: ButtonContext): Promise<ButtonReply> {
     const { interaction, tournamentId: pollId, arg } = context;
     const by = interaction.user.id;
-    const now = this.host.now();
-    return this.council(pollId, (poll) => {
+    return this.council(interaction, pollId, (poll, now) => {
       const action = poll.actions.find((candidate) => candidate.id === arg);
       if (!action) return 'There is nothing to undo here.';
       if (action.undoneBy) return 'That was undone already.';
@@ -553,15 +554,21 @@ export class WeeklyCycle {
     });
   }
 
+  /** Carries a decision about the poll out. Time and membership are those of the moment it is made, under the lock. */
   private async council(
+    interaction: ButtonContext['interaction'],
     pollId: string,
-    change: (poll: Poll) => string | { poll: Poll; post: string; undo?: string; answer: string },
+    change: (poll: Poll, now: number) => string | { poll: Poll; post: string; undo?: string; answer: string },
   ): Promise<string> {
     const found: { outcome: ReturnType<typeof change> } = { outcome: POLL_TEXT.over };
     await this.host.locked(async () => {
       await this.mutate((data) => {
         found.outcome = POLL_TEXT.over;
         const { poll } = data;
+        if (!this.host.mayDecide(interaction)) {
+          found.outcome = NOT_COUNCIL;
+          return null;
+        }
         if (poll?.id !== pollId) return null;
         if (poll.state !== 'open') {
           found.outcome =
@@ -571,7 +578,7 @@ export class WeeklyCycle {
               : POLL_TEXT.over;
           return null;
         }
-        found.outcome = change(poll);
+        found.outcome = change(poll, this.host.now());
         return typeof found.outcome === 'string' ? null : { ...data, poll: found.outcome.poll };
       });
     });
