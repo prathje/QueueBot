@@ -103,6 +103,7 @@ import { beforeStart, MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './star
 import { allTeams, membersOf, teamById } from './teams';
 import { discordTime, discordTimeWithRelative, parseLocalDateTime, START_FORMAT } from './time';
 import { takeBack } from './undo';
+import { settingsOf } from './render';
 
 const MINUTE = 60_000;
 /** Discord: at most this many options in a menu; two are kept for turning the page. */
@@ -526,6 +527,8 @@ function votesScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const [key] = path;
   const open = beforeStart(meta, ctx.now);
   const election = electionOf(meta);
+  // Switched off: who stands already is only shown again when it is switched on again.
+  const held = runSettingsOf(settingsOf(ctx.record)).councilElection;
   const counted = election.result !== undefined || meta.phase === 'cancelled' || meta.phase === 'completed';
   const seats = seatsOf(ctx.cycle);
   if (key === undefined) {
@@ -546,10 +549,12 @@ function votesScreen(ctx: FlowContext, path: readonly string[]): Screen {
     return menu(
       counted
         ? '**Council seats** — pick a player to take away the seat they were elected into, or to give it back.'
-        : '**Maps & election** — pick a map to take it out of the vote, or a player to take them out of the election.',
+        : held
+          ? '**Maps & election** — pick a map to take it out of the vote, or a player to take them out of the election.'
+          : '**Maps** — pick a map to take it out of the vote. There is no council election (setting).',
       [
-        ...(open && !election.closed ? [{ value: 'close', label: 'Close the election now' }] : []),
-        ...(counted ? [] : standings(meta)).map(({ playerId, votes }) => ({
+        ...(open && held && !election.closed ? [{ value: 'close', label: 'Close the election now' }] : []),
+        ...(counted || !held ? [] : standings(meta)).map(({ playerId, votes }) => ({
           value: `out:${playerId}`,
           label: nameOf(ctx, playerId),
           description: `candidate, votes: ${votes}`,
@@ -562,7 +567,12 @@ function votesScreen(ctx: FlowContext, path: readonly string[]): Screen {
         ...holdersOf(ctx.cycle).map((playerId) => ({
           value: `seat:${playerId}`,
           label: `${own ? '' : 'Seat: '}${nameOf(ctx, playerId)}`,
-          description: own ? 'elected, has a seat in the council' : 'has a seat in the council since the last election',
+          description:
+            seats?.given[playerId]?.state === 'taken'
+              ? 'elected, but an administrator took the access away'
+              : own
+                ? 'elected, has a seat in the council'
+                : 'has a seat in the council since the last election',
         })),
         ...out.map(({ id, playerId }) => ({
           value: `back:${id}`,
@@ -570,7 +580,7 @@ function votesScreen(ctx: FlowContext, path: readonly string[]): Screen {
           description: 'taken out by the council',
         })),
       ],
-      counted ? 'Pick a player' : 'Pick a map or a player',
+      counted ? 'Pick a player' : held ? 'Pick a map or a player' : 'Pick a map',
     );
   }
   if (key.startsWith('back:')) return undoScreen(ctx, key.slice(5));

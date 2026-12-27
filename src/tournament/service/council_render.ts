@@ -16,6 +16,8 @@ import type { CouncilAction, ServiceMeta } from './meta';
 import { buttonId } from './ids';
 import { placeOf } from './running';
 import { discordTime, discordTimeWithRelative } from './time';
+import { settingsOf } from './render';
+import { runSettingsOf } from './running';
 
 const mention = (id: string): string =>
   /^\d+$/.test(id) ? `<@${id}>` : id === 'system' ? 'the bot' : inlineName(id, 40);
@@ -547,6 +549,11 @@ export function renderConsole(
   const row = (...buttons: ButtonBuilder[]): ActionRowBuilder<ButtonBuilder> =>
     new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons);
   const seats = hasSeats ? [button('c_votes', 'Council seats')] : [];
+  const votes = runSettingsOf(settingsOf(record)).councilElection
+    ? 'Maps & election'
+    : started
+      ? 'Council seats'
+      : 'Maps';
   if (meta.phase === 'cancelled') return { embeds: [embed], components: [row(...seats, button('c_log', 'Log'))] };
   if (over) {
     return {
@@ -568,7 +575,7 @@ export function renderConsole(
         ...(started ? [button('c_games', 'Matches & results', ButtonStyle.Primary)] : []),
         button('c_people', 'Players & teams', ButtonStyle.Primary),
         button('c_settings', 'Settings', ButtonStyle.Primary),
-        ...(started && !hasSeats ? [] : [button('c_votes', 'Maps & election')]),
+        ...(started && !hasSeats ? [] : [button('c_votes', votes)]),
       ),
       row(
         ...(started ? [paused ? button('c_resume', 'Resume', ButtonStyle.Success) : button('c_pause', 'Pause')] : []),
