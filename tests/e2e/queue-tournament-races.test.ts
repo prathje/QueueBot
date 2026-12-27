@@ -1,4 +1,4 @@
-/** A tournament takes a player at the moment a queue has chosen them: no match with them, and the others go on waiting. */
+/** A tournament or another match takes a player at the moment a queue has chosen them: the others go on waiting. */
 import { DEFAULT_GAMEMODE_CONFIGS } from '../../src/bot';
 import { GamemodeConfig } from '../../src/types';
 import { ScriptedPlayer, World } from '../emulator';
@@ -89,4 +89,31 @@ it('who gets the places back in another queue completes it: that queue makes its
     waiting: [],
     matches: 1,
   });
+});
+
+it('taken by another match while the players are being marked: they stay in that one, the others keep their places', async () => {
+  const [a, b, c, d, e] = await start('a', 'b', 'c', 'd', 'e');
+  for (const p of [a, b, c]) await p.clickIn(queue(2), 'Join Queue');
+  const players = playersOf();
+  const real = players.onPlayersFoundMatch.bind(players);
+  players.onPlayersFoundMatch = async (ids: string[], id: string) => {
+    players.onPlayersFoundMatch = real;
+    await real([b.id], 'another');
+    await real(ids, id);
+  };
+  await d.clickIn(queue(2), 'Join Queue');
+  await world.advance(5000);
+  expect(live()).toEqual([]);
+  expect([a, b, c, d].map((p) => world.playerDoc(p)?.currentMatch ?? null)).toEqual([null, 'another', null, null]);
+  expect([a, b, c, d].map((p) => world.playerDoc(p)?.currentQueues)).toEqual([
+    ['gctf_2v2'],
+    [],
+    ['gctf_2v2'],
+    ['gctf_2v2'],
+  ]);
+  expect(world.logs.error.join()).toContain('MATCH DROPPED in queue gctf_2v2');
+  await e.clickIn(queue(2), 'Join Queue');
+  await world.advance(5000);
+  expect(live()).toHaveLength(1);
+  expect([...live()[0].players].sort()).toEqual([a, c, d, e].map((p) => p.id).sort());
 });

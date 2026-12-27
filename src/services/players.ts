@@ -22,6 +22,18 @@ function penaltyState(stored: StoredPenaltyState): Required<StoredPenaltyState> 
   };
 }
 
+/** A match cannot have a player who is in another one already, see onPlayersFoundMatch. */
+export class PlayerTakenError extends Error {
+  constructor(
+    readonly playerId: string,
+    readonly takenBy: string,
+    matchId: string,
+  ) {
+    super(`player ${playerId} is in match ${takenBy} already and cannot be in match ${matchId} as well`);
+    this.name = 'PlayerTakenError';
+  }
+}
+
 /** Why a player cannot join a queue while a tournament runs: which tournament it is. */
 export interface TournamentQueueBlock {
   tournamentId: string;
@@ -282,24 +294,36 @@ export class PlayerService {
     });
   }
 
+  /**
+   * Takes the players out of all their queues and marks them as being in the match. Rejects with a PlayerTakenError when
+   * one of them is in another match: that mark stays as it is. Whoever is marked by then is for the caller to release
+   * (clearPlayerMatch), as after a write that failed.
+   */
   async onPlayersFoundMatch(discordIds: string[], matchId: string): Promise<void> {
     // Collect all affected queues to notify after updates
     const affectedQueues = new Set<string>();
+    let taken: PlayerTakenError | null = null;
 
     for (const discordId of discordIds) {
       const player = await this.getPlayer(discordId);
       if (player) {
         await this.changePlayer(player, (cached) => {
+          if (cached.currentMatch && cached.currentMatch !== matchId) {
+            taken = new PlayerTakenError(discordId, cached.currentMatch, matchId);
+            return false;
+          }
           cached.currentQueues.forEach((queueId) => affectedQueues.add(queueId));
           cached.currentQueues = [];
           cached.currentMatch = matchId;
           return true;
         });
+        if (taken) break;
       }
     }
 
     // Notify affected queues to update their displays
     await this.notifyQueuesUpdate(Array.from(affectedQueues));
+    if (taken) throw taken;
   }
 
   async setPlayerMatch(discordId: string, matchId: string | null): Promise<void> {

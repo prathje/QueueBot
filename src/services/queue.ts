@@ -13,7 +13,7 @@ import {
   MessageFlags,
 } from 'discord.js';
 import { IQueue, IMatch, IMatchResult } from '../types';
-import { PlayerService, tournamentBlockJoinRefusal } from './players';
+import { PlayerService, PlayerTakenError, tournamentBlockJoinRefusal } from './players';
 import { ALGORITHM_NAMES, MatchmakingService, MatchmakingAlgorithm } from './matchmaking';
 import { MatchHandler, MatchEndEvent, MatchMapSelectionOptions } from './match_handler';
 import { MapSelectionConfig, MapSelectionMode, resolveMapSelectionConfig } from './map_selection';
@@ -948,7 +948,15 @@ export class Queue {
       const allPlaces = await this.queuePlacesOf(match.players);
 
       // The players leave all their queues (which get notified) and are marked as being in this match.
-      await this.playerService.onPlayersFoundMatch(match.players, match.id);
+      try {
+        await this.playerService.onPlayersFoundMatch(match.players, match.id);
+      } catch (error) {
+        if (!(error instanceof PlayerTakenError)) throw error;
+        // Another match was faster: that one stands, and the others wait on.
+        console.error(`MATCH DROPPED in queue ${this.config.id}: ${error.message}`);
+        await this.putBackInQueues(match, allPlaces);
+        return 'again';
+      }
       // Marking takes a while too: a tournament that starts right now wins, and the others wait on.
       if (match.players.some((id) => this.playerService.getTournamentBlock(id) !== null)) {
         console.log(`Match ${match.id} dropped: a tournament started with one of its players`);
@@ -1030,7 +1038,7 @@ export class Queue {
 
   /**
    * Undoes the marking of a match that is dropped before it was set up: its players are free again, and who does not
-   * play a tournament gets their places in the queues back. Never throws.
+   * play a tournament or another match gets their places in the queues back. Never throws.
    */
   private async putBackInQueues(match: IMatch, places: Map<string, Map<string, number>>): Promise<void> {
     this.placesBeforeMatch.delete(match.id);
@@ -1041,7 +1049,7 @@ export class Queue {
         console.error(`Error releasing player ${playerId} from the dropped match ${match.id}:`, error);
         this.playerService.forgetPlayerMatch(playerId, match.id);
       }
-      if (this.playerService.getTournamentBlock(playerId) !== null) continue;
+      if (this.isTakenElsewhere(playerId)) continue;
       for (const [queueId, place] of places.get(playerId) ?? []) {
         try {
           await this.playerService.addPlayerToQueue(playerId, queueId, place);

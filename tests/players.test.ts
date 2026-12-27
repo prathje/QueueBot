@@ -428,6 +428,26 @@ describe('PlayerService', () => {
       expect(inDatabase('p3')).toMatchObject({ currentQueues: ['q1'], currentMatch: null });
     });
 
+    it('refuses a player who is in another match: that mark stays, and nobody after them is touched', async () => {
+      seedDatabase('p1', { currentQueues: ['q1'] });
+      seedDatabase('p2', { currentMatch: 'other' });
+      seedDatabase('p3', { currentQueues: ['q1'] });
+
+      await expect(service.onPlayersFoundMatch(['p1', 'p2', 'p3'], 'm1')).rejects.toMatchObject({
+        name: 'PlayerTakenError',
+        playerId: 'p2',
+        takenBy: 'other',
+      });
+
+      expect(inDatabase('p2')).toMatchObject({ currentMatch: 'other' });
+      expect(inDatabase('p3')).toMatchObject({ currentQueues: ['q1'], currentMatch: null });
+      // The caller releases who was marked; the same match again is no conflict.
+      await service.onPlayersFoundMatch(['p1'], 'm1');
+      expect(await service.clearPlayerMatch('p1', 'm1')).toBe(true);
+      expect(await service.clearPlayerMatch('p2', 'm1')).toBe(false);
+      expect(service.isPlayerInMatch('p2')).toBe(true);
+    });
+
     it('skips ids it does not know and still handles the rest', async () => {
       seedDatabase('p1', { currentQueues: ['q1'] });
 
