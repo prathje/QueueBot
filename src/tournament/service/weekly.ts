@@ -37,6 +37,8 @@ export interface WeeklySettings {
   minTeams: number;
   /** Rated queue matches a player needs for their vote to count; 0: none. */
   minMatches: number;
+  /** So long the decision waits for that count when it fails. */
+  countPatienceMs: number;
   autoEnrolVoters: boolean;
   checkinMinutes: number;
   nameTemplate: string;
@@ -58,6 +60,7 @@ export function weeklySetupOf(gamemode: GamemodeConfig): WeeklySetup {
     lockDelayMs: (config.lockDelayMinutes ?? 0) * 60_000,
     minTeams: config.minTeams ?? 4,
     minMatches: config.minRatedMatchesToVote ?? 0,
+    countPatienceMs: (config.matchCountPatienceMinutes ?? 60) * 60_000,
     autoEnrolVoters: config.autoEnrolVoters ?? gamemode.tournament?.settings?.base?.autoEnrollVoters ?? true,
     checkinMinutes: config.checkInMinutes ?? gamemode.tournament?.checkinMinutes ?? DEFAULT_CHECKIN_MINUTES,
     nameTemplate: config.nameTemplate ?? DEFAULT_WEEKLY_NAME,
@@ -77,6 +80,9 @@ export function weeklySetupOf(gamemode: GamemodeConfig): WeeklySetup {
   if (!whole(settings.lockDelayMs / 60_000, 0, 24 * 60)) issues.push('lockDelayMinutes must be from 0 to 1440');
   if (!whole(settings.minTeams, 2, 64)) issues.push('minTeams must be from 2 to 64');
   if (!whole(settings.minMatches, 0, 1000)) issues.push('minRatedMatchesToVote must be from 0 to 1000');
+  if (!whole(settings.countPatienceMs / 60_000, 0, 24 * 60)) {
+    issues.push('matchCountPatienceMinutes must be from 0 to 1440');
+  }
   if (!whole(settings.checkinMinutes, 1, MAX_CHECKIN_MINUTES)) issues.push('checkInMinutes is out of range');
   if (!settings.nameTemplate.includes('{number}')) issues.push('nameTemplate has to contain {number}');
   if (weeklyName(settings.nameTemplate, 'x'.repeat(20), 9999).length > MAX_NAME_LENGTH) {

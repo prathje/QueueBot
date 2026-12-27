@@ -288,6 +288,11 @@ export interface WeeklyConfig {
    * do not). Against accounts that are only there to vote. Defaults to 0: every vote counts.
    */
   minRatedMatchesToVote?: number;
+  /**
+   * When the matches of a voter cannot be counted (the database fails), the decision waits this many minutes and is then
+   * made with every vote; the administrators are told. 0 to 1440, defaults to 60.
+   */
+  matchCountPatienceMinutes?: number;
   /** Whether the voters of the winning time are enrolled right away. Defaults to true. */
   autoEnrolVoters?: boolean;
   /** How long before the start check-in opens. Defaults to `tournament.checkinMinutes`, else 30. */

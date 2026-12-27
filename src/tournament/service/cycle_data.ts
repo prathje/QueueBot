@@ -52,6 +52,8 @@ export interface Poll extends Ballots {
   minTeams: number;
   /** Rated queue matches a player needs for their vote to count. Absent: none. */
   minMatches?: number;
+  /** Since when they cannot be counted; about this decision only if it is not from before `decidesAt`. */
+  countFailedAt?: number;
   messageId: string | null;
   consoleId: string | null;
   actions: PollAction[];

@@ -25,7 +25,7 @@ import type { StatusPayload } from './render';
 import type { ButtonContext } from './service';
 import { isGone, StatusMessage } from './status_message';
 import { discordTime, discordTimeWithRelative } from './time';
-import { forEachBounded } from './timeout';
+import { forEachBounded, withTimeout } from './timeout';
 import { countVoters, decidePoll, pollTimes, vote, weeklySetupOf, WeeklySettings } from './weekly';
 import {
   playersNeeded,
@@ -47,6 +47,8 @@ const MAX_WRITE_ATTEMPTS = 6;
 const MAX_ATTEMPTS = 5;
 const LOOKUPS = 8;
 const LOOKUP_MS = 15 * 1000;
+/** Counting the matches of all voters may take this long. The service's lock is held meanwhile. */
+const COUNT_MS = 60 * 1000;
 const DECIDED =
   'The time is decided and the tournament exists. To take that back, cancel the tournament on its console: a new poll ' +
   'opens then.';
@@ -99,6 +101,7 @@ export class WeeklyCycle {
   private newerReported = false;
   /** While the weekly is off: whether a poll from before was looked for. */
   private offChecked = false;
+  private readonly rendered = new Map<string, { print: string; payload: StatusPayload }>();
   /** Posted, but the id is not stored yet: not posted again. */
   private readonly unsaved = new Map<string, string>();
 
@@ -311,16 +314,8 @@ export class WeeklyCycle {
         if ((await host.lookUpMember(playerId)) === 'gone') left.add(playerId);
       },
     );
-    // When it cannot be looked up nothing is decided: the next tick asks again.
-    const { minMatches = 0 } = poll;
-    const tooNew = new Set<string>();
-    if (minMatches > 0) {
-      for (const playerId of Object.keys(poll.votes)) {
-        if (!left.has(playerId) && (await host.ratedQueueMatches(playerId, minMatches)) < minMatches) {
-          tooNew.add(playerId);
-        }
-      }
-    }
+    const tooNew = await this.tooNewVoters(poll, settings, left);
+    if (tooNew === 'wait') return this.data.poll?.id === poll.id ? this.data.poll : poll;
     const result = decidePoll(poll, poll.slots, {
       needed: playersNeeded(poll),
       earliest,
@@ -359,6 +354,55 @@ export class WeeklyCycle {
       outcome: { best: result.best, late: result.late },
       told: { players: true },
     }));
+  }
+
+  /**
+   * Whose votes do not count because they played too few matches, see `minMatches`. While that cannot be looked up
+   * nothing is decided ('wait'): the next tick asks again. Not for ever, a week without a tournament would be worse than
+   * one new account that votes: after `countPatienceMs` every vote counts, and the administrators are told.
+   */
+  private async tooNewVoters(
+    poll: Poll,
+    settings: WeeklySettings,
+    left: ReadonlySet<string>,
+  ): Promise<Set<string> | 'wait'> {
+    const { host } = this;
+    const { minMatches = 0 } = poll;
+    const tooNew = new Set<string>();
+    if (minMatches === 0) return tooNew;
+    const voters = Object.keys(poll.votes).filter((playerId) => !left.has(playerId));
+    try {
+      await withTimeout(
+        (async () => {
+          for (const playerId of voters) {
+            if ((await host.ratedQueueMatches(playerId, minMatches)) < minMatches) tooNew.add(playerId);
+          }
+        })(),
+        COUNT_MS,
+        'counting the matches of the voters',
+      );
+      return tooNew;
+    } catch (error) {
+      const now = host.now();
+      const known = poll.countFailedAt !== undefined && poll.countFailedAt >= poll.decidesAt;
+      const since = known ? (poll.countFailedAt as number) : now;
+      const until = since + settings.countPatienceMs;
+      const what = `The matches of the voters in the weekly poll of ${host.gamemode.id} cannot be counted`;
+      console.error(`${what}:`, error);
+      if (now >= until) {
+        alertAdmins(
+          `WEEKLY DECIDED WITH EVERY VOTE: ${what}, so minRatedMatchesToVote was left aside this time`,
+          error,
+        );
+        return new Set();
+      }
+      if (!known) {
+        await this.mutatePoll(poll.id, (current) => ({ ...current, countFailedAt: now }));
+        const minutes = Math.round(settings.countPatienceMs / 60_000);
+        alertAdmins(`WEEKLY POLL WAITS: ${what}. It is tried again; in ${minutes} minutes every vote counts`, error);
+      }
+      return 'wait';
+    }
   }
 
   /** What follows a poll that is over; every part once, and repeated by the tick until it worked. */
@@ -448,12 +492,10 @@ export class WeeklyCycle {
   /** Makes sure the messages of the open poll exist and show it. */
   private async show(poll: Poll): Promise<void> {
     const { host } = this;
-    const now = host.now();
     const ensure = async (
       key: 'messageId' | 'consoleId',
       message: StatusMessage,
       channel: TextChannel | null,
-      payload: StatusPayload,
     ): Promise<void> => {
       const id = this.unsaved.get(`${poll.id}:${key}`) ?? poll[key];
       const found = await this.attach(message, id, channel);
@@ -463,6 +505,7 @@ export class WeeklyCycle {
         const prefix = buttonId(poll.id, '');
         const isIt = (post: Message): boolean =>
           post.embeds.length > 0 && customIdsOf(post).some((customId) => customId.startsWith(prefix));
+        const payload = this.payloadOf(key, poll);
         const earlier = await host.own.find(channel, isIt, poll.openedAt);
         const posted = earlier ?? (await channel.send({ ...payload, allowedMentions: { parse: [] } }));
         message.attach(posted, earlier ? null : payload);
@@ -475,8 +518,8 @@ export class WeeklyCycle {
         this.unsaved.delete(`${poll.id}:${key}`);
       }
     };
-    await ensure('messageId', this.message, host.weeklyChannel(), renderPoll(poll, host.mode, now));
-    await ensure('consoleId', this.console, host.councilChannel(), renderPollConsole(poll, host.mode, now));
+    await ensure('messageId', this.message, host.weeklyChannel());
+    await ensure('consoleId', this.console, host.councilChannel());
     this.render();
   }
 
@@ -486,13 +529,23 @@ export class WeeklyCycle {
     if (poll?.state !== 'open') return;
     const { host } = this;
     host.detached(() => {
-      const now = host.now();
       const view = (payload: StatusPayload) => ({ payload: () => payload, images: null });
-      if (this.message.messageId === poll.messageId) this.message.update(view(renderPoll(poll, host.mode, now)));
-      if (this.console.messageId === poll.consoleId) {
-        this.console.update(view(renderPollConsole(poll, host.mode, now)));
-      }
+      if (this.message.messageId === poll.messageId) this.message.update(view(this.payloadOf('messageId', poll)));
+      if (this.console.messageId === poll.consoleId) this.console.update(view(this.payloadOf('consoleId', poll)));
     });
+  }
+
+  /** The poll or its console. It is asked for with every tick and hardly ever changes, so the last one is kept. */
+  private payloadOf(key: 'messageId' | 'consoleId', poll: Poll): StatusPayload {
+    const now = this.host.now();
+    const { mode } = this.host;
+    // What the clock changes: whether the poll is open, and (by the hour is often enough) how a date is written.
+    const print = JSON.stringify([poll, mode, now < poll.closesAt, Math.floor(now / 3_600_000)]);
+    const last = this.rendered.get(key);
+    if (last?.print === print) return last.payload;
+    const payload = (key === 'messageId' ? renderPoll : renderPollConsole)(poll, mode, now);
+    this.rendered.set(key, { print, payload });
+    return payload;
   }
 
   // --- the players -------------------------------------------------------------------------------------------------
