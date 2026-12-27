@@ -21,6 +21,20 @@ function penaltyState(stored: StoredPenaltyState): Required<StoredPenaltyState> 
   };
 }
 
+/** Why a player cannot join a queue while a tournament runs: which tournament it is. */
+export interface TournamentQueueBlock {
+  tournamentId: string;
+  tournamentName: string;
+}
+
+/** What a player who takes part in a running tournament is told when they click Join. */
+export function tournamentBlockJoinRefusal(block: TournamentQueueBlock): string {
+  return (
+    `You are playing in the tournament **${block.tournamentName}**, so you cannot join a queue until it is over ` +
+    'for you (it ends, or you withdraw from it).'
+  );
+}
+
 export class PlayerService {
   private static instance: PlayerService;
   private players: Map<string, IPlayer> = new Map();
@@ -33,6 +47,8 @@ export class PlayerService {
    */
   private queuePlaces: Map<string, Map<string, number>> = new Map();
   private nextQueuePlace = 1;
+  /** Who is kept out of the queues by a running tournament, see setTournamentBlock. In memory only. */
+  private tournamentBlocks: Map<string, TournamentQueueBlock> = new Map();
 
   private constructor() {}
 
@@ -189,14 +205,25 @@ export class PlayerService {
     if (!player) {
       throw new Error('Player not found');
     }
+    // The last line of defence: whatever path leads here, nobody who plays a tournament waits in a queue.
+    if (this.tournamentBlocks.has(discordId)) {
+      throw new Error(`Player ${discordId} plays a tournament and cannot join a queue`);
+    }
 
+    let blocked = false;
     await this.changePlayer(player, (cached) => {
+      // Again, now that it is this change's turn: the block may have come while the join was waiting.
+      if (this.tournamentBlocks.has(discordId)) {
+        blocked = true;
+        return false;
+      }
       if (cached.currentQueues.includes(queueId)) return false;
       cached.currentQueues.push(queueId);
       // Taken here, as part of the change: the place follows the order in which the joins are applied.
       this.setQueuePlace(queueId, discordId, place ?? this.nextQueuePlace++);
       return true;
     });
+    if (blocked) throw new Error(`Player ${discordId} plays a tournament and cannot join a queue`);
   }
 
   /** The place of a player who is waiting in a queue (smaller: joined earlier), null if they are not in it. */
@@ -296,6 +323,61 @@ export class PlayerService {
 
     player.currentMatch = null;
     return true;
+  }
+
+  // --- tournaments ---------------------------------------------------------------------------------------------------
+  // A player who takes part in a running tournament cannot be in a queue: from the start of the tournament until
+  // it is over for them (it ends, they withdraw, they are removed). This is not a penalty and not stored on the
+  // player: the tournament layer holds who takes part (in its own store) and sets the blocks again after a restart.
+
+  /**
+   * Keeps these players out of all queues because they take part in a tournament, and takes them out of the queues
+   * they are waiting in (the queues are notified). A player in a match stays in it. Never throws for a player the
+   * service does not know yet: the block is by id.
+   */
+  async setTournamentBlock(discordIds: readonly string[], block: TournamentQueueBlock): Promise<void> {
+    const affectedQueues = new Set<string>();
+    for (const discordId of discordIds) {
+      this.tournamentBlocks.set(discordId, block);
+      try {
+        const player = await this.getPlayer(discordId);
+        if (!player || player.currentQueues.length === 0) continue;
+        await this.changePlayer(player, (cached) => {
+          if (cached.currentQueues.length === 0) return false;
+          cached.currentQueues.forEach((queueId) => affectedQueues.add(queueId));
+          cached.currentQueues = [];
+          return true;
+        });
+      } catch (error) {
+        // The block is in place; the player is refused by every join. Only their queue entry could not be removed.
+        console.error(`Error taking player ${discordId} out of the queues for a tournament:`, error);
+      }
+    }
+    await this.notifyQueuesUpdate(Array.from(affectedQueues));
+  }
+
+  /** Lifts the tournament block of these players, if it is the one of this tournament. */
+  clearTournamentBlock(discordIds: readonly string[], tournamentId: string): void {
+    for (const discordId of discordIds) {
+      if (this.tournamentBlocks.get(discordId)?.tournamentId === tournamentId) this.tournamentBlocks.delete(discordId);
+    }
+  }
+
+  /** Lifts every block of this tournament (it is over). */
+  clearTournamentBlocksOf(tournamentId: string): void {
+    for (const [discordId, block] of this.tournamentBlocks) {
+      if (block.tournamentId === tournamentId) this.tournamentBlocks.delete(discordId);
+    }
+  }
+
+  /** The tournament that keeps this player out of the queues right now, or null. */
+  getTournamentBlock(discordId: string): TournamentQueueBlock | null {
+    return this.tournamentBlocks.get(discordId) ?? null;
+  }
+
+  /** The players a tournament keeps out of the queues. */
+  getTournamentBlockedPlayers(tournamentId: string): string[] {
+    return [...this.tournamentBlocks].filter(([, block]) => block.tournamentId === tournamentId).map(([id]) => id);
   }
 
   /**
@@ -448,6 +530,8 @@ export class PlayerService {
       // Clear in-memory cache first
       this.players.clear();
       this.queuePlaces.clear();
+      // The tournament layer sets its blocks again from its store when it comes up.
+      this.tournamentBlocks.clear();
 
       // Clear all player queues and matches in database. The queue penalties (a running block, the count of missed
       // ready-ups) are deliberately left alone: restarting the bot must not be a way out of a ban.

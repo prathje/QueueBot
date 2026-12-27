@@ -13,7 +13,7 @@ import {
   MessageFlags,
 } from 'discord.js';
 import { IQueue, IMatch, IMatchResult } from '../types';
-import { PlayerService } from './players';
+import { PlayerService, tournamentBlockJoinRefusal } from './players';
 import { MatchmakingService, MatchmakingAlgorithm } from './matchmaking';
 import { MatchHandler, MatchEndEvent, MatchMapSelectionOptions } from './match_handler';
 import { MapSelectionConfig, MapSelectionMode, resolveMapSelectionConfig } from './map_selection';
@@ -360,6 +360,14 @@ export class Queue {
         return;
       }
 
+      // Somebody who plays a tournament is not in a queue until the tournament is over for them.
+      const tournament = this.playerService.getTournamentBlock(user.id);
+      if (tournament) {
+        console.log(`Player ${user.username} (${user.id}) tried to join queue ${this.config.id} during a tournament`);
+        await interaction.editReply({ content: tournamentBlockJoinRefusal(tournament) });
+        return;
+      }
+
       // A penalty keeps the player out of every queue of every gamemode (the player was loaded above).
       const block = this.playerService.getQueueBlock(user.id);
       if (block) {
@@ -505,6 +513,12 @@ export class Queue {
       // Check if player is already in a match
       if (this.playerService.isPlayerInMatch(playerId)) {
         console.log(`Player ${playerId} tried to auto-join queue but is in match`);
+        return false;
+      }
+
+      // A player whose tournament started while their queue match was still running is not put back.
+      if (this.playerService.getTournamentBlock(playerId)) {
+        console.log(`Player ${playerId} was not auto-joined into queue ${this.config.id}: they play a tournament`);
         return false;
       }
 
@@ -662,7 +676,8 @@ export class Queue {
           }
           if (
             this.playerService.isPlayerInMatch(playerId) ||
-            this.playerService.isPlayerInQueue(playerId, this.config.id)
+            this.playerService.isPlayerInQueue(playerId, this.config.id) ||
+            this.playerService.getTournamentBlock(playerId)
           ) {
             continue;
           }

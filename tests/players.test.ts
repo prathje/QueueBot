@@ -2,9 +2,9 @@
  * Characterisation tests for PlayerService: the in-memory player cache in front of the Player collection.
  * The Player model is an in-memory fake; `PlayerModel.fake.docs` is "the database".
  */
-import { PlayerService } from '../src/services/players';
+import { PlayerService, tournamentBlockJoinRefusal } from '../src/services/players';
 import { Player } from '../src/models/Player';
-import { silenceConsole } from './helpers/discord_fakes';
+import { createDeferred, flushPromises, silenceConsole } from './helpers/discord_fakes';
 import { asFakeModel } from './helpers/model_fakes';
 
 jest.mock('../src/models/Player', () => ({ Player: require('./helpers/model_fakes').createFakeModel() }));
@@ -1003,6 +1003,148 @@ describe('PlayerService', () => {
 
       expect(penaltyInDatabase('p1')).toEqual(before);
       expect(service.getQueueBlock('p1', NOW)).toEqual({ until: new Date(NOW + MINUTE), reason: 'ready_miss' });
+    });
+  });
+
+  describe('tournament queue block', () => {
+    const CUP = { tournamentId: 'cup', tournamentName: 'Test Cup' };
+    const WEEKLY = { tournamentId: 'weekly', tournamentName: 'Weekly #3' };
+
+    it('takes the players out of all their queues, in memory and in the database, and tells each queue once', async () => {
+      seedDatabase('p1');
+      seedDatabase('p2');
+      seedDatabase('other');
+      await service.addPlayerToQueue('p1', 'q1');
+      await service.addPlayerToQueue('p1', 'q2');
+      await service.addPlayerToQueue('p2', 'q1');
+      await service.addPlayerToQueue('other', 'q1');
+      const waiting: string[][] = [];
+      const refreshQ1 = jest.fn(async () => void waiting.push(service.getPlayersInQueue('q1')));
+      const refreshQ2 = jest.fn(async () => undefined);
+      const refreshQ3 = jest.fn(async () => undefined);
+      service.registerQueueUpdateCallback('q1', refreshQ1);
+      service.registerQueueUpdateCallback('q2', refreshQ2);
+      service.registerQueueUpdateCallback('q3', refreshQ3);
+
+      await service.setTournamentBlock(['p1', 'p2'], CUP);
+
+      expect(inDatabase('p1')?.currentQueues).toEqual([]);
+      expect(inDatabase('p2')?.currentQueues).toEqual([]);
+      // Told once, after everybody has left; who does not play the tournament keeps waiting.
+      expect(waiting).toEqual([['other']]);
+      expect(refreshQ2).toHaveBeenCalledTimes(1);
+      expect(refreshQ3).not.toHaveBeenCalled();
+    });
+
+    it('leaves the match of a player alone', async () => {
+      seedDatabase('p1');
+      await service.setPlayerMatch('p1', 'm1');
+
+      await service.setTournamentBlock(['p1'], CUP);
+
+      expect(service.isPlayerInMatch('p1')).toBe(true);
+      expect(inDatabase('p1')?.currentMatch).toBe('m1');
+    });
+
+    it('refuses to put a blocked player into a queue, and lets them in again once it is lifted', async () => {
+      seedDatabase('p1');
+      await service.setTournamentBlock(['p1'], CUP);
+
+      await expect(service.addPlayerToQueue('p1', 'q1')).rejects.toThrow('plays a tournament');
+      expect(service.isPlayerInQueue('p1', 'q1')).toBe(false);
+      expect(inDatabase('p1')?.currentQueues).toEqual([]);
+
+      service.clearTournamentBlock(['p1'], 'cup');
+      await service.addPlayerToQueue('p1', 'q1');
+      expect(service.getPlayersInQueue('q1')).toEqual(['p1']);
+    });
+
+    // BUG: addPlayerToQueue looks at the block before it waits for the running changes of the player, and
+    // setTournamentBlock skips a player who is in no queue at that moment. A join that waits behind another change
+    // (here: leaving the last queue) is then applied after the block was set, and the player waits in a queue.
+    it('also keeps out a player whose join was still waiting for another change when the block came', async () => {
+      seedDatabase('p1');
+      await service.addPlayerToQueue('p1', 'q1');
+      const written = createDeferred();
+      PlayerModel.updateOne.mockImplementationOnce(() => written.promise);
+      const leaving = service.removePlayerFromQueue('p1', 'q1');
+      await flushPromises();
+      const joining = service.addPlayerToQueue('p1', 'q2').catch(() => undefined);
+      await flushPromises();
+
+      const blocking = service.setTournamentBlock(['p1'], CUP);
+      await flushPromises();
+      written.resolve();
+      await Promise.all([leaving, joining, blocking]);
+
+      expect(service.isPlayerInQueue('p1', 'q2')).toBe(false);
+    });
+
+    it('tells which tournament blocks a player, and null for everybody else', async () => {
+      await service.setTournamentBlock(['p1'], CUP);
+
+      expect(service.getTournamentBlock('p1')).toEqual(CUP);
+      expect(service.getTournamentBlock('p2')).toBeNull();
+    });
+
+    it('works by id for a player the service does not know, without creating one', async () => {
+      await expect(service.setTournamentBlock(['stranger'], CUP)).resolves.toBeUndefined();
+
+      expect(service.getTournamentBlock('stranger')).toEqual(CUP);
+      expect(PlayerModel.fake.docs).toEqual([]);
+    });
+
+    it('is in place for everybody even when a player cannot be taken out of the queue', async () => {
+      seedDatabase('p1');
+      seedDatabase('p2');
+      await service.addPlayerToQueue('p1', 'q1');
+      await service.addPlayerToQueue('p2', 'q1');
+      PlayerModel.updateOne.mockRejectedValueOnce(new Error('database unavailable'));
+
+      await expect(service.setTournamentBlock(['p1', 'p2'], CUP)).resolves.toBeUndefined();
+
+      expect(service.getTournamentBlockedPlayers('cup')).toEqual(['p1', 'p2']);
+      expect(service.isPlayerInQueue('p2', 'q1')).toBe(false);
+    });
+
+    it('is only lifted by the tournament that set it, for the players named', async () => {
+      await service.setTournamentBlock(['p1', 'p2'], CUP);
+
+      service.clearTournamentBlock(['p1'], 'weekly');
+      expect(service.getTournamentBlock('p1')).toEqual(CUP);
+
+      service.clearTournamentBlock(['p1', 'nobody'], 'cup');
+      expect(service.getTournamentBlock('p1')).toBeNull();
+      expect(service.getTournamentBlock('p2')).toEqual(CUP);
+    });
+
+    it('is lifted for all players of a tournament at once, and those of another stay blocked', async () => {
+      await service.setTournamentBlock(['p1', 'p2'], CUP);
+      await service.setTournamentBlock(['p3'], WEEKLY);
+      expect(service.getTournamentBlockedPlayers('cup')).toEqual(['p1', 'p2']);
+      expect(service.getTournamentBlockedPlayers('weekly')).toEqual(['p3']);
+
+      service.clearTournamentBlocksOf('cup');
+
+      expect(service.getTournamentBlockedPlayers('cup')).toEqual([]);
+      expect(service.getTournamentBlock('p1')).toBeNull();
+      expect(service.getTournamentBlock('p3')).toEqual(WEEKLY);
+    });
+
+    it('is gone after resetAllPlayers: the tournament sets it again when it comes up', async () => {
+      await service.setTournamentBlock(['p1'], CUP);
+
+      await service.resetAllPlayers();
+
+      expect(service.getTournamentBlock('p1')).toBeNull();
+      expect(service.getTournamentBlockedPlayers('cup')).toEqual([]);
+    });
+
+    it('is explained to the player with the name of the tournament', () => {
+      expect(tournamentBlockJoinRefusal(CUP)).toBe(
+        'You are playing in the tournament **Test Cup**, so you cannot join a queue until it is over for you ' +
+          '(it ends, or you withdraw from it).',
+      );
     });
   });
 });

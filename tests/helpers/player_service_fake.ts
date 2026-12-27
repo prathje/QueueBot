@@ -30,6 +30,7 @@ export interface FakePlayerService {
   getPlayersInQueue: jest.Mock;
   getQueuePlace: jest.Mock;
   getQueueBlock: jest.Mock;
+  getTournamentBlock: jest.Mock;
   penalizeReadyMiss: jest.Mock;
   applyCancelCooldown: jest.Mock;
   clearQueuePenalties: jest.Mock;
@@ -125,6 +126,8 @@ export function createFakePlayerService(): FakePlayerService {
       const player = players.get(discordId);
       return player ? activeQueueBlock(player, now) : null;
     }),
+    // Nobody plays a tournament unless a test says so (mockReturnValue).
+    getTournamentBlock: jest.fn(() => null),
     penalizeReadyMiss: jest.fn(async (discordId: string, now: number = Date.now()) => {
       const player = players.get(discordId);
       if (!player) return null;
