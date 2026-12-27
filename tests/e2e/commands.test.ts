@@ -443,7 +443,7 @@ describe('slash commands', () => {
       expect(reply.files.map((file) => file.name)).toEqual(['matches-duel-2026-01-10.csv']);
       const [header, row, rest] = reply.files[0].data.toString('utf-8').split('\n');
       expect(header).toBe(
-        'matchId,gamemodeId,queueId,map,winningTeam,completedAt,team1Count,team2Count,team1Ids,team2Ids,team1Names,team2Names',
+        'matchId,gamemodeId,queueId,map,winningTeam,completedAt,team1Count,team2Count,team1Ids,team2Ids,team1Names,team2Names,rated,tournamentId',
       );
       expect(row).toBe(
         [
@@ -459,6 +459,8 @@ describe('slash commands', () => {
           result.teams.team2.join(';'),
           result.teams.team1.map((id: string) => world.playerById(id).name).join(';'),
           result.teams.team2.map((id: string) => world.playerById(id).name).join(';'),
+          'true',
+          '',
         ].join(','),
       );
       expect(rest).toBe('');

@@ -309,6 +309,32 @@ describe('export commands', () => {
     });
   });
 
+  describe('unrated tournament games', () => {
+    beforeEach(() => {
+      storedMatches.push({
+        ...structuredClone(MATCHES[0]),
+        matchId: 'unrated-1',
+        completedAt: new Date('2026-02-01T10:00:00.000Z'),
+        tournamentId: 't-1',
+        rated: false,
+      } as IMatchResult);
+    });
+
+    test('are in the match export, marked as unrated and with the id of their tournament', async () => {
+      const { csv } = await runExport('export_matches');
+
+      const row = records(csv!).find((entry) => entry.matchId === 'unrated-1')!;
+      expect(row).toMatchObject({ rated: 'false', tournamentId: 't-1' });
+      expect(records(csv!).filter((entry) => entry.rated === 'true')).toHaveLength(MATCHES.length);
+    });
+
+    test('are not asked for by the player export: it replays rated games only', async () => {
+      await runExport('export_players');
+
+      expect(findMatches).toHaveBeenCalledWith({ gamemodeId: GAMEMODE, rated: { $ne: false } });
+    });
+  });
+
   describe('export_matches', () => {
     test('has one header line and one line per match, each ending with a newline', async () => {
       const { csv } = await runExport('export_matches');
@@ -328,6 +354,8 @@ describe('export commands', () => {
         'team2Ids',
         'team1Names',
         'team2Names',
+        'rated',
+        'tournamentId',
       ]);
     });
 
@@ -350,6 +378,8 @@ describe('export commands', () => {
           team2Ids: 'p3;p4',
           team1Names: 'Alice;Bob, the "Great"',
           team2Names: 'p3;dave_user',
+          rated: 'true',
+          tournamentId: '',
         },
         {
           matchId: 'm-2',
@@ -364,6 +394,8 @@ describe('export commands', () => {
           team2Ids: 'p2;p4',
           team1Names: 'Alice;p3',
           team2Names: 'Bob, the "Great";dave_user',
+          rated: 'true',
+          tournamentId: '',
         },
         {
           matchId: 'm-3',
@@ -378,6 +410,8 @@ describe('export commands', () => {
           team2Ids: 'p4',
           team1Names: 'Alice',
           team2Names: 'dave_user',
+          rated: 'true',
+          tournamentId: '',
         },
       ]);
     });
@@ -389,7 +423,7 @@ describe('export commands', () => {
       const dataLine = csv!.slice(csv!.indexOf('\n') + 1);
 
       expect(dataLine).toBe(
-        'm-9,ctf,ctf-2v2,"two\nlines",1,2026-01-02T10:00:00.000Z,1,1,p1,p2,Alice,"Bob, the ""Great"""\n',
+        'm-9,ctf,ctf-2v2,"two\nlines",1,2026-01-02T10:00:00.000Z,1,1,p1,p2,Alice,"Bob, the ""Great""",true,\n',
       );
     });
 
@@ -525,6 +559,8 @@ describe('export commands', () => {
           team2Ids: "p3;'-id",
           team1Names: `'${FORMULAS.p1};'@SUM(1+1)`,
           team2Names: "'+1+1;'-id",
+          rated: 'true',
+          tournamentId: '',
         },
       ]);
     });

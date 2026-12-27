@@ -65,10 +65,7 @@ function csvList(values: string[]): string {
 // each player id. Reads cached values from the Player collection first; only
 // hits the Discord API for ids that don't have a cached displayName yet, then
 // writes that fetched value back so subsequent exports skip the API.
-async function resolveDisplayNames(
-  guild: Guild,
-  playerIds: string[],
-): Promise<Map<string, string>> {
+async function resolveDisplayNames(guild: Guild, playerIds: string[]): Promise<Map<string, string>> {
   const result = new Map<string, string>();
   if (playerIds.length === 0) return result;
 
@@ -113,6 +110,8 @@ function buildMatchesCsv(
     winningTeam: 1 | 2;
     completedAt: Date | string;
     teams: { team1: string[]; team2: string[] };
+    rated?: boolean | null;
+    tournamentId?: string | null;
   }>,
   nameMap: Map<string, string>,
 ): string {
@@ -129,6 +128,8 @@ function buildMatchesCsv(
     'team2Ids',
     'team1Names',
     'team2Names',
+    'rated',
+    'tournamentId',
   ]);
   const rows = matches.map((m) => {
     const t1 = m.teams.team1;
@@ -146,12 +147,14 @@ function buildMatchesCsv(
       csvList(t2),
       csvList(t1.map((p) => nameMap.get(p) ?? p)),
       csvList(t2.map((p) => nameMap.get(p) ?? p)),
+      m.rated === false ? 'false' : 'true',
+      m.tournamentId,
     ]);
   });
   return [header, ...rows].join('\n') + '\n';
 }
 
-// Replays all gamemode matches in memory from the default OpenSkill prior with
+// Replays all rated gamemode matches in memory from the default OpenSkill prior with
 // no decay applied — the displayed rating reflects in-match results only.
 function buildPlayersCsv(
   matches: Array<{
@@ -242,7 +245,10 @@ export async function handleExportCommand(
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   try {
-    const matches = await MatchResult.find({ gamemodeId })
+    // The rating summary only knows rated games (like the ratings themselves); the match list shows every game, with
+    // a column that tells them apart.
+    const ratedOnly = interaction.commandName !== 'export_matches';
+    const matches = await MatchResult.find({ gamemodeId, ...(ratedOnly ? { rated: { $ne: false } } : {}) })
       .sort({ completedAt: 1 })
       .lean();
 
