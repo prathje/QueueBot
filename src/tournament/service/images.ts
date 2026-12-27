@@ -37,6 +37,8 @@ import type { TournamentState } from '../types';
 import { MAX_NAME_LENGTH } from './limits';
 import type { ServiceMeta } from './meta';
 import { registrationHint, rosterOf, settingsLevelsOf, settingsOf, signUpOpen } from './render';
+import { runSettingsOf } from './running';
+import { MAX_TEAM_NAME, teamOfPlayer } from './teams';
 
 /** Draws the pictures. Every method returns null when it cannot (the caller then shows text). */
 export interface TournamentImageRenderer {
@@ -131,9 +133,15 @@ export function registrationImages(input: RegistrationImageInput): ImageSet {
     ? formatLayoutPreview(plan, teamCount).replace('->', '·')
     : `At least ${settings.minTeams} teams${settings.teamSize === 1 ? '' : ` of ${settings.teamSize}`} are needed`;
 
-  const row = (enrolment: { playerId: string; checkedInAt?: number }): [string, boolean] => [
+  const premade = settings.teamSize > 1 && runSettingsOf(settings).premadeTeams;
+  const teamNameOf = (playerId: string): string => {
+    const team = premade ? teamOfPlayer(meta, playerId) : null;
+    return team ? plainName(team.name, MAX_TEAM_NAME) : '';
+  };
+  const row = (enrolment: { playerId: string; checkedInAt?: number }): [string, boolean, string] => [
     enrolment.playerId,
     checkin && enrolment.checkedInAt != null,
+    teamNameOf(enrolment.playerId),
   ];
   const enrolled = view.enrolled.map(row);
   const waitlist = view.waitlist.map(row);
@@ -155,14 +163,20 @@ export function registrationImages(input: RegistrationImageInput): ImageSet {
     ]),
     render: async () => {
       const names = await input.namesOf([...enrolled, ...waitlist].map(([playerId]) => playerId));
-      const entry = ([playerId, checkedIn]: [string, boolean]): RegistrationEntry => ({
+      const entry = ([playerId, checkedIn, team]: [string, boolean, string]): RegistrationEntry => ({
         name: plainName(names.get(playerId) ?? UNKNOWN_PLAYER, PLAYER_NAME_LENGTH),
-        ...(checkin ? { checkedIn, detail: checkedIn ? 'checked in' : 'not checked in yet' } : {}),
+        ...(checkin
+          ? { checkedIn, detail: `${checkedIn ? 'checked in' : 'not checked in yet'}${team ? ` · ${team}` : ''}` }
+          : team
+            ? { detail: `Team ${team}` }
+            : {}),
       });
       const footerNote = checkin
         ? 'who has not checked in at the start is out'
         : settings.teamSize > 1
-          ? `teams of ${settings.teamSize} are drafted at the start`
+          ? premade
+            ? 'complete teams stay together, the rest is drafted at the start'
+            : `teams of ${settings.teamSize} are drafted at the start`
           : undefined;
       const list = await renderer.registration({
         title,

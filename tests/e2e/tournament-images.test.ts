@@ -27,6 +27,7 @@ import {
   weeklyChannel,
   withdraw,
 } from './tournament_helpers';
+import { weeklyGamemodes } from './weekly_helpers';
 
 /** Long enough for a change to be drawn and uploaded. */
 const UPLOAD_MS = 3 * 1000;
@@ -472,4 +473,32 @@ it('the council channel gets no pictures', async () => {
   await runTournament(world, world.players(...names(4)), { options: ONES });
   expect(activeTournament(world).meta.phase).toBe('running');
   expect(councilChannel(world).history.flatMap((message) => message.fileNames)).toEqual([]);
+});
+
+it('the sign-up picture shows who made a team, and says how the others get one', async () => {
+  const players = world.players(...names(5));
+  await createTournament(world, { ...ONES, team_size: 2 });
+  await enrol(world, players);
+  await world.advance(UPLOAD_MS);
+  expect(list().footer).toContain('complete teams stay together, the rest is drafted at the start');
+  const { id } = activeTournament(world).record;
+  await players[0].sendModal(weeklyChannel(world), `t:${id}:tn`, { name: 'Night Shift' });
+  await world.advance(UPLOAD_MS);
+  const details = (): Array<string | undefined> => list().enrolled.map((entry) => (entry as RegistrationEntry).detail);
+  expect(details()).toEqual(['Team Night Shift', undefined, undefined, undefined, undefined]);
+  await startNow(world);
+  await checkIn(world, players.slice(0, 1));
+  await world.advance(WINDOW_MS);
+  expect(details().slice(0, 2)).toEqual(['checked in · Night Shift', 'not checked in yet']);
+});
+
+it('without premade teams the sign-up picture says that all teams are drafted', async () => {
+  await world.dispose();
+  world = await World.start({
+    gamemodes: weeklyGamemodes({ enabled: false }, { settings: { base: { extra: { premadeTeams: false } } } }),
+  });
+  await createTournament(world, { ...ONES, team_size: 2 });
+  await enrol(world, world.players(...names(2)));
+  await world.advance(UPLOAD_MS);
+  expect(list().footer).toContain('teams of 2 are drafted at the start');
 });
