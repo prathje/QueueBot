@@ -295,10 +295,22 @@ export interface WeeklyConfig {
   matchCountPatienceMinutes?: number;
   /** Whether the voters of the winning time are enrolled right away. Defaults to true. */
   autoEnrolVoters?: boolean;
-  /** How long before the start check-in opens. Defaults to `tournament.checkinMinutes`, else 30. */
+  /** How long before the start check-in opens. Defaults to `tournament.checkinMinutes`, else 15. */
   checkInMinutes?: number;
+  /** How long after the start check-in closes. Defaults to `tournament.startGraceMinutes`, else 5. */
+  startGraceMinutes?: number;
   /** The name, with `{mode}` (the short name) and `{number}`. Defaults to "{mode} Weekly #{number}". */
   nameTemplate?: string;
+}
+
+/** When players are reminded of a tournament by DM. Every list replaces its default. */
+export interface ReminderConfig {
+  /** Everybody who is signed up: minutes from the start, negative before it. Defaults to -60, -30 and -15. */
+  everybody?: number[];
+  /** Only who has not checked in: minutes from the start. Defaults to -5, 0 and 2. */
+  notCheckedIn?: number[];
+  /** Only who has not checked in: minutes before check-in closes. Defaults to 1. */
+  beforeClose?: number[];
 }
 
 /** What the tournaments of a gamemode start from. Everything is optional. */
@@ -312,8 +324,15 @@ export interface GamemodeTournamentConfig {
   shortName?: string;
   /** IANA time zone the start an administrator types is read in. Defaults to Europe/Berlin. */
   timezone?: string;
-  /** How long before the start check-in opens. Defaults to 30. */
+  /** How long before the start check-in opens ("early check-in"). 0: at the start. Defaults to 15. */
   checkinMinutes?: number;
+  /**
+   * How long after the start players can still check in. Then the teams are drawn and the first matches start. 0 to 30,
+   * defaults to 5.
+   */
+  startGraceMinutes?: number;
+  /** The reminders by DM. */
+  reminders?: ReminderConfig;
   /** Players per team when a tournament is created without a team size, see defaultTeamSize(). */
   teamSize?: number;
   /**

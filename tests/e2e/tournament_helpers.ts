@@ -1,5 +1,5 @@
 /** What the end-to-end tests of the tournament layer share. The later stages build on these. */
-import type { ServiceMeta } from '../../src/tournament/service/meta';
+import { closesAt, type ServiceMeta } from '../../src/tournament/service/meta';
 import type { TournamentManager } from '../../src/tournament/service/manager';
 import type { TournamentService } from '../../src/tournament/service/service';
 import type { TournamentRecord } from '../../src/tournament/storage';
@@ -29,7 +29,11 @@ export const NOW = Date.UTC(2026, 0, 10, 12, 0);
 /** A week later at 19:30 Berlin time, as an administrator types it and as the instant it is. */
 export const START_TEXT = '2026-01-17 19:30';
 export const START_AT = Date.UTC(2026, 0, 17, 18, 30);
-export const CHECKIN_AT = START_AT - 30 * MINUTE;
+/** Check-in opens 15 minutes before the advertised start ... */
+export const CHECKIN_AT = START_AT - 15 * MINUTE;
+/** ... and closes 5 minutes after it: then the teams are drawn and the first matches start. */
+export const GRACE_MS = 5 * MINUTE;
+export const FIRST_MATCHES_AT = START_AT + GRACE_MS;
 
 /** The test gamemode ("duel", with a ping role) and a second one without a ping role, hence without LFG channel. */
 export const TWO_GAMEMODES: GamemodeConfig[] = [
@@ -213,9 +217,13 @@ export async function startNow(world: World, minutes?: number, gamemodeId = 'due
   return reply;
 }
 
-/** Moves the clock over the start time and one tick: check-in closes, the tournament runs (or is cancelled). */
+/** When check-in closes and the teams are drawn, as it stands now. */
+export const drawsAt = (world: World, gamemodeId = 'duel'): number =>
+  closesAt(activeTournament(world, gamemodeId).meta);
+
+/** Moves the clock over the start time, the time to check in after it, and one tick: check-in closes, the tournament runs (or is cancelled). */
 export async function passStart(world: World, minutes = START_NOW_MINUTES): Promise<void> {
-  await world.advance(minutes * MINUTE + TICK_MS + MESSAGE_UPDATE_MS);
+  await world.advance(minutes * MINUTE + GRACE_MS + TICK_MS + MESSAGE_UPDATE_MS);
 }
 
 export interface StartOptions {

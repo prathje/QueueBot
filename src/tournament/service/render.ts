@@ -36,10 +36,10 @@ import type {
 import { publicLines } from './council_render';
 import { CapacityRules, Enrolment, MAX_SIGN_UPS, RosterView, viewRoster } from './enrolment';
 import { BUTTON_PREFIX, buttonId } from './ids';
-import type { ServiceMeta, ServicePhase } from './meta';
+import { closesAt, graceMinutesOf, ServiceMeta, ServicePhase } from './meta';
 import { electionOf, standings } from './election';
-import { rankMaps } from './map_vote';
-import { teamLines } from './player_render';
+import { proposalsOpen, rankMaps } from './map_vote';
+import { mapPhaseText, teamLines } from './player_render';
 import { closeCheckIn, runSettingsOf, standbyInUse } from './running';
 import { discordTime, discordTimeWithRelative } from './time';
 import { mention } from '../../utils/test_players';
@@ -195,9 +195,9 @@ export interface StatusPayload {
   components: Array<ActionRowBuilder<ButtonBuilder> | ActionRowBuilder<StringSelectMenuBuilder>>;
 }
 
-/** Whether players can still sign up and withdraw: from creation until the start time. */
+/** Whether players can still sign up, withdraw, check in and make teams: from creation until check-in closes. */
 export function signUpOpen(meta: ServiceMeta, now: number): boolean {
-  return (meta.phase === 'registration' || meta.phase === 'checkin') && now < meta.startAt;
+  return (meta.phase === 'registration' || meta.phase === 'checkin') && now < closesAt(meta);
 }
 
 /** What the status message shows of a tournament that is being played (or was): the core's state, and where to go. */
@@ -359,6 +359,29 @@ export interface StatusOptions {
   withImages?: boolean;
 }
 
+/** Check-in and the first matches; without a grace period (older tournaments) both hang on the start itself. */
+function timeLines(meta: ServiceMeta): string[] {
+  const live = meta.phase === 'registration' || meta.phase === 'checkin';
+  if (graceMinutesOf(meta) === 0 || !live) {
+    return meta.phase === 'registration' ? [`**Check-in opens:** ${discordTimeWithRelative(meta.checkinOpensAt)}`] : [];
+  }
+  const closes = closesAt(meta);
+  return [
+    meta.phase === 'registration'
+      ? `**Check-in:** ${discordTime(meta.checkinOpensAt, 't')} to ${discordTime(closes, 't')} ` +
+        `(opens ${discordTime(meta.checkinOpensAt, 'R')})`
+      : `**Check-in closes:** ${discordTimeWithRelative(closes)}`,
+    `**First matches:** ${discordTime(closes, 't')}, when the teams are drawn`,
+  ];
+}
+
+/** "at the start", or when the teams are drawn: when somebody without a check-in is out. */
+const whenOut = (meta: Pick<ServiceMeta, 'startAt' | 'graceMinutes'>): string =>
+  graceMinutesOf(meta) === 0 ? 'at the start' : `when check-in closes at ${discordTime(closesAt(meta), 't')}`;
+/** The same where Discord renders no timestamps: footers and pictures. */
+export const drawnWhen = (meta: ServiceMeta): string =>
+  graceMinutesOf(meta) === 0 ? 'at the start' : 'when check-in closes';
+
 /** The status message of a tournament: one embed and, while players can act, one row of buttons. */
 export function renderStatus(
   record: TournamentRecord,
@@ -381,7 +404,7 @@ export function renderStatus(
   const description = [
     settings.rated ? '**Rated**' : '**Unrated** (a test: results do not count for the ratings)',
     `**Start:** ${discordTimeWithRelative(meta.startAt)}`,
-    meta.phase === 'registration' ? `**Check-in opens:** ${discordTimeWithRelative(meta.checkinOpensAt)}` : null,
+    ...timeLines(meta),
     `**Phase:** ${starting ? '⏳ Starting: sign-up and check-in are closed' : PHASE_TEXT[meta.phase]}`,
     meta.phase === 'checkin' ? checkinLine(record, meta) : null,
     meta.phase === 'cancelled' && meta.cancellation ? `**Reason:** ${inlineName(meta.cancellation.reason, 300)}` : null,
@@ -422,7 +445,7 @@ export function renderStatus(
       },
     );
   }
-  if (live) embed.addFields(...communityFields(record, meta));
+  if (live) embed.addFields(...communityFields(record, meta, now));
   if (live) {
     embed.addFields({ name: 'To run', value: missingText(view, settings) });
     if (!withImages) embed.addFields({ name: 'Layout', value: layoutPreviewOf(record, capacity.teamCount) });
@@ -430,10 +453,11 @@ export function renderStatus(
       text: starting
         ? 'The teams are being drafted. Whoever checked in gets a DM.'
         : meta.phase === 'checkin'
-          ? 'Check in to play: who has not checked in at the start is out. Late sign-ups go to the end of the list.'
-          : runSettingsOf(settings).premadeTeams && settings.teamSize > 1
-            ? 'Sign up alone or make a team. Who has no complete team is drafted at the start. You can withdraw until the start.'
-            : 'Sign up alone; the teams are drafted at the start. You can withdraw until the start.',
+          ? `Check in to play: who has not checked in ${drawnWhen(meta)} is out. Late sign-ups go to the end of the list.`
+          : (runSettingsOf(settings).premadeTeams && settings.teamSize > 1
+              ? `Sign up alone or make a team. Who has no complete team is drafted ${drawnWhen(meta)}. `
+              : `Sign up alone; the teams are drafted ${drawnWhen(meta)}. `) +
+            `You can withdraw until ${graceMinutesOf(meta) === 0 ? 'the start' : 'then'}.`,
     });
   }
 
@@ -477,17 +501,26 @@ export function renderStatus(
 }
 
 /** What the players decide themselves: the teams they made. Each list has a budget, so that the embed stays small. */
-function communityFields(record: TournamentRecord, meta: ServiceMeta): Array<{ name: string; value: string }> {
+function communityFields(
+  record: TournamentRecord,
+  meta: ServiceMeta,
+  now: number,
+): Array<{ name: string; value: string }> {
   const settings = settingsOf(record);
   const { premadeTeams, mapVoting, mapPoolSize, councilElection, councilSeats, councilMinVotes } =
     runSettingsOf(settings);
   const fields: Array<{ name: string; value: string }> = [];
   const teams = premadeTeams && settings.teamSize > 1 ? teamLines(meta, settings.teamSize) : [];
   if (teams.length > 0) fields.push({ name: `Premade teams (${teams.length})`, value: clipLines(teams, 'team', 700) });
-  const maps = mapVoting ? rankMaps(meta) : [];
-  if (maps.length > 0) {
-    const lines = maps.map((map) => `\`${String(map.votes).padStart(2)}\` ${inlineName(map.map, 60)}`);
-    fields.push({ name: `Maps (the first ${mapPoolSize} are played)`, value: clipLines(lines, 'map', 400) });
+  if (mapVoting) {
+    const proposing = proposalsOpen(meta, now);
+    const lines = rankMaps(meta).map(({ map, votes }) =>
+      proposing ? `• ${inlineName(map, 60)}` : `\`${String(votes).padStart(2)}\` ${inlineName(map, 60)}`,
+    );
+    fields.push({
+      name: `Maps (the first ${mapPoolSize} are played)`,
+      value: `${mapPhaseText(meta, now)}\n${clipLines(lines, 'map', 400) || '*Nobody has proposed one yet.*'}`,
+    });
   }
   if (councilElection) {
     const lines = standings(meta).map(({ playerId, votes }) => `\`${String(votes).padStart(2)}\` ${mention(playerId)}`);
@@ -713,7 +746,10 @@ export function checkinAnnouncement(record: TournamentRecord, meta: ServiceMeta,
   const settings = settingsOf(record);
   const lines = [
     `🟡 **Check-in is open for ${inlineName(record.name, 100)}.** It starts ${discordTime(meta.startAt, 'R')} ` +
-      `(${discordTime(meta.startAt, 't')}).`,
+      `(${discordTime(meta.startAt, 't')}).` +
+      (graceMinutesOf(meta) === 0
+        ? ''
+        : ` Check-in closes ${discordTime(closesAt(meta), 't')}: then the teams are drawn and the first matches start.`),
   ];
   if (!view.capacity.canStart) {
     lines.push(
@@ -724,9 +760,9 @@ export function checkinAnnouncement(record: TournamentRecord, meta: ServiceMeta,
   }
   lines.push(
     where === 'lfg'
-      ? `**Check in** in ${channelLink(meta.channels.weeklyChannelId)} to play: who has not checked in at the ` +
-          'start is out. You can still sign up there; late sign-ups go to the end of the list.'
-      : '**Press Check in on the message above to play**: who has not checked in at the start is out. ' +
+      ? `**Check in** in ${channelLink(meta.channels.weeklyChannelId)} to play: who has not checked in ` +
+          `${drawnWhen(meta)} is out. You can still sign up there; late sign-ups go to the end of the list.`
+      : `**Press Check in on the message above to play**: who has not checked in ${drawnWhen(meta)} is out. ` +
           'You can still sign up; late sign-ups go to the end of the list.',
   );
   return lines.join('\n');
@@ -847,6 +883,8 @@ export function waitlistText(position: number | null, view: RosterView): string 
   return `on the waitlist${place}: ${plural(next, 'more player')} complete${next === 1 ? 's' : ''} the next team`;
 }
 
+type Times = Pick<ServiceMeta, 'startAt' | 'graceMinutes'>;
+
 export const TEXT = {
   notMember: 'You have to be a member of this server to take part in a tournament.',
   /** The gamemode has `tournament.enabled` off. */
@@ -886,14 +924,14 @@ export const TEXT = {
   demotedDm: (name: string, position: number | null, view: RosterView): string =>
     `🕐 A player withdrew from **${inlineName(name, 100)}**, so your team is no longer complete: you are back ` +
     `${waitlistText(position, view)}.`,
-  checkinOpenDm: (name: string, start: number, weeklyChannelId: string): string =>
-    `🟡 Check-in is open for **${inlineName(name, 100)}** (start ${discordTimeWithRelative(start)}). ` +
-    `Press **Check in** in <#${weeklyChannelId}> to confirm that you are there: who has not checked in at the ` +
-    'start is out.',
+  checkinOpenDm: (name: string, times: Times, weeklyChannelId: string): string =>
+    `🟡 Check-in is open for **${inlineName(name, 100)}** (start ${discordTimeWithRelative(times.startAt)}). ` +
+    `Press **Check in** in <#${weeklyChannelId}> to confirm that you are there: who has not checked in ` +
+    `${whenOut(times)} is out.`,
   /** An administrator moved the start (or the bot did, because it had been down). */
-  startMovedDm: (name: string, start: number, weeklyChannelId: string, why: string): string =>
-    `⏰ **${inlineName(name, 100)}** now starts ${discordTimeWithRelative(start)}${why}. Check-in is open: press ` +
-    `**Check in** in <#${weeklyChannelId}>, who has not checked in at the start is out. If you have checked in ` +
+  startMovedDm: (name: string, times: Times, weeklyChannelId: string, why: string): string =>
+    `⏰ **${inlineName(name, 100)}** now starts ${discordTimeWithRelative(times.startAt)}${why}. Check-in is open: press ` +
+    `**Check in** in <#${weeklyChannelId}>, who has not checked in ${whenOut(times)} is out. If you have checked in ` +
     'already, you do not have to do it again.',
   /** The council moved the start while the sign-up is open and check-in is not. */
   startMovedLaterDm: (name: string, start: number, checkinOpensAt: number): string =>
@@ -919,11 +957,14 @@ export const TEXT = {
     'can join queues again.',
   teamBackDm: (name: string, teamName: string): string =>
     `Your team **${inlineName(teamName, 60)}** is back in **${inlineName(name, 100)}** by a decision of the council.`,
-  checkedIn: (name: string): string =>
-    `✅ You are checked in for **${inlineName(name, 100)}**. Be there at the start; the teams are drafted then.`,
+  checkedIn: (name: string, times: Times): string =>
+    `✅ You are checked in for **${inlineName(name, 100)}**. ` +
+    (graceMinutesOf(times) === 0
+      ? 'Be there at the start; the teams are drafted then.'
+      : `Stay around: the teams are drawn at ${discordTime(closesAt(times), 't')}, and the first matches start.`),
   alreadyCheckedIn: (name: string): string => `You are already checked in for **${inlineName(name, 100)}**.`,
-  checkinUndone: (name: string): string =>
-    `Your check-in for **${inlineName(name, 100)}** is undone. Without a check-in you are out at the start.`,
+  checkinUndone: (name: string, times: Times): string =>
+    `Your check-in for **${inlineName(name, 100)}** is undone. Without a check-in you are out ${whenOut(times)}.`,
   notCheckedIn: 'You are not checked in.',
   checkinNotOpen: (name: string, opensAt: number): string =>
     `Check-in for **${inlineName(name, 100)}** opens ${discordTimeWithRelative(opensAt)}.`,

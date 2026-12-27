@@ -6,6 +6,7 @@
 import { ScriptedPlayer, World } from '../emulator';
 import { banUntilDecided, mapSelectionGamemodes, MESSAGE_UPDATE_MS } from './helpers';
 import {
+  drawsAt,
   RESULT_STAYS_MS,
   activeTournament,
   checkIn,
@@ -129,7 +130,7 @@ describe.each([
     await startNow(world);
     await checkIn(world, players);
     // The teams are drafted and stored, but the phase change is lost and no match exists yet.
-    await world.advance(5 * MINUTE - MESSAGE_UPDATE_MS - 1000);
+    await world.advance(drawsAt(world) - Date.now() - 1000);
     world.tournamentStore.failNext('updateMeta');
     await world.advance(TICK_MS);
     expect(count(world, 'teamsFinalised')).toBe(1);

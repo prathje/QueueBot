@@ -17,8 +17,20 @@ import { inlineName, plainName } from '../format';
 import { buttonId } from './ids';
 import { candidatesOf, ElectionRefusal, electionOf, standings, voteOf } from './election';
 import { isActive } from './enrolment';
-import { countingProposals, mapMenus, MapRefusal, mapVoteOf, mapVotesOf, MAX_PROPOSALS, rankMaps } from './map_vote';
-import type { ServiceMeta } from './meta';
+import {
+  countingProposals,
+  mapMenus,
+  MapRefusal,
+  mapVoteOf,
+  mapVotesOf,
+  MAX_PROPOSALS,
+  proposalsOpen,
+  rankMaps,
+  votingOpen,
+} from './map_vote';
+import { closesAt, ServiceMeta } from './meta';
+import { discordTime, discordTimeWithRelative } from './time';
+import { drawnWhen } from './render';
 import {
   allTeams,
   invitationsOf,
@@ -121,7 +133,7 @@ export function teamPanel(
       notice,
       [
         `You are in no team. Make one and invite ${teamSize === 2 ? 'a partner' : `up to ${teamSize - 1} players`}, or ` +
-          'stay alone: then you are drafted into a team at the start.',
+          `stay alone: then you are drafted into a team ${drawnWhen(meta)}.`,
         ...shown.map((invited) => {
           const members = membersOf(meta, invited.id);
           return (
@@ -169,7 +181,7 @@ export function teamPanel(
         : []),
       complete
         ? 'The team is complete. **Everybody has to check in**, or the others are drafted into other teams.'
-        : `It is not complete. If it stays like this, its players are drafted into other teams at the start.`,
+        : `It is not complete. If it stays like this, its players are drafted into other teams ${drawnWhen(meta)}.`,
     ],
     [
       ...(captain && !complete
@@ -237,6 +249,16 @@ const option = (value: string, label: string, chosen = false): StringSelectMenuO
 const menuRow = (select: StringSelectMenuBuilder): ActionRowBuilder<StringSelectMenuBuilder> =>
   new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select);
 
+/** Which part is on: proposals until check-in opens, then the vote until it closes. */
+export function mapPhaseText(meta: ServiceMeta, at: number): string {
+  const [opens, closes] = [meta.checkinOpensAt, closesAt(meta)].map((time) => discordTime(time, 't'));
+  if (proposalsOpen(meta, at)) {
+    return `**Proposals** until ${discordTimeWithRelative(meta.checkinOpensAt)}. Voting from then to ${closes}, once you have checked in.`;
+  }
+  if (votingOpen(meta, at)) return `**Voting** until ${closes}, for who has checked in. Proposals closed at ${opens}.`;
+  return at < closesAt(meta) ? 'Proposals are closed. Voting opens with check-in, in a moment.' : 'The vote is over.';
+}
+
 export function mapPanel(
   id: string,
   meta: ServiceMeta,
@@ -244,6 +266,7 @@ export function mapPanel(
   known: readonly string[],
   { mapPoolSize, minVotedMaps }: Pick<RunSettings, 'mapPoolSize' | 'minVotedMaps'>,
   notice: string | null,
+  at: number,
 ): PlayerPanel {
   const ranked = rankMaps(meta);
   const { proposals } = mapVoteOf(meta);
@@ -251,23 +274,37 @@ export function mapPanel(
   const enrolled = isActive(meta.enrolments[playerId]);
   const own = mapVotesOf(meta, playerId);
   const free = known.filter((map) => !proposals.some((proposal) => proposal.map === map));
-  const propose = enrolled && !mine && free.length > 0 && countingProposals(meta).length < MAX_PROPOSALS;
+  const proposing = proposalsOpen(meta, at);
+  const voting = votingOpen(meta, at);
+  const checkedIn = enrolled && meta.enrolments[playerId].checkedInAt != null;
+  const propose = proposing && enrolled && !mine && free.length > 0 && countingProposals(meta).length < MAX_PROPOSALS;
   return panel(
     notice,
     [
       `**Maps** — the ${mapPoolSize} with the most votes are played. With fewer than ` +
         `${Math.min(mapPoolSize, minVotedMaps)} it is the usual pool.`,
-      ranked.map((map) => tally(map.votes, `${inlineName(map.map, 60)}${own.includes(map.map) ? ' ✅' : ''}`)),
+      mapPhaseText(meta, at),
+      ranked.map((map) =>
+        proposing
+          ? `• ${inlineName(map.map, 60)}`
+          : tally(map.votes, `${inlineName(map.map, 60)}${own.includes(map.map) ? ' ✅' : ''}`),
+      ),
       ...(ranked.length === 0 ? ['*Nobody has proposed a map yet.*'] : []),
-      enrolled
-        ? mine
-          ? `You proposed ${inlineName(mine.map, 60)}${mine.removed ? ' (taken out by the council)' : ''}.`
-          : 'You can propose one map, which cannot be changed later.'
-        : 'Enrol to propose a map and to vote.',
+      !enrolled
+        ? 'Enrol to take part in this.'
+        : voting && !checkedIn
+          ? '❗ **Check in first**, on the tournament message: only who has checked in can vote.'
+          : mine
+            ? `You proposed ${inlineName(mine.map, 60)}${mine.removed ? ' (taken out by the council)' : ''}.`
+            : proposing
+              ? 'You can propose one map, which cannot be changed later.'
+              : voting
+                ? 'Your votes count as long as you are checked in.'
+                : '',
     ],
     [
       // In the order they were proposed: it does not jump while somebody picks.
-      ...(enrolled ? mapMenus(meta) : [])
+      ...(voting && checkedIn ? mapMenus(meta) : [])
         .filter(({ maps }) => maps.length > 0)
         .slice(0, 2)
         .map(({ from, maps }) =>
@@ -380,6 +417,9 @@ export function electionPanel(
 
 const MAP_REFUSALS: Record<MapRefusal, string> = {
   notEnrolled: 'Enrol first: the maps are chosen by the players of the tournament.',
+  proposalsClosed: 'Maps could be proposed until check-in opened. Now is the time to vote, once you have checked in.',
+  votingNotOpen: 'Voting is open while check-in is. Until then maps are only proposed.',
+  notCheckedIn: 'Check in first, on the tournament message: only who has checked in can vote for the maps.',
   unknownMap: 'This is not a map of this gamemode.',
   proposedAlready: 'You have proposed a map already. You can vote for the others.',
   takenOut: 'The council has taken this map out of the vote.',
@@ -426,7 +466,8 @@ export const PLAYER_TEXT = {
   cannotSee: 'This player cannot see the channel of the tournament, so they cannot take part.',
   unknownPlayer: 'This player could not be looked up. Please try again in a moment.',
   mapRefusal: (refusal: MapRefusal): string => `❌ ${MAP_REFUSALS[refusal]}`,
-  proposed: (map: string): string => `✅ You proposed ${inlineName(map, 60)}, with your vote.`,
+  proposed: (map: string): string =>
+    `✅ You proposed ${inlineName(map, 60)}. Vote for the maps you want when check-in is open.`,
   votedMaps: (count: number): string =>
     count > 0 ? `✅ Your votes are stored (${count}).` : 'You vote for no map now.',
   electionRefusal: (refusal: ElectionRefusal): string => `❌ ${ELECTION_REFUSALS[refusal]}`,

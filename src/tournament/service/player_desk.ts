@@ -93,7 +93,7 @@ export class PlayerDesk {
           context,
           'mapVoting',
           (meta, record) =>
-            proposeMap(meta, playerId, map, this.host.knownMaps(settingsOf(record).teamSize), this.host.now()),
+            proposeMap(meta, playerId, map, this.host.knownMaps(settingsOf(record).teamSize), context.clickedAt),
           PLAYER_TEXT.mapRefusal,
           PLAYER_TEXT.proposed(map),
           true,
@@ -106,7 +106,7 @@ export class PlayerDesk {
           const menus = mapMenus(meta);
           const offered =
             menus.length > 1 ? menus.find(({ from }) => String(from) === (context.arg ?? '0')) : undefined;
-          return voteMaps(meta, playerId, wanted, offered?.maps);
+          return voteMaps(meta, playerId, wanted, context.clickedAt, offered?.maps);
         };
         return this.decide(
           context,
@@ -306,6 +306,7 @@ export class PlayerDesk {
       known,
       runSettingsOf(settings),
       lead,
+      context.clickedAt,
     );
   }
 

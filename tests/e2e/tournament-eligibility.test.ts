@@ -1,4 +1,5 @@
 /** Who may vote and contribute: one minimum of rated queue matches for every vote before the start. */
+import { closesAt } from '../../src/tournament/service/meta';
 import { InteractionResult, ScriptedPlayer, TEST_GAMEMODES, World } from '../emulator';
 import { appoint, auditPosts, dismiss, postWith } from './council_helpers';
 import { minimumOf } from '../../src/tournament/service/eligibility';
@@ -130,18 +131,17 @@ describe('the rule', () => {
     await played(bob, 5, { tournamentId: 't', encounterId: 'e', gameNumber: 1 });
     await played(bob, 5, { gamemodeId: 'arena' });
     const before = JSON.stringify(activeTournament(world).meta);
-    for (const answer of [
-      await send(bob, 'mp', 'dm_two'),
-      await send(bob, 'mv', 'ctf_one'),
-      await stand(bob),
-      await send(bob, 'ev', ann.id),
-    ]) {
+    for (const answer of [await send(bob, 'mp', 'dm_two'), await stand(bob), await send(bob, 'ev', ann.id)]) {
       expect(answer.content).toContain('you have played 1 of the 3 rated queue matches');
       expect(answer.message!.ephemeral).toBe(true);
     }
     expect(JSON.stringify(activeTournament(world).meta)).toBe(before);
     expect((await bob.click(statusMessage(world), '🗳️ Council')).content).toContain('you have 1');
 
+    await startNow(world);
+    await checkIn(world, [bob]);
+    expect((await send(bob, 'mv', 'ctf_one')).content).toContain('you have played 1 of the 3 rated queue matches');
+    expect(activeTournament(world).meta.mapVote?.votes).toEqual({});
     await played(bob, 2);
     expect((await send(bob, 'mv', 'ctf_one')).content).toContain('Your votes are stored');
     expect((await send(bob, 'ev', ann.id)).content).toContain('Your vote is stored');
@@ -158,6 +158,9 @@ describe('the rule', () => {
     await stand(ann);
     await send(bob, 'ev', ann.id);
     await send(bob, 'mp', 'ctf_one');
+    await startNow(world, 30);
+    await checkIn(world, [bob]);
+    await send(bob, 'mv', 'ctf_one');
     // The administrator raises it, which holds at once after the restart.
     await configure(2);
     expect((await stand(players[2])).content).toContain('0 of the 2');
@@ -170,6 +173,8 @@ describe('the rule', () => {
     await begin({ minRatedMatches: 1 });
     await played(players[0], 1);
     await send(players[0], 'mp', 'ctf_one');
+    await startNow(world);
+    await checkIn(world, players);
     await Promise.all([send(players[0], 'mv'), send(players[0], 'mv', 'ctf_one')]);
     expect(activeTournament(world).meta.mapVote?.votes[players[0].id]).toEqual(['ctf_one']);
   });
@@ -315,25 +320,35 @@ describe('when the votes are counted', () => {
     await send(ann, 'mp', 'dm_two');
     await send(bob, 'mp', 'ctf_two');
     await send(cat, 'mp', 'ctf_three');
+    await startNow(world, 30);
+    await checkIn(world, players);
+    await send(mallory, 'mv', 'ctf_one');
+    for (const voter of [ann, bob, cat]) await send(voter, 'mv', 'dm_two', 'ctf_two', 'ctf_three');
     await configure(2);
-    await start();
+    await passStart(world, 30);
     const { meta } = lastTournament(world);
     expect(meta.election?.result?.winners.map(({ playerId }) => playerId)).toEqual([ann.id]);
     expect(meta.run?.mapPool?.slice().sort()).toEqual(['ctf_three', 'ctf_two', 'dm_two']);
     expect(mallory.canSee(councilChannel(world))).toBe(false);
   });
 
-  it('the map votes of a player who withdrew still count, if they may vote', async () => {
+  it('the map of a player who withdrew can still be voted for and played, their vote is gone', async () => {
     await begin({ minRatedMatches: 1 }, [...NAMES, 'fay']);
     for (const player of players) await played(player, 1);
     const fay = players[5];
     await send(players[0], 'mp', 'ctf_one');
     await send(players[1], 'mp', 'dm_two');
     await send(fay, 'mp', 'ctf_two');
+    await startNow(world);
+    await checkIn(world, players);
+    await send(fay, 'mv', 'ctf_two', 'dm_two');
     await withdraw(world, fay);
-    players = players.slice(0, 5);
-    await start();
-    expect(lastTournament(world).meta.run?.mapPool).toHaveLength(3);
+    await send(players[0], 'mv', 'ctf_one', 'ctf_two');
+    await send(players[1], 'mv', 'ctf_one', 'dm_two');
+    await send(players[2], 'mv', 'ctf_one', 'ctf_two');
+    await passStart(world);
+    // With the votes of fay it would be a tie at the second place, won by dm_two, which was proposed first.
+    expect(lastTournament(world).meta.run?.mapPool).toEqual(['ctf_one', 'ctf_two', 'dm_two']);
   });
 
   it('the start waits when it cannot be looked up, and not longer than five minutes', async () => {
@@ -349,7 +364,7 @@ describe('when the votes are counted', () => {
     await world.advance(3 * MINUTE);
     const { meta } = activeTournament(world);
     expect(meta.phase).toBe('running');
-    expect(meta.run!.startedAt - meta.startAt).toBeLessThanOrEqual(6 * MINUTE);
+    expect(meta.run!.startedAt - closesAt(meta)).toBeLessThanOrEqual(6 * MINUTE);
     // Then every vote counts, and the administrators know.
     expect(meta.election?.result?.winners).toHaveLength(1);
     expect(alerts().filter((text) => text.includes('TOURNAMENT START WAITS'))).toHaveLength(1);

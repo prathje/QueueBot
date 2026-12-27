@@ -7,6 +7,7 @@ import { EmulatedMessage, InteractionResult, ScriptedPlayer, World } from '../em
 import { appoint, auditPosts, decide, postWith, undo } from './council_helpers';
 import { MESSAGE_UPDATE_MS } from './helpers';
 import {
+  drawsAt,
   activeTournament,
   checkIn,
   coreState,
@@ -437,7 +438,7 @@ describe('A attacks', () => {
     await act(players[8], 'ta:p1');
     expect(roster(world).waiting).toEqual(['w']);
   });
-  it('A8 a late join at or after the start is refused', async () => {
+  it('A8 a late join at or after the draw is refused', async () => {
     await begin(['ann', 'bob', 'cat', 'dan', 'eve', 'fay', 'gus', 'hal', 'ida'], { team_size: 2 });
     await make(players[0], 'A');
     const late = world.player('late');
@@ -445,7 +446,7 @@ describe('A attacks', () => {
     await startNow(world);
     await checkIn(world, players);
     const button = `t:${id()}:ta:p1`;
-    await world.advance(activeTournament(world).meta.startAt - Date.now());
+    await world.advance(drawsAt(world) - Date.now());
     expect((await late.sendClick(statusMessage(world), button)).content).toMatch(/cannot be changed/i);
     await world.advance(TICK_MS);
     expect((await late.sendClick(statusMessage(world), button)).content).toMatch(/cannot be changed/i);
@@ -472,12 +473,12 @@ describe('A attacks', () => {
     ])
       expect(r.content).toMatch(/Enrol first/);
   });
-  it('A11 a vote at the start instant does not count', async () => {
+  it('A11 a vote at the instant of the draw does not count', async () => {
     await begin();
     await stand(players[0]);
     await startNow(world);
     await checkIn(world, players);
-    await world.advance(activeTournament(world).meta.startAt - Date.now());
+    await world.advance(drawsAt(world) - Date.now());
     expect((await elect(players[1], players[0])).content).toMatch(/cannot be changed/);
     await world.advance(TICK_MS);
     expect(winners()).toEqual([]);
@@ -504,13 +505,17 @@ describe('A attacks', () => {
     expect((await players[0].sendClick(statusMessage(world), customId)).content).toMatch(/council/i);
     expect(JSON.stringify(activeTournament(world).meta.election)).toBe(before);
   });
-  it('A14 one map proposal over withdraw and sign up; withdrawn socks still pick the pool (owner decision)', async () => {
+  it('A14 socks that proposed and withdrew pick no pool: only who is checked in votes, their proposals stay on the list', async () => {
     await begin([...NAMES, 's1', 's2', 's3']);
     const socks = players.slice(5);
     for (const [n, m] of ['dm_one', 'dm_two', 'ctf_one'].entries()) await sel(socks[n], 'mp', m);
     for (const s of socks) await withdraw(world, s);
-    await start(players.slice(0, 5));
-    expect(lastTournament(world).meta.run?.mapPool).toEqual(['dm_one', 'dm_two', 'ctf_one']);
+    await startNow(world);
+    await checkIn(world, players.slice(0, 5));
+    for (const s of socks) expect((await sel(s, 'mv', 'dm_one')).content).toMatch(/Enrol first/);
+    await passStart(world);
+    expect(lastTournament(world).meta.run?.mapPool).toBeUndefined();
+    expect(lastTournament(world).meta.mapVote?.proposals).toHaveLength(3);
   });
   it('A15 dismissing, disbanding and leaving in parallel leaves no half team', async () => {
     await begin(['ann', 'bob', 'cat'], { team_size: 2 });

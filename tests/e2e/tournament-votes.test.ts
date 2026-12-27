@@ -5,6 +5,7 @@ import { EmulatedMessage, InteractionResult, ScriptedPlayer, World } from '../em
 import { appoint, auditPosts, decide, postWith, undo } from './council_helpers';
 import { MESSAGE_UPDATE_MS } from './helpers';
 import {
+  drawsAt,
   activeTournament,
   checkIn,
   councilChannel,
@@ -34,6 +35,11 @@ const begin = async (names = NAMES, options = {}, rules?: 'as they are'): Promis
   players = world.players(...names);
   await createTournament(world, { name: 'Test Cup', team_size: 1, ...options });
   await enrol(world, players);
+};
+/** Check-in opens, and with it the vote for the maps, for whoever is there. */
+const openVoting = async (present = players): Promise<void> => {
+  await startNow(world);
+  await checkIn(world, present);
 };
 const start = async (present = players): Promise<void> => {
   await startNow(world);
@@ -74,19 +80,19 @@ describe('the maps', () => {
     await propose(bob, 'dm_two');
     await propose(cat, 'ctf_three');
     await propose(dan, 'dm_one');
+    await openVoting();
     await voteMaps(ann, 'dm_one', 'dm_two');
     await voteMaps(bob, 'dm_one', 'dm_two', 'ctf_three');
+    await voteMaps(cat, 'dm_one', 'ctf_three');
+    await voteMaps(dan, 'dm_one');
     await world.advance(MESSAGE_UPDATE_MS);
     expect(
       statusFields(statusMessage(world))
         .Maps.split('\n')
+        .slice(1)
         .map((line) => line.replace(/\\/g, '')),
-    ).toEqual(
-      ['` 3` dm_one', '` 2` dm_two', '` 2` ctf_three', '` 0` ctf_one'].sort(
-        (a, b) => Number(b.slice(1, 3)) - Number(a.slice(1, 3)),
-      ),
-    );
-    await start();
+    ).toEqual(['` 4` dm_one', '` 2` dm_two', '` 2` ctf_three', '` 0` ctf_one']);
+    await passStart(world);
     expect(pool()).toEqual(['dm_one', 'dm_two', 'ctf_three']);
     expect(startedPost()).toMatch(/Maps, by vote: dm/);
     for (const match of liveMatches(world))
@@ -98,7 +104,9 @@ describe('the maps', () => {
     await begin();
     await propose(players[0], 'ctf_one');
     await propose(players[1], 'ctf_two');
-    await start();
+    await openVoting();
+    await voteMaps(players[2], 'ctf_one', 'ctf_two');
+    await passStart(world);
     expect(pool()).toBeUndefined();
     expect(startedPost()).not.toContain('Maps');
   });
@@ -113,7 +121,7 @@ describe('the maps', () => {
     );
     await undo(world, deputy, postWith(world, 'out of the vote'));
     await world.advance(MESSAGE_UPDATE_MS);
-    expect(statusFields(statusMessage(world)).Maps).toContain('` 1` ctf');
+    expect(statusFields(statusMessage(world)).Maps).toContain('• ctf');
   });
 
   describe('attacks', () => {
@@ -127,15 +135,16 @@ describe('the maps', () => {
       }
       expect((await bob.sendSelect(panel, `t:${id()}:mp`, ['ctf_one'])).content).toContain('proposed already');
       expect((await ann.sendSelect(panel, `t:${id()}:mp`, ['ctf_two'])).content).toContain('You have proposed');
+      await openVoting([bob]);
       expect((await bob.sendSelect(panel, `t:${id()}:mv`, ['ctf_one', 'ctf_one', 'ctf_one'])).message).not.toBeNull();
       expect((await bob.sendSelect(panel, `t:${id()}:mv`, ['ctf_two'])).content).toContain('not in the vote');
       expect(activeTournament(world).meta.mapVote).toMatchObject({
         proposals: [{ map: 'ctf_one', by: ann.id }],
-        votes: { [ann.id]: ['ctf_one'], [bob.id]: ['ctf_one'] },
+        votes: { [bob.id]: ['ctf_one'] },
       });
     });
 
-    it('signing up again gives no second proposal and no second vote; who withdrew keeps theirs but adds nothing', async () => {
+    it('signing up again gives no second proposal and no second vote; the map of who withdrew stays, their vote does not', async () => {
       await begin();
       const [ann, bob] = players;
       await propose(ann, 'ctf_one');
@@ -144,13 +153,19 @@ describe('the maps', () => {
       expect((await ann.sendSelect(panel, `t:${id()}:mv`, [])).content).toContain('Enrol first');
       expect((await ann.sendSelect(panel, `t:${id()}:mp`, ['ctf_two'])).content).toContain('Enrol first');
       await world.advance(MESSAGE_UPDATE_MS);
-      expect(statusFields(statusMessage(world)).Maps).toContain('` 1` ctf');
+      expect(statusFields(statusMessage(world)).Maps).toContain('• ctf');
       await enrol(world, [ann]);
       expect((await ann.sendSelect(panel, `t:${id()}:mp`, ['ctf_two'])).content).toContain('You have proposed');
+      await openVoting([ann, bob]);
       await voteMaps(ann, 'ctf_one');
       await voteMaps(bob, 'ctf_one');
       await world.advance(MESSAGE_UPDATE_MS);
       expect(statusFields(statusMessage(world)).Maps).toContain('` 2` ctf');
+      await withdraw(world, ann);
+      await enrol(world, [ann]);
+      expect((await ann.sendSelect(panel, `t:${id()}:mv`, ['ctf_one'])).content).toContain('Check in first');
+      await world.advance(MESSAGE_UPDATE_MS);
+      expect(statusFields(statusMessage(world)).Maps).toContain('` 1` ctf');
     });
 
     it('sock puppets that voted, withdrew and left the server do not count, nor do those the council removed', async () => {
@@ -163,23 +178,25 @@ describe('the maps', () => {
       await propose(players[2], 'ctf_three');
       await propose(players[5], 'dm_one');
       const [, ...puppets] = players.slice(5);
+      await openVoting();
+      for (const player of players.slice(0, 3)) await voteMaps(player, 'ctf_one', 'ctf_two', 'ctf_three');
       for (const puppet of puppets) await voteMaps(puppet, 'dm_one');
       for (const puppet of [players[5], ...puppets.slice(0, 2)]) {
         await withdraw(world, puppet);
         puppet.leaveGuild();
       }
       await decide(world, judge, 'Players & teams', ['s4', 'Remove: banned']);
-      await start(players.slice(0, 5));
+      await passStart(world);
       expect(pool()).toEqual(['ctf_one', 'ctf_two', 'ctf_three']);
     });
 
-    it('nothing counts after the start time, not even in the seconds before the tick closes check-in', async () => {
+    it('nothing counts once check-in is over, not even in the seconds before the tick closes it', async () => {
       await begin();
       await propose(players[0], 'ctf_one');
       const panel = await openMaps(players[1]);
       await startNow(world);
       await checkIn(world, players);
-      await world.advance(activeTournament(world).meta.startAt - Date.now());
+      await world.advance(drawsAt(world) - Date.now());
       const late = await Promise.all([
         players[1].sendSelect(panel, `t:${id()}:mv`, ['ctf_one']),
         players[1].sendSelect(panel, `t:${id()}:mp`, ['ctf_two']),
@@ -205,7 +222,9 @@ describe('the maps needed for a chosen pool', () => {
     await undo(world, deputy, postWith(world, 'maps with votes needed for a chosen pool: 2'));
     expect((await openMaps(ann)).content).toContain('With fewer than 3 it is the usual pool');
     await decide(world, judge, 'Settings', ['base', 'minVotedMaps', '=2']);
-    await start();
+    await openVoting();
+    await voteMaps(ann, 'ctf_one', 'dm_two');
+    await passStart(world);
     expect(pool()).toEqual(['ctf_one', 'dm_two']);
   });
 
@@ -213,7 +232,9 @@ describe('the maps needed for a chosen pool', () => {
     await begin(NAMES);
     await propose(players[0], 'ctf_one');
     await propose(players[1], 'dm_two');
-    await start();
+    await openVoting();
+    await voteMaps(players[0], 'ctf_one', 'dm_two');
+    await passStart(world);
     expect(pool()).toBeUndefined();
   });
 });
@@ -546,8 +567,14 @@ it('proposals of players who withdrew (and took their vote back) leave room for 
   world = await startWithOneVote();
   const maps = Array.from({ length: 30 }, (_, n) => `map_${n}`);
   const meta = {
+    phase: 'registration',
+    startAt: 100,
+    checkinOpensAt: 50,
     enrolments: Object.fromEntries(
-      Array.from({ length: 30 }, (_, n) => [`p${n}`, { playerId: `p${n}`, status: n < 25 ? 'withdrawn' : 'enrolled' }]),
+      Array.from({ length: 30 }, (_, n) => [
+        `p${n}`,
+        { playerId: `p${n}`, status: n < 25 ? 'withdrawn' : 'enrolled', checkedInAt: 1 },
+      ]),
     ),
     mapVote: { proposals: maps.slice(0, 25).map((map, n) => ({ map, by: `p${n}`, at: n })), votes: {} },
   } as never;
@@ -558,11 +585,15 @@ it('proposals of players who withdrew (and took their vote back) leave room for 
   const full = { ...(meta as object), mapVote: { ...(meta as any).mapVote, votes } } as never;
   expect(proposeMap(full, 'p25', 'map_25', maps, 1)).toEqual({ ok: false, refusal: 'tooMany' });
   // A menu changes only the votes for the maps it offers.
-  const more = { ...(full as any), mapVote: { proposals: maps.map((map, n) => ({ map, by: `p${n}`, at: n })), votes } };
+  const more = {
+    ...(full as any),
+    phase: 'checkin',
+    mapVote: { proposals: maps.map((map, n) => ({ map, by: `p${n}`, at: n })), votes },
+  };
   expect(mapMenus(more).map(({ from, maps: offered }) => [from, offered.length])).toEqual([
     [0, 25],
     [25, 5],
   ]);
-  const voted = voteMapsPure(more, 'p26', ['map_27'], mapMenus(more)[1].maps);
+  const voted = voteMapsPure(more, 'p26', ['map_27'], 60, mapMenus(more)[1].maps);
   expect(voted.ok && voted.meta.mapVote!.votes.p26).toEqual([...maps.slice(0, 25), 'map_27']);
 });

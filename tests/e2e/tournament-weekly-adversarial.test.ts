@@ -1,6 +1,7 @@
 /** Players who are not in the council try to break or bend the weekly cycle; and four weeks in a row. */
 import { InteractionResult, ScriptedPlayer, World } from '../emulator';
 import {
+  GRACE_MS,
   activeTournament,
   checkIn,
   createTournament,
@@ -239,7 +240,7 @@ describe('the number and the one tournament at a time', () => {
     await passClose(world);
     // The time of the fakes won, so the honest voters are not signed up: they were not there for it.
     for (const player of honest) expect(activeTournament(world).meta.enrolments[player.id]).toBeUndefined();
-    await advanceTo(world, FRIDAY_20 + 2 * MINUTE);
+    await advanceTo(world, FRIDAY_20 + GRACE_MS + 2 * MINUTE);
     expect(lastTournament(world).meta.phase).toBe('cancelled');
     await world.advance(10 * MINUTE);
     expect(pollOf(world)).toMatchObject({ state: 'open', votes: {} });
@@ -258,9 +259,9 @@ it('four weeks in a row: played, skipped, played over a restart in the poll, pla
     await passClose(world);
     const { startAt } = activeTournament(world).meta;
     expect(startAt).toBe(slot);
-    await advanceTo(world, startAt - 20 * MINUTE);
+    await advanceTo(world, startAt - 10 * MINUTE);
     await checkIn(world, players);
-    await advanceTo(world, startAt + TICK_MS + 2000);
+    await advanceTo(world, startAt + GRACE_MS + TICK_MS + 2000);
     expect(activeTournament(world).meta.phase).toBe('running');
     if (restart === 'match') {
       await playMatch(world, liveMatches(world)[0], 'red');

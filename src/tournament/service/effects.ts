@@ -6,8 +6,10 @@
 import { inlineName } from '../format';
 import { setBarred, setClosed } from './election';
 import { setMapRemoved } from './map_vote';
-import type { ServiceMeta } from './meta';
+import { graceMinutesOf, ServiceMeta } from './meta';
+import { withGrace } from './start_times';
 import { mention } from '../../utils/test_players';
+import { plural } from '../../utils/text';
 import { dissolveTeam, membersOf, PremadeTeam, restoreTeam, teamById } from './teams';
 
 export type CouncilEffect =
@@ -18,7 +20,9 @@ export type CouncilEffect =
   | { kind: 'electionClosed' | 'electionReopened' }
   | { kind: 'candidateOut' | 'candidateBack'; playerId: string }
   /** Out of the queues, or free to join them, whatever the tournament would say. Works by standing, see queue_hold.ts. */
-  | { kind: 'queueLocked' | 'queueReleased'; playerId: string };
+  | { kind: 'queueLocked' | 'queueReleased'; playerId: string }
+  /** How long after the start check-in closes. */
+  | { kind: 'graceSet'; from: number; to: number };
 
 export function describeEffect(effect: CouncilEffect): string {
   switch (effect.kind) {
@@ -42,6 +46,8 @@ export function describeEffect(effect: CouncilEffect): string {
       return `locked ${mention(effect.playerId)} out of the queues until the tournament is over`;
     case 'queueReleased':
       return `released ${mention(effect.playerId)} for the queues`;
+    case 'graceSet':
+      return `set the time to check in after the start to **${plural(effect.to, 'minute')}** (it was ${effect.from})`;
   }
 }
 
@@ -72,11 +78,18 @@ export function inverseOf(effect: CouncilEffect, meta: ServiceMeta): CouncilEffe
       return { ...effect, kind: 'queueReleased' };
     case 'queueReleased':
       return { ...effect, kind: 'queueLocked' };
+    case 'graceSet':
+      return { kind: 'graceSet', from: graceMinutesOf(meta), to: effect.from };
   }
 }
 
 /** Null: not possible (any more). */
-export function applyEffect(effect: CouncilEffect, meta: ServiceMeta, rules: { teamSize: number }): ServiceMeta | null {
+export function applyEffect(
+  effect: CouncilEffect,
+  meta: ServiceMeta,
+  rules: { teamSize: number },
+  now: number,
+): ServiceMeta | null {
   switch (effect.kind) {
     case 'teamDissolved':
       return dissolveTeam(meta, effect.team.id);
@@ -95,6 +108,8 @@ export function applyEffect(effect: CouncilEffect, meta: ServiceMeta, rules: { t
     case 'queueReleased':
       // The record of the decision is all there is to it.
       return meta.phase === 'running' ? meta : null;
+    case 'graceSet':
+      return effect.to === graceMinutesOf(meta) ? null : withGrace(meta, effect.to, now);
   }
 }
 

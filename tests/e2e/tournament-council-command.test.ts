@@ -6,6 +6,7 @@ import { PermissionFlagsBits } from 'discord.js';
 import { InteractionResult, ScriptedPlayer, World } from '../emulator';
 import { appoint, auditPosts, decide, dismiss, lastPost, postWith, undo } from './council_helpers';
 import {
+  drawsAt,
   activeTournament,
   checkIn,
   councilChannel,
@@ -315,7 +316,7 @@ describe('attacks on /tournament_council', () => {
     ]);
     await startNow(world);
     await checkIn(world, players);
-    const toStart = activeTournament(world).meta.startAt - Date.now();
+    const toStart = drawsAt(world) - Date.now();
     await world.advance(Math.max(0, toStart - 1000));
     await Promise.all([
       world.advance(TICK_MS + 1000),

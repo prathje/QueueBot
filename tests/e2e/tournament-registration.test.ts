@@ -7,6 +7,7 @@ import type { GamemodeConfig } from '../../src/types';
 import { ScriptedPlayer, TEST_GAMEMODES, World } from '../emulator';
 import { CLOSE_DELAY_MS, MESSAGE_UPDATE_MS, findMatch, isBlocked, joinQueue, letReadyUpTimeOut } from './helpers';
 import {
+  FIRST_MATCHES_AT,
   activeTournament,
   CHECKIN_AT,
   councilChannel,
@@ -65,7 +66,8 @@ describe('creating a tournament', () => {
         `Created **Test Cup** for Duel Arena: registration is open in <#${weeklyChannel(world).id}>.`,
         `**Start:** <t:${seconds(START_AT)}:F> (<t:${seconds(START_AT)}:R>) — you typed \`2026-01-17 19:30\`, read as ` +
           'Europe/Berlin time. This line shows it in your own time zone: check that it is what you meant.',
-        `**Check-in opens:** <t:${seconds(CHECKIN_AT)}:f> (30 minutes before).`,
+        `**Check-in:** <t:${seconds(CHECKIN_AT)}:f> (15 minutes before) to <t:${seconds(FIRST_MATCHES_AT)}:t> ` +
+          '(5 minutes after); then the teams are drawn and the first matches start.',
         'Teams of 2, at least 4 teams, rated.',
       ].join('\n'),
     );
@@ -103,7 +105,8 @@ describe('creating a tournament', () => {
       phase: 'registration',
       startAt: START_AT,
       checkinOpensAt: CHECKIN_AT,
-      checkinMinutes: 30,
+      checkinMinutes: 15,
+      graceMinutes: 5,
       timezone: 'Europe/Berlin',
       createdBy: admin.id,
       channels: {
@@ -347,11 +350,11 @@ describe('creating a tournament', () => {
     expect((await create({ team_size: 0 })).content).toBe('The team size has to be a whole number from 1 to 8.');
     expect((await create({ team_size: 99 })).content).toBe('The team size has to be a whole number from 1 to 8.');
     expect((await create({ team_size: 1.5 })).content).toBe('The team size has to be a whole number from 1 to 8.');
-    expect((await create({ checkin_minutes: 0 })).content).toBe(
-      'The check-in time has to be a whole number of minutes from 1 to 1440.',
+    expect((await create({ checkin_minutes: -1 })).content).toBe(
+      'The check-in time has to be a whole number of minutes from 0 to 1440.',
     );
     expect((await create({ checkin_minutes: 100000 })).content).toBe(
-      'The check-in time has to be a whole number of minutes from 1 to 1440.',
+      'The check-in time has to be a whole number of minutes from 0 to 1440.',
     );
     expect((await create({ name: 'x'.repeat(81) })).content).toBe('The name has to have 1 to 80 visible characters.');
     expect((await create({ name: '\u200b\u200b ' })).content).toBe('The name has to have 1 to 80 visible characters.');
@@ -933,7 +936,8 @@ describe('the status message', () => {
       [
         '**Rated**',
         `**Start:** <t:${seconds(START_AT)}:F> (<t:${seconds(START_AT)}:R>)`,
-        `**Check-in opens:** <t:${seconds(CHECKIN_AT)}:F> (<t:${seconds(CHECKIN_AT)}:R>)`,
+        `**Check-in:** <t:${seconds(CHECKIN_AT)}:t> to <t:${seconds(FIRST_MATCHES_AT)}:t> (opens <t:${seconds(CHECKIN_AT)}:R>)`,
+        `**First matches:** <t:${seconds(FIRST_MATCHES_AT)}:t>, when the teams are drawn`,
         '**Phase:** 🟢 Registration is open',
       ].join('\n'),
     );
@@ -941,6 +945,7 @@ describe('the status message', () => {
       'Format',
       'Enrolled (0 players, 0 teams)',
       'Waitlist (0)',
+      'Maps (the first 5 are played)',
       'Council election (3 seats, 3 votes needed)',
       'To run',
       'Layout',
@@ -949,13 +954,16 @@ describe('the status message', () => {
       Format: 'Teams of 2 · 10-minute maps · best of 1, final best of 3 · at most 2 h 30',
       Enrolled: '*Nobody yet.*',
       Waitlist: '*Empty.*',
+      Maps:
+        `**Proposals** until <t:${seconds(CHECKIN_AT)}:F> (<t:${seconds(CHECKIN_AT)}:R>). Voting from then to ` +
+        `<t:${seconds(FIRST_MATCHES_AT)}:t>, once you have checked in.\n*Nobody has proposed one yet.*`,
       'Council election': 'Nobody stands. If it stays so, the council does not change.',
       'To run': '⚠️ **8 more players needed to run** (at least 4 teams of 2).\n2 more players unlock another team.',
       Layout:
         '0 teams -> no layout yet, at least 4 teams are needed\nWith 4 teams: round robin, 3 rounds + final, about 1 h 31',
     });
     expect(message.embed?.footer?.text).toBe(
-      'Sign up alone or make a team. Who has no complete team is drafted at the start. You can withdraw until the start.',
+      'Sign up alone or make a team. Who has no complete team is drafted when check-in closes. You can withdraw until then.',
     );
     expect(message.buttons.map((button) => [button.label, button.customId, button.disabled])).toEqual([
       ['Enrol', `t:${record.id}:enrol`, false],
@@ -979,6 +987,7 @@ describe('the status message', () => {
       'Format',
       'Enrolled (4 players, 2 teams)',
       'Waitlist (1)',
+      'Maps (the first 5 are played)',
       'Council election (3 seats, 3 votes needed)',
       'To run',
       'Layout',

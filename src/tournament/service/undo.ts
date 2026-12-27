@@ -9,9 +9,9 @@ import { applyEffect, CouncilEffect, describeEffect, inverseOf, isBeforeStartOnl
 import { electionOf } from './election';
 import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment, isActive } from './enrolment';
 import { mapVoteOf } from './map_vote';
-import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
+import { closesAt, CouncilAction, graceMinutesOf, ServiceMeta, StartTimes } from './meta';
 import { holdOf } from './queue_hold';
-import { beforeStart, checkinsOf, moveStart, startTimesOf, withCheckins } from './start_times';
+import { beforeStart, checkinsOf, graceFrom, moveStart, startTimesOf, withCheckins, withGrace } from './start_times';
 import { membersOf, PremadeTeam, restoreWithTeam, teamById, teamsOf } from './teams';
 import { discordTimeWithRelative } from './time';
 import { mention } from '../../utils/test_players';
@@ -40,7 +40,10 @@ export type TakenBack =
       /** Without the record of the undo itself. */
       meta: ServiceMeta;
       /** What the record needs so that this undo can be undone. */
-      action: Pick<CouncilAction, 'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'effect' | 'checkins'>;
+      action: Pick<
+        CouncilAction,
+        'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'effect' | 'checkins' | 'mapVotes'
+      >;
       lines: string[];
       /** What it leads to, where `lines` and `action` do not tell: the confirm step is shown again when it changes. */
       print?: string;
@@ -120,6 +123,8 @@ const keyOf = (effect: CouncilEffect): string => {
     case 'queueLocked':
     case 'queueReleased':
       return `queue:${effect.playerId}`;
+    case 'graceSet':
+      return 'grace';
   }
 };
 
@@ -141,6 +146,8 @@ function applies(meta: ServiceMeta, effect: CouncilEffect): boolean {
     case 'queueLocked':
     case 'queueReleased':
       return holdOf(meta.council?.actions ?? [], effect.playerId) !== null;
+    case 'graceSet':
+      return graceMinutesOf(meta) === effect.to;
   }
 }
 
@@ -169,6 +176,8 @@ function settled(meta: ServiceMeta, effect: CouncilEffect): TakenBack {
     case 'queueLocked':
     case 'queueReleased':
       return tooLate(meta, null, 'It keeps nobody out of the queues any more.');
+    case 'graceSet':
+      return tooLate(meta, null, 'Check-in is closed.');
   }
 }
 
@@ -189,6 +198,7 @@ function takeBackEffect(
   const standing = after.filter(
     (action) => action.type === 'effect' && !action.undoneBy && action.effect && keyOf(action.effect) === key,
   );
+  if (decided.kind === 'graceSet') return takeBackGrace(meta, standing, after, now);
   const wanted = standing.length > 0;
   if (applies(meta, decided) === wanted) {
     return { meta, action: {}, lines: [stillStands(standing[standing.length - 1])] };
@@ -203,7 +213,7 @@ function takeBackEffect(
       effect = teamToRestore(meta, decided, after);
     }
   }
-  const applied = applyEffect(effect, meta, rules);
+  const applied = applyEffect(effect, meta, rules, now);
   const changed =
     applied && effect.kind === 'teamRestored' ? withFirstCaptain(applied, effect.team.id, after) : applied;
   if (!changed && effect.kind === 'teamRestored') {
@@ -231,6 +241,32 @@ function takeBackEffect(
     };
   }
   return { meta: changed, action: { effect }, lines: [`With this the council ${describeEffect(effect)}.`] };
+}
+
+/** The grace of the last decision about it that stands, else the one the tournament had before the first. */
+function takeBackGrace(
+  meta: ServiceMeta,
+  standing: readonly CouncilAction[],
+  after: readonly CouncilAction[],
+  now: number,
+): TakenBack {
+  const graceIn = (action: CouncilAction | undefined) => (action?.effect?.kind === 'graceSet' ? action.effect : null);
+  const last = standing[standing.length - 1];
+  const wanted = graceIn(last)?.to ?? graceIn(after.find((action) => graceIn(action)))?.from ?? graceMinutesOf(meta);
+  const from = graceMinutesOf(meta);
+  const to = graceFrom(meta, wanted, now);
+  if (to === from) return { meta, action: {}, lines: [stillStands(last)] };
+  const next = withGrace(meta, to, now);
+  return {
+    meta: next,
+    action: { effect: { kind: 'graceSet', from, to } },
+    lines: [
+      `Check-in then closes ${discordTimeWithRelative(closesAt(next))}` +
+        (to !== wanted ? ' (the old end has passed).' : '.'),
+    ],
+    // The old end may pass while somebody reads this: that is no other decision.
+    print: `grace:${wanted}`,
+  };
 }
 
 /** What stands about the queues of a player after an undo: another decision of the council, or the rule again. */
@@ -448,13 +484,25 @@ function takeBackMove(
   const checkins = checkinsOf(meta);
   const cleared = moved.phase === 'registration' && Object.keys(checkins).length > 0;
   if (moved.phase === 'checkin' && target.checkins) moved = withCheckins(moved, target.checkins);
+  if (moved.phase === 'checkin' && target.mapVotes) {
+    const vote = mapVoteOf(moved);
+    moved = { ...moved, mapVote: { ...vote, votes: { ...target.mapVotes, ...vote.votes } } };
+  }
+  const mapVotes = moved.phase === 'registration' && meta.phase === 'checkin' ? mapVoteOf(meta).votes : {};
   return {
     meta: moved,
-    action: { before: startTimesOf(meta), after: startTimesOf(moved), ...(cleared ? { checkins } : {}) },
+    action: {
+      before: startTimesOf(meta),
+      after: startTimesOf(moved),
+      ...(cleared ? { checkins } : {}),
+      ...(Object.keys(mapVotes).length > 0 ? { mapVotes } : {}),
+    },
     lines: [
       `The start is then ${discordTimeWithRelative(moved.startAt)}` +
         (moved.startAt !== is.startAt ? ' (the old time has passed).' : '.'),
-      ...(cleared ? ['Check-in closes until then: everybody has to check in again.'] : []),
+      ...(cleared
+        ? ['Check-in closes until then: everybody has to check in again, and the votes for the maps start anew.']
+        : []),
       'It is announced in the weekly channel, and everybody who signed up gets a DM.',
     ],
   };

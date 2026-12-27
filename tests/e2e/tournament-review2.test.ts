@@ -602,11 +602,21 @@ describe('who is kept out of the queues (D3, A5, A6)', () => {
 });
 
 describe('the start after a downtime of the bot (D5)', () => {
-  /** Starts at 14:00 Berlin time, one hour after the world begins; check-in opens at 13:30. */
+  /**
+   * Starts at 14:00 Berlin time, one hour after the world begins; check-in opens at 13:30 and closes at 14:00, as in
+   * tournaments from before the time to check in after the start. tournament-checkin.test.ts has the window around it.
+   */
   const START = NOW + 60 * MINUTE;
   const setUp = async (options: WorldOptions = {}): Promise<void> => {
     await start(8, options);
-    await createTournament(world, { name: 'Cup', team_size: 2, rated: false, start: '2026-01-10 14:00' });
+    await createTournament(world, {
+      name: 'Cup',
+      team_size: 2,
+      rated: false,
+      start: '2026-01-10 14:00',
+      checkin_minutes: 30,
+      grace_minutes: 0,
+    });
     await enrol(world, players);
     // The DMs about the list have gone out.
     await world.advance(2 * MINUTE);

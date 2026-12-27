@@ -151,6 +151,8 @@ export interface TimeLabelInput {
   /** Start of the tournament. */
   startAt?: number;
   checkinOpensAt?: number;
+  /** When it closes, if that is not the start. */
+  checkinClosesAt?: number;
   /** By round, 1-based. */
   roundStarts?: Record<number, StartTime>;
   finalStart?: StartTime;
@@ -170,7 +172,7 @@ export interface TimeLabels {
 
 /** All the time texts of the images of one tournament. What is not given (or not a timestamp) is left out. */
 export function buildTimeLabels(input: TimeLabelInput): TimeLabels {
-  const { timeZone, now, startAt, checkinOpensAt, finalStart, expectedEnd } = input;
+  const { timeZone, now, startAt, checkinOpensAt, checkinClosesAt, finalStart, expectedEnd } = input;
 
   /** For the narrow head of a round: "20:19 CET", and "~20:38 CET" for an estimate. */
   const compact = (start: StartTime | undefined): string => {
@@ -204,12 +206,20 @@ export function buildTimeLabels(input: TimeLabelInput): TimeLabels {
   const footer = [updated && `Updated ${updated}`, input.footerNote].filter(Boolean).join(' · ');
   if (footer) labels.footer = footer;
 
-  let checkin = '';
-  if (isTimestamp(checkinOpensAt)) {
-    const onTheDay = isTimestamp(startAt) && sameDay(startAt, checkinOpensAt, timeZone);
-    checkin = onTheDay ? formatClock(checkinOpensAt, timeZone) : formatDateTime(checkinOpensAt, timeZone, now);
-  }
-  const startText = [labels.start, checkin && `check-in opens ${checkin}`].filter(Boolean).join(' · ');
+  /** The clock alone on the day of the start, else with the date. */
+  const near = (at: number | undefined): string => {
+    if (!isTimestamp(at)) return '';
+    const onTheDay = isTimestamp(startAt) && sameDay(startAt, at, timeZone);
+    return onTheDay ? formatClock(at, timeZone) : formatDateTime(at, timeZone, now);
+  };
+  const [opens, closes] = [near(checkinOpensAt), near(checkinClosesAt)];
+  const checkin =
+    opens && closes
+      ? `check-in ${opens} to ${closes}`
+      : opens
+        ? `check-in opens ${opens}`
+        : closes && `check-in closes ${closes}`;
+  const startText = [labels.start, checkin].filter(Boolean).join(' · ');
   return {
     labels,
     registration: { ...(startText ? { startText } : {}), ...(footer ? { footer } : {}) },

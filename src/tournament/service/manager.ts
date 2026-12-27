@@ -29,6 +29,7 @@ import type { TournamentStore } from '../storage/types';
 import type { TournamentPorts } from './ports';
 import type { TournamentImageRenderer } from './images';
 import { BUTTON_PREFIX } from './ids';
+import { closesAt, graceMinutesOf } from './meta';
 import { settingsOf, TEXT } from './render';
 import type { CouncilInteraction } from './council';
 import { ButtonReply, Clock, SIM_ACTIONS, systemClock, TournamentService } from './service';
@@ -515,6 +516,7 @@ export class TournamentManager {
         const teamSize = interaction.options.getInteger('team_size') ?? undefined;
         const rated = interaction.options.getBoolean('rated') ?? undefined;
         const checkinMinutes = interaction.options.getInteger('checkin_minutes') ?? undefined;
+        const graceMinutes = interaction.options.getInteger('grace_minutes') ?? undefined;
         const created = await service.create({
           kind: 'manual',
           startAt: start.at,
@@ -524,6 +526,7 @@ export class TournamentManager {
           ...(teamSize !== undefined ? { teamSize } : {}),
           ...(rated !== undefined ? { rated } : {}),
           ...(checkinMinutes !== undefined ? { checkinMinutes } : {}),
+          ...(graceMinutes !== undefined ? { graceMinutes } : {}),
         });
         if (!created.ok) {
           await answer(created.error);
@@ -540,7 +543,9 @@ export class TournamentManager {
               (start.ambiguous
                 ? ' That hour exists twice on this day (the clocks go back); the earlier one was taken.'
                 : ''),
-            `**Check-in opens:** ${discordTime(meta.checkinOpensAt, 'f')} (${plural(meta.checkinMinutes, 'minute')} before).`,
+            `**Check-in:** ${discordTime(meta.checkinOpensAt, 'f')} (${plural(meta.checkinMinutes, 'minute')} before) to ` +
+              `${discordTime(closesAt(meta), 't')} (${plural(graceMinutesOf(meta), 'minute')} after); then the teams are ` +
+              'drawn and the first matches start.',
             `${settings.teamSize === 1 ? '1v1' : `Teams of ${settings.teamSize}`}, at least ${plural(settings.minTeams, 'team')}, ` +
               `${settings.rated ? 'rated' : '**unrated** (a test)'}.`,
           ].join('\n'),
@@ -602,7 +607,8 @@ export class TournamentManager {
         await answer(
           `**${inlineName(moved.value.record.name, 100)}** now starts ${discordTimeWithRelative(moved.value.meta.startAt)}. ` +
             `Check-in is open in <#${moved.value.meta.channels.weeklyChannelId}>: everybody who wants to play has to ` +
-            'press **Check in** before the start.',
+            `press **Check in** before ${discordTime(closesAt(moved.value.meta), 't')}, when the teams are drawn and the ` +
+            'first matches start.',
         );
         return;
       }

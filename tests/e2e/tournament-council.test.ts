@@ -22,6 +22,10 @@ import {
 } from './council_helpers';
 import { MESSAGE_UPDATE_MS, startMatch, vote } from './helpers';
 import {
+  passStart,
+  drawsAt,
+  FIRST_MATCHES_AT,
+  GRACE_MS,
   activeTournament,
   checkIn,
   CLOSE_MS,
@@ -495,7 +499,7 @@ describe('settings', () => {
     await enrol(world, players);
     await startNow(world);
     await checkIn(world, players);
-    await world.advance(5 * MINUTE + TICK_MS + MESSAGE_UPDATE_MS);
+    await passStart(world);
     await playRound();
     // No break: the second round follows at once.
     expect(stateOf(world).rounds[1].scheduledStart - stateOf(world).rounds[1].pairedAt).toBe(0);
@@ -613,7 +617,7 @@ describe('the course of the tournament', () => {
     const { meta } = activeTournament(world);
     expect(meta.phase).toBe('checkin');
     await checkIn(world, players);
-    await world.advance(11 * MINUTE);
+    await world.advance(11 * MINUTE + GRACE_MS);
     expect(activeTournament(world).meta.phase).toBe('running');
   });
 
@@ -725,7 +729,7 @@ describe('the audit log', () => {
     await enrol(world, players);
     // The bot is away for all of check-in and a bit longer.
     await world.killBot();
-    await world.advance(START_AT + MINUTE - Date.now());
+    await world.advance(FIRST_MATCHES_AT + MINUTE - Date.now());
     await world.boot();
     await world.advance(TICK_MS);
     const post = postWith(world, 'moved the start');
@@ -737,7 +741,7 @@ describe('the audit log', () => {
     const { startAt } = activeTournament(world).meta;
     expect(startAt - Date.now()).toBeLessThanOrEqual(10 * MINUTE);
     await checkIn(world, players);
-    await world.advance(startAt - Date.now() + TICK_MS);
+    await world.advance(drawsAt(world) - Date.now() + TICK_MS);
     expect(activeTournament(world).meta.phase).toBe('running');
   });
 

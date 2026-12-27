@@ -6,6 +6,7 @@
  *
  * The attacks on the sign-up are in tournament-adversarial.test.ts.
  */
+import { closesAt } from '../../src/tournament/service/meta';
 import { encounterOutcome } from '../../src/tournament/encounter';
 import { getFinalRanking } from '../../src/tournament/queries';
 import { tournamentBlockJoinRefusal } from '../../src/services/players';
@@ -37,6 +38,7 @@ import {
 } from './helpers';
 import { fillOpenPlace } from './council_helpers';
 import {
+  drawsAt,
   RESULT_STAYS_MS,
   activeTournament,
   checkIn,
@@ -972,7 +974,7 @@ describe('check-in', () => {
       for (const playerId of [...teams, ...state.standby]) {
         expect(['enrolled', 'waitlisted']).toContain(enrolments[playerId].status);
         expect(enrolments[playerId].checkedInAt).toEqual(expect.any(Number));
-        expect(enrolments[playerId].checkedInAt).toBeLessThan(stored.meta.startAt);
+        expect(enrolments[playerId].checkedInAt).toBeLessThan(closesAt(stored.meta));
       }
       for (const playerId of dropped) expect(enrolments[playerId].checkedInAt ?? null).toBeNull();
       const signedUp = Object.values(enrolments).filter((one) => ['enrolled', 'waitlisted'].includes(one.status));
@@ -1004,15 +1006,15 @@ describe('check-in', () => {
       await checkIn(world, players.slice(0, 10));
     });
 
-    // The tick that drafts runs in the same millisecond as the start. Timers of one moment fire in the order they
+    // The tick that drafts runs in the same millisecond in which check-in closes. Timers of one moment fire in the order they
     // were set, so a storm that is set before the last tick (30 s earlier) comes before it, a later one after it.
     it.each([
-      ['a millisecond before the start', 1, 1],
-      ['in the millisecond of the start, before the tick', 0, 2 * TICK_MS],
-      ['in the millisecond of the start, after the tick began', 0, 1],
+      ['a millisecond before the draw', 1, 1],
+      ['in the millisecond of the draw, before the tick', 0, 2 * TICK_MS],
+      ['in the millisecond of the draw, after the tick began', 0, 1],
     ])('%s', async (_, before, setAhead) => {
-      const { startAt } = activeTournament(world).meta;
-      await world.advance(startAt - before - setAhead - Date.now());
+      const draws = drawsAt(world);
+      await world.advance(draws - before - setAhead - Date.now());
       expect(activeTournament(world).meta.phase).toBe('checkin');
       let clicks: Promise<InteractionResult>[] = [];
       setTimeout(() => (clicks = storm()), setAhead);
@@ -1029,7 +1031,7 @@ describe('check-in', () => {
     });
 
     it('while the draft is being stored by a slow store: all of them are too late', async () => {
-      const { startAt } = activeTournament(world).meta;
+      const draws = drawsAt(world);
       const list = () =>
         Object.values(activeTournament(world).meta.enrolments).map(({ playerId, status, seq, checkedInAt }) => ({
           playerId,
@@ -1038,7 +1040,7 @@ describe('check-in', () => {
           checkedInAt,
         }));
       const enrolments = list();
-      await world.advance(startAt - 1 - Date.now());
+      await world.advance(draws - 1 - Date.now());
       const gate = world.tournamentStore.pause('appendEvents');
       const clock = world.advance(TICK_MS);
       await gate.reached;
@@ -1148,6 +1150,7 @@ describe('the queues while a tournament is played', () => {
       gamemodeId: 'duel',
     });
     // On to a moment when mallory has no match in either of them.
+    for (const match of liveMatches(world, 'solo')) await playMatch(world, match, 'red');
     for (const match of liveMatches(world, 'duel')) await playMatch(world, match, 'red');
     await world.advance(CLOSE_MS + MESSAGE_UPDATE_MS);
     expect(world.playerDoc(mallory)?.currentMatch).toBeNull();

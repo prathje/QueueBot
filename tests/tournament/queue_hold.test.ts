@@ -22,7 +22,7 @@ const running = (): ServiceMeta => ({
 
 const decide = (meta: ServiceMeta, kind: 'queueLocked' | 'queueReleased', playerId: string): ServiceMeta => {
   const effect: CouncilEffect = { kind, playerId };
-  return withAction(applyEffect(effect, meta, RULES)!, { at: 1, by: 'judge', type: 'effect', effect });
+  return withAction(applyEffect(effect, meta, RULES, 1)!, { at: 1, by: 'judge', type: 'effect', effect });
 };
 
 const undo = (meta: ServiceMeta, id: string): ServiceMeta => {
@@ -71,7 +71,7 @@ describe('locking and releasing players for the queues', () => {
 
   it('is refused when the tournament is over, also the undo', () => {
     const over: ServiceMeta = { ...decide(running(), 'queueLocked', 'a'), phase: 'completed' };
-    expect(applyEffect({ kind: 'queueLocked', playerId: 'a' }, over, RULES)).toBeNull();
+    expect(applyEffect({ kind: 'queueLocked', playerId: 'a' }, over, RULES, 1)).toBeNull();
     expect(takeBack(over, 'm1', RULES, 1)).toMatchObject({ refusal: expect.stringContaining('is over') });
   });
 

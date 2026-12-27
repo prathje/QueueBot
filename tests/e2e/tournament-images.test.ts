@@ -152,6 +152,7 @@ describe('the message around the pictures', () => {
     expect(statusFieldNames(message)).toEqual([
       'Format',
       'Players',
+      'Maps (the first 5 are played)',
       'Council election (3 seats, 3 votes needed)',
       'To run',
     ]);
@@ -303,6 +304,7 @@ describe('without a picture', () => {
     expect(statusFieldNames(message)).toEqual([
       'Format',
       'Players',
+      'Maps (the first 5 are played)',
       'Council election (3 seats, 3 votes needed)',
       'To run',
     ]);
@@ -490,7 +492,7 @@ it('the sign-up picture shows who made a team, and says how the others get one',
   await createTournament(world, { ...ONES, team_size: 2 });
   await enrol(world, players);
   await world.advance(UPLOAD_MS);
-  expect(list().footer).toContain('complete teams stay together, the rest is drafted at the start');
+  expect(list().footer).toContain('complete teams stay together, the rest is drafted when check-in closes');
   const { id } = activeTournament(world).record;
   await players[0].sendModal(weeklyChannel(world), `t:${id}:tn`, { name: 'Night Shift' });
   await world.advance(UPLOAD_MS);
@@ -513,5 +515,5 @@ it('without premade teams the sign-up picture says that all teams are drafted', 
   await enrol(world, world.players(...names(2)));
   await world.advance(UPLOAD_MS);
   expect(list().teams).toBeUndefined();
-  expect(list().footer).toContain('teams of 2 are drafted at the start');
+  expect(list().footer).toContain('teams of 2 are drafted when check-in closes');
 });

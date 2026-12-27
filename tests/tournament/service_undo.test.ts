@@ -84,7 +84,7 @@ function remove(meta: ServiceMeta, type: 'removed' | 'readmitted', playerId: str
   return decide(meta, changed, { at, type, playerId, enrolment, ...(team ? { team } : {}) });
 }
 const effect = (meta: ServiceMeta, what: CouncilEffect, at: number): ServiceMeta | null =>
-  decide(meta, applyEffect(what, meta, RULES), { at, type: 'effect', effect: what });
+  decide(meta, applyEffect(what, meta, RULES, 1), { at, type: 'effect', effect: what });
 const dissolve = (meta: ServiceMeta, at: number): ServiceMeta | null => {
   const team = teamById(meta, 'p1');
   const members = membersOf(meta, 'p1').map((member) => member.playerId);

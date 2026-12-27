@@ -228,6 +228,14 @@ it('the start of a large tournament: maps and council are named, no mention is c
   }
   await startNow(world);
   await checkIn(world, players.slice(0, 50));
+  for (const map of ['dm_one', 'dm_two', 'ctf_one']) {
+    const { proposals } = activeTournament(world).meta.mapVote!;
+    await players[proposals.findIndex((proposal) => proposal.map === map)].sendSelect(
+      statusMessage(world),
+      `t:${id}:mv`,
+      ['dm_one', 'dm_two', 'ctf_one'],
+    );
+  }
   await passStart(world);
   const winners = lastTournament(world).meta.election!.result!.winners.map((winner) => winner.playerId);
   expect(winners).toHaveLength(3);

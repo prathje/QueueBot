@@ -35,8 +35,8 @@ import { resolveSettings } from '../settings';
 import type { TournamentRecord } from '../storage/types';
 import type { TournamentState } from '../types';
 import { MAX_NAME_LENGTH } from './limits';
-import type { ServiceMeta } from './meta';
-import { registrationHint, rosterOf, settingsLevelsOf, settingsOf, signUpOpen } from './render';
+import { closesAt, graceMinutesOf, ServiceMeta } from './meta';
+import { drawnWhen, registrationHint, rosterOf, settingsLevelsOf, settingsOf, signUpOpen } from './render';
 import { runSettingsOf } from './running';
 import { allTeams, MAX_TEAM_NAME, membersOf, teamOfPlayer } from './teams';
 import { plural } from '../../utils/text';
@@ -164,6 +164,7 @@ export function registrationImages(input: RegistrationImageInput): ImageSet {
       teams,
       plan && [plan.format, plan.rounds, plan.teamCount],
       meta.startAt,
+      ...(graceMinutesOf(meta) > 0 ? [closesAt(meta)] : []),
       checkin ? null : meta.checkinOpensAt,
       meta.timezone,
     ]),
@@ -178,11 +179,11 @@ export function registrationImages(input: RegistrationImageInput): ImageSet {
             : {}),
       });
       const footerNote = checkin
-        ? 'who has not checked in at the start is out'
+        ? `who has not checked in ${drawnWhen(meta)} is out`
         : settings.teamSize > 1
           ? premade
-            ? 'complete teams stay together, the rest is drafted at the start'
-            : `teams of ${settings.teamSize} are drafted at the start`
+            ? `complete teams stay together, the rest is drafted ${drawnWhen(meta)}`
+            : `teams of ${settings.teamSize} are drafted ${drawnWhen(meta)}`
           : undefined;
       const list = await renderer.registration({
         title,
@@ -205,6 +206,7 @@ export function registrationImages(input: RegistrationImageInput): ImageSet {
         ...buildTimeLabels({
           ...time,
           ...(checkin ? {} : { checkinOpensAt: meta.checkinOpensAt }),
+          ...(graceMinutesOf(meta) > 0 ? { checkinClosesAt: closesAt(meta) } : {}),
           ...(footerNote ? { footerNote } : {}),
         }).registration,
       });
@@ -218,8 +220,8 @@ export function registrationImages(input: RegistrationImageInput): ImageSet {
             finalBestOf: resolveSettings(levels, { stage: 'final' }).bestOf,
             labels: buildTimeLabels({
               ...time,
-              roundStarts: { 1: meta.startAt },
-              expectedEnd: meta.startAt + plan.estimatedMinutes * MINUTE,
+              roundStarts: { 1: { at: closesAt(meta), estimated: false } },
+              expectedEnd: closesAt(meta) + plan.estimatedMinutes * MINUTE,
               footerNote: 'the bracket follows the number of teams that are signed up',
             }).labels,
           }),
@@ -246,7 +248,12 @@ export function overviewImages(input: OverviewImageInput): ImageSet {
   const over = getPhase(state) === 'completed';
   const schedule = getSchedule(state, now);
   const times = schedule ? timesFromSchedule(schedule) : {};
-  const time: TimeLabelInput = { timeZone: meta.timezone, now, startAt: meta.run?.startedAt ?? meta.startAt, ...times };
+  const time: TimeLabelInput = {
+    timeZone: meta.timezone,
+    now,
+    startAt: graceMinutesOf(meta) > 0 ? meta.startAt : (meta.run?.startedAt ?? meta.startAt),
+    ...times,
+  };
 
   const fixed = (start: StartTime | undefined): start is StartTime =>
     start !== undefined && (typeof start === 'number' || !start.estimated);

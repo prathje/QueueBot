@@ -16,7 +16,7 @@ import type { GameScore, Rng, Side, TournamentState } from '../types';
 import { isTestPlayer, TEST_PLAYER_MARK, testPlayerId } from '../../utils/test_players';
 import { candidatesOf, elect, electionOf, stand, voteOf } from './election';
 import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment, markNotified, resettle } from './enrolment';
-import { mapVoteOf, mapVotesOf, openProposals, proposeMap, voteMaps } from './map_vote';
+import { mapVoteOf, mapVotesOf, openProposals, proposalsOpen, proposeMap, voteMaps, votingOpen } from './map_vote';
 import type { ServiceMeta } from './meta';
 import type { SimPlan } from './ports';
 import { settingsLevelsOf } from './render';
@@ -169,7 +169,7 @@ export interface PlayAlong {
 
 /**
  * What the sims do before the start, applied to every change of the data: they check in as soon as they can, the
- * first of them propose a map each, all vote on the maps, one stands for the council, and they vote for the real
+ * first of them propose a map each while they can, all vote on the maps once they are checked in, one stands for the council, and they vote for the real
  * candidates.
  */
 export function playAlong(meta: ServiceMeta, { seed, settings, knownMaps, rules, at }: PlayAlong): ServiceMeta {
@@ -201,7 +201,7 @@ function voteOnMaps(
   at: number,
 ): ServiceMeta {
   let next = meta;
-  for (const playerId of sims.slice(0, PROPOSERS)) {
+  for (const playerId of proposalsOpen(meta, at) ? sims.slice(0, PROPOSERS) : []) {
     const { proposals } = mapVoteOf(next);
     const free = knownMaps.filter((map) => !proposals.some((proposal) => proposal.map === map));
     if (free.length === 0 || proposals.some(({ by }) => by === playerId)) continue;
@@ -214,6 +214,7 @@ function voteOnMaps(
     );
     if (proposed.ok) next = proposed.meta;
   }
+  if (!votingOpen(next, at)) return next;
   const open = openProposals(next);
   for (const playerId of sims) {
     // Whether somebody likes a map does not depend on what else is proposed.
@@ -222,7 +223,7 @@ function voteOnMaps(
       .map(({ map }) => map);
     const votes = mapVotesOf(next, playerId);
     if (wanted.length === votes.length && wanted.every((map) => votes.includes(map))) continue;
-    const voted = voteMaps(next, playerId, wanted);
+    const voted = voteMaps(next, playerId, wanted, at);
     if (voted.ok) next = voted.meta;
   }
   return next;

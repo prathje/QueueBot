@@ -8,6 +8,7 @@ import { PermissionFlagsBits } from 'discord.js';
 import { EmulatedButtonInteraction, EmulatedMessage, ScriptedPlayer, World } from '../emulator';
 import { MESSAGE_UPDATE_MS, findMatch, joinQueue, staleClick } from './helpers';
 import {
+  GRACE_MS,
   activeTournament,
   councilChannel,
   createTournament,
@@ -30,7 +31,9 @@ import {
 
 const SOON_TEXT = '2026-01-10 15:00';
 const SOON_AT = NOW + 2 * HOUR;
-const SOON_CHECKIN_AT = SOON_AT - 30 * MINUTE;
+const SOON_CHECKIN_AT = SOON_AT - 15 * MINUTE;
+/** Check-in closes and the teams are drawn. */
+const SOON_DRAW = SOON_AT + GRACE_MS;
 
 const names = (count: number, prefix = 'p'): string[] =>
   Array.from({ length: count }, (_, index) => `${prefix}${index + 1}`);
@@ -471,7 +474,7 @@ describe('a malicious player', () => {
       const enrolId = message.button('Enrol').customId;
       const withdrawId = message.button('Withdraw').customId;
       expect([enrolId, withdrawId]).toEqual([`t:${id}:enrol`, `t:${id}:withdraw`]);
-      await world.advance(SOON_AT - Date.now() + TICK_MS);
+      await world.advance(SOON_DRAW - Date.now() + TICK_MS);
       expect(activeTournament(world).meta.phase).toBe('running');
       const before = JSON.stringify(activeTournament(world));
 
@@ -491,7 +494,7 @@ describe('a malicious player', () => {
       await fourCheckedIn();
       const message = statusMessage(world);
       const id = activeTournament(world).record.id;
-      await world.advance(SOON_AT - Date.now() - 1);
+      await world.advance(SOON_DRAW - Date.now() - 1);
 
       const inTime = await mallory.click(message, 'Enrol');
       await world.advance(1);

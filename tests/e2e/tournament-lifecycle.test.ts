@@ -6,6 +6,7 @@
 import { EmulatedTextChannel, ScriptedPlayer, World } from '../emulator';
 import { MESSAGE_UPDATE_MS, staleClick } from './helpers';
 import {
+  GRACE_MS,
   activeTournament,
   CHECKIN_AT,
   createTournament,
@@ -30,7 +31,9 @@ import {
 /** Today at 15:00 Berlin time: two hours after the worlds start. Check-in opens half an hour before. */
 const SOON_TEXT = '2026-01-10 15:00';
 const SOON_AT = NOW + 2 * HOUR;
-const SOON_CHECKIN_AT = SOON_AT - 30 * MINUTE;
+const SOON_CHECKIN_AT = SOON_AT - 15 * MINUTE;
+/** Check-in closes and the teams are drawn. */
+const SOON_DRAW = SOON_AT + GRACE_MS;
 
 const seconds = (at: number): number => Math.floor(at / 1000);
 
@@ -124,14 +127,16 @@ describe('the tick', () => {
     expect(weekly).toHaveLength(2);
     expect(weekly[0]).toBe(statusMessage(world));
     expect(weekly[1].content).toBe(
-      `🟡 **Check-in is open for Test Cup.** It starts <t:${seconds(SOON_AT)}:R> (<t:${seconds(SOON_AT)}:t>).\n` +
-        '**Press Check in on the message above to play**: who has not checked in at the start is out. ' +
+      `🟡 **Check-in is open for Test Cup.** It starts <t:${seconds(SOON_AT)}:R> (<t:${seconds(SOON_AT)}:t>). ` +
+        `Check-in closes <t:${seconds(SOON_DRAW)}:t>: then the teams are drawn and the first matches start.\n` +
+        '**Press Check in on the message above to play**: who has not checked in when check-in closes is out. ' +
         'You can still sign up; late sign-ups go to the end of the list.',
     );
     expect(lfg).toHaveLength(2);
     expect(lfg[1].content).toBe(
-      `🟡 **Check-in is open for Test Cup.** It starts <t:${seconds(SOON_AT)}:R> (<t:${seconds(SOON_AT)}:t>).\n` +
-        `**Check in** in <#${weeklyChannel(world).id}> to play: who has not checked in at the start is out. ` +
+      `🟡 **Check-in is open for Test Cup.** It starts <t:${seconds(SOON_AT)}:R> (<t:${seconds(SOON_AT)}:t>). ` +
+        `Check-in closes <t:${seconds(SOON_DRAW)}:t>: then the teams are drawn and the first matches start.\n` +
+        `**Check in** in <#${weeklyChannel(world).id}> to play: who has not checked in when check-in closes is out. ` +
         'You can still sign up there; late sign-ups go to the end of the list.',
     );
     expect(lfg[1].content).not.toContain('<@&');
@@ -156,12 +161,14 @@ describe('the tick', () => {
       [
         '**Rated**',
         `**Start:** <t:${seconds(SOON_AT)}:F> (<t:${seconds(SOON_AT)}:R>)`,
+        `**Check-in closes:** <t:${seconds(SOON_DRAW)}:F> (<t:${seconds(SOON_DRAW)}:R>)`,
+        `**First matches:** <t:${seconds(SOON_DRAW)}:t>, when the teams are drawn`,
         '**Phase:** 🟡 Check-in is open',
         '**Checked in:** 0 of 0 — 0 teams if it started now (**at least 4 are needed**)',
       ].join('\n'),
     );
     expect(message.embed?.footer?.text).toBe(
-      'Check in to play: who has not checked in at the start is out. Late sign-ups go to the end of the list.',
+      'Check in to play: who has not checked in when check-in closes is out. Late sign-ups go to the end of the list.',
     );
     expect(message.buttons.map((button) => [button.label, button.disabled])).toEqual([
       ['Enrol', false],
@@ -200,7 +207,8 @@ describe('the tick', () => {
     for (const player of [alice, bob]) {
       expect(dmTexts(player).filter((text) => text.includes('Check-in is open'))).toEqual([
         `🟡 Check-in is open for **Test Cup** (start <t:${at}:F> (<t:${at}:R>)). Press **Check in** in ` +
-          `<#${weeklyChannel(world).id}> to confirm that you are there: who has not checked in at the start is out.`,
+          `<#${weeklyChannel(world).id}> to confirm that you are there: who has not checked in when check-in closes at ` +
+          `<t:${seconds(SOON_DRAW)}:t> is out.`,
       ]);
     }
     expect(dmTexts(carol).join('\n')).not.toContain('Check-in is open');
@@ -238,7 +246,7 @@ describe('the tick', () => {
     const message = statusMessage(world);
     const enrolId = message.button('Enrol').customId;
     const withdrawId = message.button('Withdraw').customId;
-    await advanceTo(world, SOON_AT - 1000);
+    await advanceTo(world, SOON_DRAW - 1000);
     expect((await players[3].click(message, 'Enrol')).content).toBe('✅ You are enrolled in **Test Cup**.');
     await checkIn(world, players.slice(0, 4));
 
@@ -271,7 +279,7 @@ describe('the tick', () => {
     // Four are signed up, which would do; three of them are there.
     await checkIn(world, players.slice(0, 3));
 
-    await advanceTo(world, SOON_AT + 5 * TICK_MS);
+    await advanceTo(world, SOON_DRAW + 5 * TICK_MS);
 
     const [{ record, meta }] = storedTournaments(world);
     expect(record).toMatchObject({ status: 'cancelled', phase: 'cancelled' });
@@ -297,9 +305,9 @@ describe('the tick', () => {
     await world.restartBot({ kill: true });
     const message = statusMessage(world);
     await enrol(world, [players[1]]);
-    await advanceTo(world, SOON_AT - 1);
+    await advanceTo(world, SOON_DRAW - 1);
     await world.advance(1);
-    expect(Date.now()).toBe(SOON_AT);
+    expect(Date.now()).toBe(SOON_DRAW);
 
     const joining = await players[0].click(message, 'Enrol');
     const leaving = await players[1].click(message, 'Withdraw');
@@ -528,7 +536,7 @@ describe('restart', () => {
       const message = statusMessage(world);
       const enrolId = message.button('Enrol').customId;
       const withdrawId = message.button('Withdraw').customId;
-      await advanceTo(world, SOON_AT + TICK_MS + MESSAGE_UPDATE_MS);
+      await advanceTo(world, SOON_DRAW + TICK_MS + MESSAGE_UPDATE_MS);
       const before = snapshot(world);
       expect(before.tournaments).toEqual([expect.objectContaining({ status: 'cancelled', phase: 'cancelled' })]);
       const dms = dmTexts(bob);
@@ -551,7 +559,7 @@ describe('restart', () => {
       const enrolId = message.button('Enrol').customId;
       await advanceTo(world, SOON_CHECKIN_AT + TICK_MS + MESSAGE_UPDATE_MS);
       await checkIn(world, players);
-      await advanceTo(world, SOON_AT + TICK_MS + MESSAGE_UPDATE_MS);
+      await advanceTo(world, SOON_DRAW + TICK_MS + MESSAGE_UPDATE_MS);
       const before = activeTournament(world);
       expect(before.meta.phase).toBe('running');
 

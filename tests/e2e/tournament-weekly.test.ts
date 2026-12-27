@@ -3,6 +3,7 @@ import { ScriptedPlayer, World } from '../emulator';
 import { appoint, postWith } from './council_helpers';
 import { MESSAGE_UPDATE_MS } from './helpers';
 import {
+  GRACE_MS,
   activeTournament,
   checkIn,
   councilChannel,
@@ -408,9 +409,9 @@ it('goes from the final straight to the next poll', async () => {
   await begin();
   await pickAll(world, players.slice(0, 4), 1);
   await passClose(world);
-  await advanceTo(world, FRIDAY_20 - 25 * MINUTE);
+  await advanceTo(world, FRIDAY_20 - 10 * MINUTE);
   await checkIn(world, players.slice(0, 4));
-  await advanceTo(world, FRIDAY_20 + MINUTE);
+  await advanceTo(world, FRIDAY_20 + GRACE_MS + MINUTE);
   await playToEnd(world);
   expect(lastTournament(world).record.status).toBe('completed');
   await world.advance(TICK_MS);

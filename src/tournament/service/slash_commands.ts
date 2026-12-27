@@ -1,6 +1,12 @@
 /** The slash commands of the tournament layer. They are deployed with the others (src/commands/index.ts). */
 import { PermissionFlagsBits, SlashCommandBuilder } from 'discord.js';
-import { MAX_CHECKIN_MINUTES, MAX_NAME_LENGTH, MAX_TEAM_SIZE, MAX_START_NOW_MINUTES } from './limits';
+import {
+  MAX_CHECKIN_MINUTES,
+  MAX_NAME_LENGTH,
+  MAX_START_GRACE_MINUTES,
+  MAX_START_NOW_MINUTES,
+  MAX_TEAM_SIZE,
+} from './limits';
 import { DEFAULT_SIMS, MAX_SIM_GAME_SECONDS, MAX_SIMS } from './sims';
 import { START_FORMAT } from './time';
 
@@ -44,9 +50,17 @@ export const tournamentCommands = [
     .addIntegerOption((option) =>
       option
         .setName('checkin_minutes')
-        .setDescription('How many minutes before the start check-in opens (default: 30)')
-        .setMinValue(1)
+        .setDescription('How many minutes before the start check-in opens (default: 15)')
+        .setMinValue(0)
         .setMaxValue(MAX_CHECKIN_MINUTES)
+        .setRequired(false),
+    )
+    .addIntegerOption((option) =>
+      option
+        .setName('grace_minutes')
+        .setDescription('How many minutes after the start check-in closes and the first matches begin (default: 5)')
+        .setMinValue(0)
+        .setMaxValue(MAX_START_GRACE_MINUTES)
         .setRequired(false),
     )
     .addStringOption(gamemodeOption)
@@ -71,7 +85,7 @@ export const tournamentCommands = [
     .addIntegerOption((option) =>
       option
         .setName('minutes')
-        .setDescription('Minutes from now until the start (default: 5)')
+        .setDescription('Minutes from now until the start (default: 5); the first matches follow when check-in closes')
         .setMinValue(1)
         .setMaxValue(MAX_START_NOW_MINUTES)
         .setRequired(false),

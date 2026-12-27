@@ -8,6 +8,7 @@ import type { ServiceMeta } from '../../src/tournament/service/meta';
 import { discordError, EmulatedMessage, InteractionResult, ScriptedPlayer, World } from '../emulator';
 import { MESSAGE_UPDATE_MS } from './helpers';
 import {
+  GRACE_MS,
   RESULT_STAYS_MS,
   activeTournament,
   checkIn,
@@ -349,7 +350,7 @@ describe('calls to sign up or check in are only posted while they are true (A5)'
     await checkIn(world, players);
     expect([count(weekly(), 'Check-in is open'), count(lfg(), 'Check-in is open')]).toEqual([0, 0]);
     // The players had their time to check in: the start is not postponed for the downtime.
-    await world.advance(4 * MINUTE);
+    await world.advance(4 * MINUTE + GRACE_MS);
     await world.killBot();
     await world.advance(20 * MINUTE);
     refused();
@@ -375,7 +376,7 @@ describe('calls to sign up or check in are only posted while they are true (A5)'
     await enrol(world, eight);
     await startNow(world);
     await checkIn(world, eight);
-    await world.advance(4 * MINUTE);
+    await world.advance(4 * MINUTE + GRACE_MS);
     // p9 moves up; the DM about it waits for things to settle when the bot goes down.
     await eight[0].click(statusMessage(world), 'Withdraw');
     expect(roster(world).in).toContain('p9');
@@ -431,7 +432,7 @@ it('a slow member lookup does not hold the lock for long at the start (A8)', asy
   await enrol(world, players);
   await startNow(world);
   await checkIn(world, players);
-  await world.advance(4 * MINUTE);
+  await world.advance(4 * MINUTE + GRACE_MS);
   const gate = world.discord.pause('members.fetch');
   await world.advance(MINUTE + TICK_MS + 6000);
   expect(activeTournament(world).meta.phase).toBe('running');

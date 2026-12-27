@@ -2,6 +2,7 @@
 import { ScriptedPlayer, World } from '../emulator';
 import { appoint, confirmMenu, decide, openMenu, postWith, undo, auditPosts } from './council_helpers';
 import {
+  FIRST_MATCHES_AT,
   activeTournament,
   checkIn,
   CHECKIN_AT,
@@ -194,8 +195,8 @@ describe('time', () => {
     await advanceTo(world, CHECKIN_AT + 2 * MINUTE);
     nearly(activeTournament(world).meta.checkin?.openedAt, CHECKIN_AT);
     await checkIn(world, players);
-    await advanceTo(world, START_AT + 2 * MINUTE);
-    nearly(lastTournament(world).meta.run?.startedAt, START_AT);
+    await advanceTo(world, FIRST_MATCHES_AT + 2 * MINUTE);
+    nearly(lastTournament(world).meta.run?.startedAt, FIRST_MATCHES_AT);
   });
   it('T2 the message of the poll does not ask for votes minutes after it closed', async () => {
     await poll({ lockDelayMinutes: 60 });

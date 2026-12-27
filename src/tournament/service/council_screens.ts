@@ -75,9 +75,9 @@ import type { CycleData } from './cycle_data';
 import { cycleDecisions } from './cycle_decisions';
 import { activeEnrolments, applyEnrolment, CapacityRules } from './enrolment';
 import { openProposals, rankMaps } from './map_vote';
-import { MAX_START_AHEAD_MS } from './limits';
+import { MAX_START_AHEAD_MS, MAX_START_GRACE_MINUTES } from './limits';
 import { holdOf, keptOutOf } from './queue_hold';
-import type { CouncilAction, ServiceMeta, StartTimes } from './meta';
+import { closesAt, CouncilAction, graceMinutesOf, ServiceMeta, StartTimes } from './meta';
 import {
   hasSomethingLeft,
   MAX_COUNCIL_MIN_VOTES,
@@ -99,7 +99,7 @@ import {
   withElection,
   withSeatAction,
 } from './seat_record';
-import { beforeStart, MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './start_times';
+import { beforeStart, graceFrom, MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './start_times';
 import { allTeams, membersOf, teamById } from './teams';
 import { discordTime, discordTimeWithRelative, parseLocalDateTime, START_FORMAT } from './time';
 import { takeBack } from './undo';
@@ -150,7 +150,7 @@ export type Execution =
       kind: 'meta';
       action: Pick<
         CouncilAction,
-        'type' | 'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'target' | 'effect' | 'checkins'
+        'type' | 'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'target' | 'effect' | 'checkins' | 'mapVotes'
       >;
       change(meta: ServiceMeta, now: number): ServiceMeta | null;
       /** It still matters when the tournament is over. */
@@ -658,14 +658,14 @@ function effectProposal(
   if (!possible(ctx.meta, ctx.now)) {
     return text('The tournament has started (or is over): this cannot be changed any more.');
   }
-  if (!applyEffect(effect, ctx.meta, ctx.rules)) return text(STALE);
+  if (!applyEffect(effect, ctx.meta, ctx.rules, ctx.now)) return text(STALE);
   return confirm({
     ...shown,
     fingerprint: `effect:${JSON.stringify(effect)}`,
     execute: {
       kind: 'meta',
       action: { type: 'effect', effect },
-      change: (current, at) => (possible(current, at) ? applyEffect(effect, current, ctx.rules) : null),
+      change: (current, at) => (possible(current, at) ? applyEffect(effect, current, ctx.rules, at) : null),
     },
   });
 }
@@ -841,7 +841,7 @@ function queuesScreen(ctx: FlowContext, path: readonly string[]): Screen {
     execute: {
       kind: 'meta',
       action: { type: 'effect', effect },
-      change: (current) => applyEffect(effect, current, ctx.rules),
+      change: (current) => applyEffect(effect, current, ctx.rules, ctx.now),
     },
   });
 }
@@ -1217,6 +1217,47 @@ export function parseSetting(field: SettingField, raw: string): { value: unknown
   return { value: Number(typed) };
 }
 
+/** How long after the advertised start check-in stays open: the deadline is with the tournament, not in its settings. */
+function graceScreen(ctx: FlowContext, raw: string | undefined): Screen {
+  const { meta, now } = ctx;
+  if (!beforeStart(meta, now)) return text('Check-in is closed: this cannot be changed any more.');
+  const from = graceMinutesOf(meta);
+  if (raw === undefined) {
+    return {
+      kind: 'input',
+      text:
+        `The tournament starts ${discordTimeWithRelative(meta.startAt)}. Players can check in until ` +
+        `${discordTime(closesAt(meta), 't')} (${plural(from, 'minute')} after that); then the teams are drawn and the ` +
+        'first matches start.',
+      label: `0 to ${MAX_START_GRACE_MINUTES} minutes`,
+      button: 'Enter the minutes…',
+      max: 2,
+    };
+  }
+  const to = Number(raw.trim());
+  if (!/^\d{1,2}$/.test(raw.trim()) || to > MAX_START_GRACE_MINUTES) {
+    return text(`That does not work: it has to be a whole number from 0 to ${MAX_START_GRACE_MINUTES}.`);
+  }
+  if (to === from) return text('That changes nothing: it is like this already.');
+  if (graceFrom(meta, to, now) !== to) return text('That does not work: check-in would close in less than a minute.');
+  if (meta.checkinOpensAt >= closesAt({ ...meta, graceMinutes: to })) {
+    return text('That does not work: check-in opens at the start, so there would be no time for it.');
+  }
+  return effectProposal(
+    ctx,
+    { kind: 'graceSet', from, to },
+    {
+      title: `Close check-in ${plural(to, 'minute')} after the start`,
+      lines: [
+        `Check-in closes ${discordTimeWithRelative(closesAt({ ...meta, graceMinutes: to }))} (before: ` +
+          `${discordTime(closesAt(meta), 't')}); then the teams are drawn and the first matches start.`,
+        'The start that is shown everywhere stays as it is. It is announced in the weekly channel.',
+      ],
+      undo: 'Undo restores the old end; if that has passed by then, check-in closes a minute later.',
+    },
+  );
+}
+
 function settingsScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const { state, meta } = ctx;
   if (meta.phase === 'completed' || meta.phase === 'cancelled') return text('The tournament is over.');
@@ -1241,6 +1282,15 @@ function settingsScreen(ctx: FlowContext, path: readonly string[]): Screen {
           label: `For the ${targetName(target).replace(/^the /, '')}`,
           ...(value === 'base' ? { description: 'Unless a stage or a kind of match says otherwise' } : {}),
         })),
+        ...(beforeStart(meta, ctx.now)
+          ? [
+              {
+                value: 'grace',
+                label: 'Time to check in after the start',
+                description: `now ${plural(graceMinutesOf(meta), 'minute')}`,
+              },
+            ]
+          : []),
         ...(inRounds
           ? [
               { value: 'addround', label: 'One more round', description: `now ${totalRounds(state)}` },
@@ -1251,6 +1301,7 @@ function settingsScreen(ctx: FlowContext, path: readonly string[]): Screen {
       'Pick what to change',
     );
   }
+  if (scope === 'grace') return graceScreen(ctx, key);
   if (scope === 'addround' || scope === 'dropround') {
     const add = scope === 'addround';
     return logProposal(ctx, {
@@ -1401,6 +1452,12 @@ function postponeScreen(ctx: FlowContext, path: readonly string[]): Screen {
         : after.checkinOpensAt <= now
           ? 'Check-in opens at once.'
           : `Check-in opens ${discordTime(after.checkinOpensAt, 'f')}.`,
+      ...(graceMinutesOf(meta) > 0
+        ? [
+            `Check-in closes ${discordTime(closesAt({ ...after, graceMinutes: meta.graceMinutes }), 't')}, ` +
+              `${plural(graceMinutesOf(meta), 'minute')} after the start: then the first matches start.`,
+          ]
+        : []),
       'It is announced in the weekly channel, and everybody who signed up gets a DM.',
     ],
     undo: `Undo restores the old start; if that has passed by then, it starts ${plural(MIN_NOTICE_MINUTES, 'minute')} later.`,

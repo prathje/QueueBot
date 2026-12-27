@@ -9,7 +9,13 @@
 import type { GamemodeConfig, WeeklyConfig, WeeklyMoment, Weekday } from '../../types';
 import { configuredMinimum, isMinimum, MAX_MIN_MATCHES } from './eligibility';
 import { applyEnrolment, CapacityRules, markNotified, Roster } from './enrolment';
-import { DEFAULT_CHECKIN_MINUTES, MAX_CHECKIN_MINUTES, MAX_NAME_LENGTH } from './limits';
+import {
+  DEFAULT_CHECKIN_MINUTES,
+  DEFAULT_START_GRACE_MINUTES,
+  MAX_CHECKIN_MINUTES,
+  MAX_NAME_LENGTH,
+  MAX_START_GRACE_MINUTES,
+} from './limits';
 import { DEFAULT_TIMEZONE, isValidTimeZone, parseLocalDateTime, wallClockAt } from './time';
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -40,6 +46,7 @@ export interface WeeklySettings {
   countPatienceMs: number;
   autoEnrolVoters: boolean;
   checkinMinutes: number;
+  graceMinutes: number;
   nameTemplate: string;
 }
 
@@ -61,6 +68,7 @@ export function weeklySetupOf(gamemode: GamemodeConfig): WeeklySetup {
     countPatienceMs: (config.matchCountPatienceMinutes ?? 60) * 60_000,
     autoEnrolVoters: config.autoEnrolVoters ?? gamemode.tournament?.settings?.base?.autoEnrollVoters ?? true,
     checkinMinutes: config.checkInMinutes ?? gamemode.tournament?.checkinMinutes ?? DEFAULT_CHECKIN_MINUTES,
+    graceMinutes: config.startGraceMinutes ?? gamemode.tournament?.startGraceMinutes ?? DEFAULT_START_GRACE_MINUTES,
     nameTemplate: config.nameTemplate ?? DEFAULT_WEEKLY_NAME,
   };
   const issues: string[] = [];
@@ -83,7 +91,13 @@ export function weeklySetupOf(gamemode: GamemodeConfig): WeeklySetup {
   if (!whole(settings.countPatienceMs / 60_000, 0, 24 * 60)) {
     issues.push('matchCountPatienceMinutes must be from 0 to 1440');
   }
-  if (!whole(settings.checkinMinutes, 1, MAX_CHECKIN_MINUTES)) issues.push('checkInMinutes is out of range');
+  if (!whole(settings.checkinMinutes, 0, MAX_CHECKIN_MINUTES)) issues.push('checkInMinutes is out of range');
+  if (!whole(settings.graceMinutes, 0, MAX_START_GRACE_MINUTES)) {
+    issues.push(`startGraceMinutes must be from 0 to ${MAX_START_GRACE_MINUTES}`);
+  }
+  if (settings.checkinMinutes + settings.graceMinutes === 0) {
+    issues.push('checkInMinutes and startGraceMinutes are both 0: nobody could check in');
+  }
   if (!settings.nameTemplate.includes('{number}')) issues.push('nameTemplate has to contain {number}');
   if (weeklyName(settings.nameTemplate, 'x'.repeat(20), 9999).length > MAX_NAME_LENGTH) {
     issues.push('nameTemplate is too long');

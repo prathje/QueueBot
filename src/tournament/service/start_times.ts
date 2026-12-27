@@ -1,6 +1,6 @@
 /** Moving the start of a tournament, as the council can. Pure. */
 import { activeEnrolments } from './enrolment';
-import type { ServiceMeta, StartTimes } from './meta';
+import { closesAt, graceMinutesOf, ServiceMeta, StartTimes } from './meta';
 
 const MINUTE = 60_000;
 /** Who gets their start back, or a tournament that goes on, has at least this long to check in. */
@@ -12,8 +12,9 @@ export const startTimesOf = (meta: ServiceMeta): StartTimes => ({
   checkinMinutes: meta.checkinMinutes,
 });
 
+/** Before the teams are drawn, which is a little after the advertised start: see closesAt. */
 export const beforeStart = (meta: ServiceMeta, now: number): boolean =>
-  (meta.phase === 'registration' || meta.phase === 'checkin') && now < meta.startAt;
+  (meta.phase === 'registration' || meta.phase === 'checkin') && now < closesAt(meta);
 
 /** When each signed-up player checked in. */
 export const checkinsOf = (meta: ServiceMeta): Record<string, number> =>
@@ -38,12 +39,14 @@ function withoutCheckins(meta: ServiceMeta): ServiceMeta {
   const enrolments = Object.fromEntries(
     Object.entries(meta.enrolments).map(([playerId, { checkedInAt: _at, ...enrolment }]) => [playerId, enrolment]),
   );
-  return { ...rest, enrolments };
+  const { mapVote } = meta;
+  const reopened = meta.phase === 'checkin' && mapVote ? { mapVote: { ...mapVote, votes: {} } } : {};
+  return { ...rest, ...reopened, enrolments };
 }
 
 /**
  * The meta with another start. Check-in that is open stays open unless it would open later than now again: then nobody
- * is checked in any more. A time that has passed becomes one with a last chance to check in.
+ * is checked in any more, maps can be proposed again, and the votes for them are gone (voting is part of check-in). A time that has passed becomes one with a last chance to check in.
  */
 export function moveStart(meta: ServiceMeta, to: StartTimes, now: number): ServiceMeta {
   const late = to.startAt <= now;
@@ -54,8 +57,9 @@ export function moveStart(meta: ServiceMeta, to: StartTimes, now: number): Servi
   return {
     ...(open ? meta : withoutCheckins(meta)),
     startAt,
+    timesSetAt: now,
     checkinOpensAt,
-    checkinMinutes: Math.max(1, Math.round((startAt - checkinOpensAt) / MINUTE)),
+    checkinMinutes: Math.max(0, Math.round((startAt - checkinOpensAt) / MINUTE)),
     phase: open ? 'checkin' : 'registration',
     checkinNotified: open,
     // The council decided on this time: it is not postponed again for being short of check-in.
@@ -63,9 +67,27 @@ export function moveStart(meta: ServiceMeta, to: StartTimes, now: number): Servi
       ? {
           checkin: {
             ...(meta.phase === 'checkin' && meta.checkin ? meta.checkin : { openedAt: now, seenAt: now, downMs: 0 }),
-            shortenedTo: Math.max(1, Math.round((startAt - now) / MINUTE)),
+            shortenedTo: Math.max(1, Math.round((startAt - now) / MINUTE) + graceMinutesOf(meta)),
           },
         }
       : { announcements }),
+  };
+}
+
+/** The least time between a decision about when check-in closes and that moment. */
+export const MIN_LEFT_MS = MINUTE;
+
+/** The grace that comes as close to `wanted` as is still possible: check-in never closes at once. */
+export const graceFrom = (meta: ServiceMeta, wanted: number, now: number): number =>
+  Math.max(wanted, Math.ceil((now + MIN_LEFT_MS - meta.startAt) / MINUTE), 0);
+
+/** The meta with check-in that closes this long after the start. Decided on purpose: that is no lack of check-in. */
+export function withGrace(meta: ServiceMeta, minutes: number, now: number): ServiceMeta {
+  const next: ServiceMeta = { ...meta, graceMinutes: minutes };
+  if (meta.phase !== 'checkin' || !meta.checkin || minutes >= graceMinutesOf(meta)) return next;
+  const left = Math.max(1, Math.round((closesAt(next) - meta.checkin.openedAt) / MINUTE));
+  return {
+    ...next,
+    checkin: { ...meta.checkin, shortenedTo: Math.min(left, meta.checkin.shortenedTo ?? Infinity) },
   };
 }

@@ -75,12 +75,14 @@ import {
   PLACE_ACTION,
   RefusedError,
 } from './council';
-import { MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './start_times';
+import { dueReminder, nextReminderAt, reminderDm } from './reminders';
+import { beforeStart, MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './start_times';
 import { withAction } from './undo';
 import { withFollowUp } from './cycle_data';
 import {
   activeEnrolments,
   applyEnrolment,
+  Enrolment,
   EnrolmentResult,
   isActive,
   markNotified,
@@ -99,7 +101,9 @@ import { Clicks } from '../../utils/clicks';
 import { ServiceLock } from './lock';
 import {
   DEFAULT_CHECKIN_MINUTES,
+  DEFAULT_START_GRACE_MINUTES,
   MAX_CHECKIN_MINUTES,
+  MAX_START_GRACE_MINUTES,
   MAX_NAME_LENGTH,
   MAX_START_AHEAD_MS,
   MAX_START_NOW_MINUTES,
@@ -109,6 +113,8 @@ import {
   AnnouncementKind,
   AnnouncementState,
   CheckinRecord,
+  closesAt,
+  graceMinutesOf,
   matchCategoryIds,
   MetaVersionError,
   newMeta,
@@ -144,7 +150,7 @@ import { AccessDesk } from './access_desk';
 import { accessTodoOf } from './access_record';
 import { RuleDesk } from './rule_desk';
 import { ScorableGame, SCORE_TEXT, isUnusual, scoreEntry, scoreForm, sideOf, typedScore } from './scores';
-import { chosenMaps, mapVoteOf } from './map_vote';
+import { chosenMaps, mapVotersOf } from './map_vote';
 import { customIdsOf, OwnPosts } from './own_posts';
 import { ElectionView, electionViewOf, seatsOf, withElection } from './seat_record';
 import { buttonId } from './ids';
@@ -215,7 +221,10 @@ export interface CreateTournamentInput {
   startAt: number;
   teamSize?: number;
   rated?: boolean;
+  /** How long before the start check-in opens. */
   checkinMinutes?: number;
+  /** How long after the start check-in closes and the first matches start. */
+  graceMinutes?: number;
   /** The time zone the start was given in (only shown, `startAt` is absolute). */
   timezone?: string;
   /** User id of the administrator, or 'system'. */
@@ -276,7 +285,7 @@ const startPatienceMs = ({ tournament }: GamemodeConfig): number =>
 
 /** Everybody whose voice counts before the start: the voters, and who is voted for. */
 const votersIn = (meta: ServiceMeta): string[] => [
-  ...new Set([...Object.keys(mapVoteOf(meta).votes), ...Object.entries(electionOf(meta).votes).flat()]),
+  ...new Set([...mapVotersOf(meta), ...Object.entries(electionOf(meta).votes).flat()]),
 ];
 
 export interface ButtonAction {
@@ -345,6 +354,10 @@ const CHECKIN_NOTE_MS = 60 * 1000;
 const CHECKIN_GAP_MS = 2 * 60 * 1000;
 /** The tick opens check-in a little late; that is not worth a postponement. */
 const CHECKIN_TOLERANCE_MS = 60 * 1000;
+/** Reminders: so many DMs at the same time, so long for one, and so long for all of them. */
+const REMINDERS_AT_A_TIME = 5;
+const REMINDER_MS = 10 * 1000;
+const REMINDERS_MS = 60 * 1000;
 /** A postponed start is on a full five minutes. */
 const POSTPONED_STEP_MS = 5 * 60 * 1000;
 /** After this many automatic postponements the tournament starts with whoever has checked in. */
@@ -398,6 +411,10 @@ function noteCheckin(checkin: CheckinRecord, at: number): CheckinRecord {
   if (silent <= 0) return checkin;
   return { ...checkin, seenAt: at, downMs: checkin.downMs + (silent > CHECKIN_GAP_MS ? silent : 0) };
 }
+
+/** " until 20:05", where check-in does not simply close at the start. */
+const closing = (meta: ServiceMeta): string =>
+  graceMinutesOf(meta) > 0 ? ` until ${discordTime(closesAt(meta), 't')}` : '';
 
 class TournamentGoneError extends Error {
   constructor(id: string) {
@@ -787,7 +804,7 @@ export class TournamentService {
     const now = this.clock.now();
     return (
       meta.phase === 'registration' &&
-      now < meta.checkinOpensAt - WATCH_MS &&
+      now < Math.min(meta.checkinOpensAt, nextReminderAt(meta, this.gamemode.tournament?.reminders, now)) - WATCH_MS &&
       now - this.busyAt >= QUIET_AFTER_MS &&
       !this.desk.isBehind()
     );
@@ -1136,8 +1153,8 @@ export class TournamentService {
   // --- check-in ----------------------------------------------------------------------------------------------------
 
   /**
-   * Check in / undo: only for oneself (the id of whoever clicked), only while check-in is open and the start time
-   * had not come when they clicked. The draft waits for the clicks that were made before it, see Clicks.
+   * Check in / undo: only for oneself (the id of whoever clicked), only while check-in is open and had not closed
+   * (see closesAt) when they clicked. The draft waits for the clicks that were made before it, see Clicks.
    */
   private async handleCheckIn(context: ButtonContext, checkIn: boolean): Promise<string> {
     const { interaction, tournamentId } = context;
@@ -1156,7 +1173,7 @@ export class TournamentService {
             answer = TEXT.checkinNotOpen(record.name, meta.checkinOpensAt);
             return null;
           }
-          if (meta.phase !== 'checkin' || context.clickedAt >= meta.startAt) {
+          if (meta.phase !== 'checkin' || context.clickedAt >= closesAt(meta)) {
             answer = meta.phase === 'running' ? TEXT.checkinOver(record.name) : TEXT.checkinClosed(record.name);
             return null;
           }
@@ -1170,7 +1187,7 @@ export class TournamentService {
               answer = TEXT.alreadyCheckedIn(record.name);
               return null;
             }
-            answer = TEXT.checkedIn(record.name);
+            answer = TEXT.checkedIn(record.name, meta);
             return { ...meta, enrolments: { ...meta.enrolments, [playerId]: { ...enrolment, checkedInAt: now } } };
           }
           if (enrolment.checkedInAt == null) {
@@ -1178,7 +1195,7 @@ export class TournamentService {
             return null;
           }
           const { checkedInAt: _checkedInAt, ...rest } = enrolment;
-          answer = TEXT.checkinUndone(record.name);
+          answer = TEXT.checkinUndone(record.name, meta);
           return { ...meta, enrolments: { ...meta.enrolments, [playerId]: rest } };
         });
       });
@@ -1400,9 +1417,18 @@ export class TournamentService {
       return fail(`The team size has to be a whole number from 1 to ${MAX_TEAM_SIZE}.`);
     }
     const checkinMinutes = input.checkinMinutes ?? this.gamemode.tournament?.checkinMinutes ?? DEFAULT_CHECKIN_MINUTES;
-    if (!Number.isInteger(checkinMinutes) || checkinMinutes < 1 || checkinMinutes > MAX_CHECKIN_MINUTES) {
-      return fail(`The check-in time has to be a whole number of minutes from 1 to ${MAX_CHECKIN_MINUTES}.`);
+    if (!Number.isInteger(checkinMinutes) || checkinMinutes < 0 || checkinMinutes > MAX_CHECKIN_MINUTES) {
+      return fail(`The check-in time has to be a whole number of minutes from 0 to ${MAX_CHECKIN_MINUTES}.`);
     }
+    const graceMinutes =
+      input.graceMinutes ?? this.gamemode.tournament?.startGraceMinutes ?? DEFAULT_START_GRACE_MINUTES;
+    if (!Number.isInteger(graceMinutes) || graceMinutes < 0 || graceMinutes > MAX_START_GRACE_MINUTES) {
+      return fail(
+        `The time to check in after the start has to be a whole number of minutes from 0 to ${MAX_START_GRACE_MINUTES}.`,
+      );
+    }
+    if (checkinMinutes + graceMinutes === 0)
+      return fail('There has to be some time to check in, before or after the start.');
     const timezone = input.timezone ?? this.gamemode.tournament?.timezone ?? DEFAULT_TIMEZONE;
     if (!isValidTimeZone(timezone)) return fail(`\`${timezone}\` is not a time zone the bot knows.`);
 
@@ -1461,6 +1487,7 @@ export class TournamentService {
       ...newMeta({
         startAt: input.startAt,
         checkinMinutes,
+        graceMinutes,
         timezone,
         createdBy: input.createdBy,
         channels: this.channelIds(null),
@@ -1902,6 +1929,7 @@ export class TournamentService {
       startAt: order.startAt,
       teamSize: order.teamSize,
       checkinMinutes: settings.checkinMinutes,
+      graceMinutes: settings.graceMinutes,
       timezone: settings.timezone,
       createdBy: 'system',
       ...(settings.autoEnrolVoters ? { voters: order.voters } : {}),
@@ -1982,6 +2010,7 @@ export class TournamentService {
     await step('announcements', () => this.postAnnouncements(current));
     await step('cached phase', () => this.syncCachedPhase(current));
     await step('check-in notice', () => this.notifyCheckInOpen(current));
+    await step('reminders', () => this.sendReminder(current));
     await step('notices', () => this.sendNotices(current));
     this.render();
     steps.throwFailure();
@@ -2003,13 +2032,13 @@ export class TournamentService {
   // --- playing -----------------------------------------------------------------------------------------------------
 
   /**
-   * Waits, outside the lock, for the clicks that were made before a deadline that has come: the start of the
-   * tournament, the end of the poll. What is due then happens in the step that follows.
+   * Waits, outside the lock, for the clicks that were made before a deadline that has come: the end of check-in, the
+   * end of the poll. What is due then happens in the step that follows.
    */
   private async clicksInTime(): Promise<void> {
     const now = (): number => this.clock.now();
     const { meta } = this.active ?? {};
-    if (meta?.phase === 'checkin' && now() >= meta.startAt) await this.clicks.settled(meta.startAt, now);
+    if (meta?.phase === 'checkin' && now() >= closesAt(meta)) await this.clicks.settled(closesAt(meta), now);
     const poll = this.weekly.getPoll();
     if (poll?.state === 'open' && now() >= poll.decidesAt) await this.clicks.settled(poll.closesAt, now);
   }
@@ -2213,13 +2242,52 @@ export class TournamentService {
   /** Tells everybody who is signed up, once and by DM, that check-in is open. */
   private async notifyCheckInOpen(snapshot: TournamentSnapshot): Promise<void> {
     const { record, meta } = snapshot;
-    if (meta.phase !== 'checkin' || meta.checkinNotified || this.clock.now() >= meta.startAt) return;
+    if (meta.phase !== 'checkin' || meta.checkinNotified || !beforeStart(meta, this.clock.now())) return;
     const marked = await this.mutate(record.id, (current) =>
       current.phase === 'checkin' && !current.checkinNotified ? { ...current, checkinNotified: true } : null,
     );
     this.dmLater(
       activeEnrolments(marked.meta).map((enrolment) => enrolment.playerId),
-      TEXT.checkinOpenDm(record.name, meta.startAt, meta.channels.weeklyChannelId),
+      TEXT.checkinOpenDm(record.name, meta, meta.channels.weeklyChannelId),
+    );
+  }
+
+  /** The reminder that is due now, if there is one, see reminders.ts. */
+  private async sendReminder(snapshot: TournamentSnapshot): Promise<void> {
+    const config = this.gamemode.tournament?.reminders;
+    const now = this.clock.now();
+    const due = (meta: ServiceMeta) => dueReminder(meta, config, snapshot.record.createdAt, now);
+    const found = due(snapshot.meta);
+    if (!found) return;
+    // At most once: stored before the first DM goes out.
+    const { record, meta } = await this.mutate(snapshot.record.id, (current) => {
+      const still = due(current);
+      return still && { ...current, reminded: still.reminded };
+    });
+    const { reminder } = found;
+    const late = (enrolment: Enrolment | undefined): boolean => enrolment?.checkedInAt == null;
+    const to = activeEnrolments(meta).filter((enrolment) => reminder.to === 'everybody' || late(enrolment));
+    const { weeklyChannelId } = meta.channels;
+    const link =
+      `https://discord.com/channels/${this.guild.id}/${weeklyChannelId}` +
+      (meta.statusMessageId ? `/${meta.statusMessageId}` : '');
+    // Outside the lock, a few at a time: check-ins go on meanwhile, and who has checked in by then is left alone.
+    this.lock.detached(
+      () =>
+        void forEachBounded(
+          to,
+          { limit: REMINDERS_AT_A_TIME, ms: REMINDERS_MS, what: 'reminding players' },
+          async (e) => {
+            const active = this.active?.record.id === record.id ? this.active.meta : null;
+            const current = active?.enrolments[e.playerId];
+            if (!active || !isActive(current) || (reminder.to === 'notCheckedIn' && !late(current))) return;
+            await withTimeout(
+              this.dm(e.playerId, reminderDm(record.name, meta, reminder, current as Enrolment, link)),
+              REMINDER_MS,
+              'a reminder',
+            );
+          },
+        ),
     );
   }
 
@@ -2245,13 +2313,13 @@ export class TournamentService {
             found.refusal = `**${inlineName(record.name, 100)}** has started already (phase: ${meta.phase}).`;
             return null;
           }
-          if (meta.phase === 'checkin' && now >= meta.startAt) {
+          if (meta.phase === 'checkin' && now >= closesAt(meta)) {
             found.refusal = `**${inlineName(record.name, 100)}** is starting right now.`;
             return null;
           }
           const startAt = now + minutes * 60 * 1000;
           const checkinOpensAt = Math.min(now, meta.checkinOpensAt);
-          const checkinMinutes = Math.max(1, Math.round((startAt - checkinOpensAt) / 60000));
+          const checkinMinutes = Math.max(0, Math.round((startAt - checkinOpensAt) / 60000));
           const moved = withAction(meta, {
             at: now,
             by: input.by,
@@ -2263,13 +2331,14 @@ export class TournamentService {
             ...moved,
             phase: 'checkin',
             startAt,
+            timesSetAt: now,
             checkinOpensAt,
             // The players get the new time (and that check-in is open) by the DM below.
             checkinNotified: true,
             checkin: {
               ...(meta.checkin && meta.phase === 'checkin' ? meta.checkin : { openedAt: now, seenAt: now, downMs: 0 }),
               // The administrator decided on this time: it is not postponed for being short.
-              shortenedTo: minutes,
+              shortenedTo: minutes + graceMinutesOf(meta),
             },
             checkinMinutes,
           };
@@ -2290,7 +2359,7 @@ export class TournamentService {
         await channel?.send({
           content:
             `⏩ **${inlineName(snapshot.record.name, 100)}** now starts ${discordTimeWithRelative(snapshot.meta.startAt)}. ` +
-            'Check-in is open: press **Check in** on the tournament message.',
+            `Check-in is open${closing(snapshot.meta)}: press **Check in** on the tournament message.`,
           allowedMentions: { parse: [] },
         });
       } catch (error) {
@@ -2298,7 +2367,7 @@ export class TournamentService {
       }
       this.dmLater(
         activeEnrolments(snapshot.meta).map((enrolment) => enrolment.playerId),
-        TEXT.startMovedDm(snapshot.record.name, snapshot.meta.startAt, snapshot.meta.channels.weeklyChannelId, ''),
+        TEXT.startMovedDm(snapshot.record.name, snapshot.meta, snapshot.meta.channels.weeklyChannelId, ''),
       );
       await this.runTick();
       return { ok: true, value: this.active ?? snapshot };
@@ -2409,8 +2478,8 @@ export class TournamentService {
       }
     }
     if (current.meta.phase !== 'checkin') return current;
-    if (now >= current.meta.startAt) {
-      if (this.clicks.waiting(current.meta.startAt, now)) {
+    if (now >= closesAt(current.meta)) {
+      if (this.clicks.waiting(closesAt(current.meta), now)) {
         // Somebody checked in (or signed up) in time and is still waiting for the lock: the next step starts it.
         this.lock.detached(() => this.kick());
         return current;
@@ -2425,7 +2494,7 @@ export class TournamentService {
   }
 
   /**
-   * The start is due, but the bot was not there while the players should have checked in: they get the time they
+   * Check-in is to close, but the bot was not there while the players should have checked in: they get the time they
    * missed, and the start moves. Goes only by when the bot was there; nothing a player does can cause it. Null when
    * the tournament is to start now: the players had their time, an administrator wanted it this short, or it was
    * postponed often enough.
@@ -2435,21 +2504,25 @@ export class TournamentService {
     if (!meta.checkin) return null;
     const now = this.clock.now();
     const { minCheckinMinutes } = runSettingsOf(settingsOf(record));
-    const isDue = ({ checkin, startAt, checkinOpensAt }: ServiceMeta): boolean => {
+    const isDue = (current: ServiceMeta): boolean => {
+      const { checkin, checkinOpensAt } = current;
+      const closes = closesAt(current);
       if (!checkin || (checkin.postponements ?? 0) >= MAX_POSTPONEMENTS) return false;
-      const { openedAt, downMs } = noteCheckin(checkin, startAt);
-      const real = Math.max(0, startAt - openedAt - downMs);
+      const { openedAt, downMs } = noteCheckin(checkin, closes);
+      const real = Math.max(0, closes - openedAt - downMs);
       // Never more than was planned: check-in may be shorter than the minimum on purpose.
-      const planned = startAt - Math.max(checkinOpensAt, record.createdAt);
+      const planned = closes - Math.max(checkinOpensAt, record.createdAt);
       const owed = Math.min(minCheckinMinutes * 60_000, planned, (checkin.shortenedTo ?? Infinity) * 60_000);
       return real + CHECKIN_TOLERANCE_MS < owed;
     };
     if (!isDue(meta)) return null;
-    const startAt = Math.ceil((now + minCheckinMinutes * 60_000) / POSTPONED_STEP_MS) * POSTPONED_STEP_MS;
+    // The time after the start counts: players can check in then, too. The new start itself is ahead in any case.
+    const ahead = Math.max(1, minCheckinMinutes - graceMinutesOf(meta)) * 60_000;
+    const startAt = Math.ceil((now + ahead) / POSTPONED_STEP_MS) * POSTPONED_STEP_MS;
     const postponed = await this.mutate(record.id, (current) => {
       if (current.phase !== 'checkin' || !isDue(current)) return null;
       const count = (current.checkin?.postponements ?? 0) + 1;
-      const checkinMinutes = Math.max(1, Math.round((startAt - current.checkinOpensAt) / 60000));
+      const checkinMinutes = Math.max(0, Math.round((startAt - current.checkinOpensAt) / 60000));
       return {
         ...withAction(current, {
           at: now,
@@ -2460,6 +2533,7 @@ export class TournamentService {
           after: { startAt, checkinOpensAt: current.checkinOpensAt, checkinMinutes },
         }),
         startAt,
+        timesSetAt: now,
         checkinMinutes,
         checkinNotified: true,
         checkin: { openedAt: now, seenAt: now, downMs: 0, postponements: count },
@@ -2481,7 +2555,7 @@ export class TournamentService {
       activeEnrolments(postponed.meta).map((enrolment) => enrolment.playerId),
       TEXT.startMovedDm(
         record.name,
-        startAt,
+        postponed.meta,
         postponed.meta.channels.weeklyChannelId,
         ', because the bot was not available during check-in',
       ),
@@ -2490,7 +2564,7 @@ export class TournamentService {
   }
 
   /**
-   * The start time has come: check-in closes. Who did not check in is dropped (a recorded no-show), the checked-in
+   * Check-in closes (`closesAt`: the start plus the grace). Who did not check in is dropped (a recorded no-show), the checked-in
    * players are admitted in list order as far as they fill complete teams, the rest is on standby. With fewer than
    * `minTeams` teams the tournament is cancelled (the same path as `cancel()`); otherwise the teams are drafted,
    * the layout is frozen and the first round is paired, all in ONE append to the core's log, and then the phase
@@ -2589,7 +2663,7 @@ export class TournamentService {
     }
     this.runState = { tournamentId: record.id, state };
 
-    // The votes are counted once, here. Nobody can vote since the start time, so counting again after a crash gives the same.
+    // The votes are counted once, here. Nobody can vote since check-in closed, so counting again after a crash gives the same.
     const run = runSettingsOf(settings);
     const goneVoters = new Set([...(await this.goneOf(votersIn(meta))), ...tooNew]);
     const known = knownMapsOf(this.gamemode, settings.teamSize);
@@ -2671,7 +2745,7 @@ export class TournamentService {
     await this.weekly.read();
     const counted = await this.eligibility.count(voters, this.minimumIn({ record, meta }), {
       failedAt: meta.checkin?.countFailedAt,
-      dueAt: meta.startAt,
+      dueAt: closesAt(meta),
       patienceMs,
       now: () => this.clock.now(),
     });
@@ -3709,14 +3783,20 @@ export class TournamentService {
           this.weeklyChannel(meta),
           `⏰ **${inlineName(record.name, 100)}** now starts ${discordTimeWithRelative(meta.startAt)}. ` +
             (open
-              ? 'Check-in is open: press **Check in** on the tournament message.'
+              ? `Check-in is open${closing(meta)}: press **Check in** on the tournament message.`
               : `Check-in opens ${discordTime(meta.checkinOpensAt, 'f')}.`),
         );
         this.dmLater(
           activeEnrolments(meta).map((enrolment) => enrolment.playerId),
           open
-            ? TEXT.startMovedDm(record.name, meta.startAt, meta.channels.weeklyChannelId, '')
+            ? TEXT.startMovedDm(record.name, meta, meta.channels.weeklyChannelId, '')
             : TEXT.startMovedLaterDm(record.name, meta.startAt, meta.checkinOpensAt),
+        );
+      } else if (action?.effect?.kind === 'graceSet') {
+        this.postLater(
+          this.weeklyChannel(meta),
+          `⏰ **${inlineName(record.name, 100)}**: check-in closes ${discordTimeWithRelative(closesAt(meta))}. Then the ` +
+            `teams are drawn and the first matches start. The start stays ${discordTime(meta.startAt, 't')}.`,
         );
       } else if (action?.effect?.kind === 'teamDissolved') {
         this.dmLater(action.effect.members, PLAYER_TEXT.takenOutDm(action.effect.team, record.name));
@@ -3790,6 +3870,7 @@ export class TournamentService {
         `version ${record.metaVersion} · ${record.eventCount} events`,
       `start: ${local(meta.startAt)}`,
       `check-in opens: ${local(meta.checkinOpensAt)} (${meta.checkinMinutes} min before)`,
+      `check-in closes, first matches: ${local(closesAt(meta))} (${graceMinutesOf(meta)} min after the start)`,
       `created: ${discordTimeWithRelative(record.createdAt)} by ${meta.createdBy === 'system' ? 'the bot' : `<@${meta.createdBy}>`}`,
       `players: ${view.enrolled.length} enrolled (${plural(view.capacity.teamCount, 'team')}), ${view.waitlist.length} waiting, ` +
         `${withdrawn} withdrawn, ${removed} removed · can run: ${view.capacity.canStart ? 'yes' : 'no'}`,

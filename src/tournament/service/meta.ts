@@ -25,7 +25,7 @@ export const META_VERSION = 1;
 
 /**
  * registration -> checkin -> running -> completed | cancelled (cancelled is reachable from every phase before
- * completed). At the start time check-in closes: the tournament is running, or cancelled for too few teams.
+ * completed). When check-in closes (see closesAt) the tournament is running, or cancelled for too few teams.
  */
 export type ServicePhase = 'registration' | 'checkin' | 'running' | 'completed' | 'cancelled';
 
@@ -66,7 +66,7 @@ export interface CheckinRecord {
   downMs: number;
   /** An administrator chose to start after this many minutes: no more check-in than that is owed to the players. */
   shortenedTo?: number;
-  /** Since when the matches of the voters cannot be counted; about this start only if not from before `startAt`. */
+  /** Since when the matches of the voters cannot be counted; about this start only if not from before closesAt(). */
   countFailedAt?: number;
   /** How often the start was postponed because the bot had been down, see MAX_POSTPONEMENTS. */
   postponements?: number;
@@ -158,6 +158,8 @@ export interface CouncilAction {
   after?: StartTimes;
   /** undo of a move that opened check-in: who had checked in, for when it is undone. */
   checkins?: Record<string, number>;
+  /** ... and what the players had voted for (map_vote.ts), which ends with check-in. */
+  mapVotes?: Record<string, string[]>;
   /** restarted: the game. */
   title?: string;
   /** undo: the action it takes back. */
@@ -185,8 +187,21 @@ export interface CouncilMeta {
 export interface ServiceMetaV1 extends Roster {
   v: 1;
   phase: ServicePhase;
-  /** Absolute times in epoch milliseconds. The tick compares them with the clock; no timer is the truth. */
+  /**
+   * The advertised start: the time in every text, and what the poll was about. Players can still check in for
+   * `graceMinutes` after it. Absolute times in epoch milliseconds. The tick compares them with the clock; no timer is
+   * the truth.
+   */
   startAt: number;
+  /**
+   * How long after `startAt` check-in closes, the teams are drawn and the first matches start. Absent in a tournament
+   * from before there was such a time: there it is 0, everything happens at `startAt`.
+   */
+  graceMinutes?: number;
+  /** The reminders that were sent, with the moment each was due, see reminders.ts. */
+  reminded?: Record<string, number>;
+  /** When the start was moved the last time. */
+  timesSetAt?: number;
   /** When check-in opens: `startAt - checkinMinutes`. Stored so that it can be moved on its own. */
   checkinOpensAt: number;
   checkinMinutes: number;
@@ -226,6 +241,12 @@ export interface ServiceMetaV1 extends Roster {
 }
 
 export type ServiceMeta = ServiceMetaV1;
+
+export const graceMinutesOf = (meta: Pick<ServiceMeta, 'graceMinutes'>): number => meta.graceMinutes ?? 0;
+
+/** THE deadline before the play: sign-up and check-in close, the teams are drawn and the first matches start. */
+export const closesAt = (meta: Pick<ServiceMeta, 'startAt' | 'graceMinutes'>): number =>
+  meta.startAt + graceMinutesOf(meta) * 60_000;
 
 export class MetaVersionError extends Error {
   constructor(readonly found: unknown) {
@@ -319,6 +340,10 @@ export function parseMeta(stored: TournamentMeta): ServiceMeta {
     delete meta.election;
   }
   if (meta.sims !== undefined && !(isObject(meta.sims) && isTime(meta.sims.gameSeconds))) delete meta.sims;
+  if (meta.reminded !== undefined && !isObject(meta.reminded)) delete meta.reminded;
+  if (meta.graceMinutes !== undefined && !(isTime(meta.graceMinutes) && meta.graceMinutes >= 0)) {
+    delete meta.graceMinutes;
+  }
   if (typeof meta.statusMessageId !== 'string') meta.statusMessageId = null;
   if (typeof meta.timezone !== 'string') meta.timezone = DEFAULT_TIMEZONE;
   if (typeof meta.createdBy !== 'string') meta.createdBy = 'system';
@@ -328,6 +353,8 @@ export function parseMeta(stored: TournamentMeta): ServiceMeta {
 export interface NewMetaInput {
   startAt: number;
   checkinMinutes: number;
+  /** Left out: 0, see ServiceMetaV1.graceMinutes. */
+  graceMinutes?: number;
   timezone: string;
   createdBy: string;
   channels: TournamentChannelIds;
@@ -341,6 +368,7 @@ export function newMeta(input: NewMetaInput): ServiceMeta {
     startAt: input.startAt,
     checkinOpensAt: input.startAt - input.checkinMinutes * 60_000,
     checkinMinutes: input.checkinMinutes,
+    ...(input.graceMinutes !== undefined ? { graceMinutes: input.graceMinutes } : {}),
     timezone: input.timezone,
     createdBy: input.createdBy,
     channels: { ...input.channels },

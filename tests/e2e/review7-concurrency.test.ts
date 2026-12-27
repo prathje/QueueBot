@@ -3,6 +3,7 @@ import { appoint, consoleOf, openMenu } from './council_helpers';
 import { findMatch, joinQueue, matchOf, MESSAGE_UPDATE_MS, readyUp, startMatch } from './helpers';
 import { bad, crowd, slow, together, say as report } from './review7_support';
 import {
+  GRACE_MS,
   activeTournament,
   checkIn,
   createTournament,
@@ -354,7 +355,7 @@ describe('probes: 50 players in the same instant, every storage call takes 30 ms
     expect(
       Object.values(activeTournament(world).meta.enrolments).filter((x: any) => x.checkedInAt != null),
     ).toHaveLength(N);
-    await world.advance(START_NOW_MINUTES * MINUTE + 2 * TICK_MS);
+    await world.advance(START_NOW_MINUTES * MINUTE + GRACE_MS + 2 * TICK_MS);
     // while the matches are made
     const d = await together(
       world,
@@ -406,7 +407,7 @@ describe('probes: 50 players in the same instant, every storage call takes 30 ms
     await startNow(world);
     await checkIn(world, players);
     const gate = world.discord.pause('channels.create');
-    await world.advance(START_NOW_MINUTES * MINUTE + TICK_MS);
+    await world.advance(START_NOW_MINUTES * MINUTE + GRACE_MS + TICK_MS);
     const late = crowd(world, 1, 'late')[0];
     const click = late.tryClick(statusMessage(world), 'Enrol');
     const change = players[0].tryClick(statusMessage(world), 'Undo check-in');

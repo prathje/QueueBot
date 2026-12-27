@@ -15,6 +15,7 @@ import {
 } from './helpers';
 import { bad, crowd, hang, slow, slowDiscord, together } from './review7_support';
 import {
+  GRACE_MS,
   activeTournament,
   checkIn,
   createTournament,
@@ -277,7 +278,7 @@ describe('the tournament while Discord hangs', () => {
     const players = crowd(world, 8);
     await start(players);
     const gate = world.discord.pause('channels.create');
-    await world.advance(START_NOW_MINUTES * MINUTE + TICK_MS);
+    await world.advance(START_NOW_MINUTES * MINUTE + GRACE_MS + TICK_MS);
     const from = Date.now();
     await all(players.map((p) => () => p.tryClick(statusMessage(world), '🔄 Refresh')));
     expect(Date.now() - from).toBeLessThan(30_000);
@@ -296,7 +297,7 @@ describe('the tournament while Discord hangs', () => {
     const players = crowd(world, 4);
     await start(players);
     const release = hang(world, 'channels.create', ({ name }) => /-r1-m/.test(name));
-    await world.advance(START_NOW_MINUTES * MINUTE + TICK_MS);
+    await world.advance(START_NOW_MINUTES * MINUTE + GRACE_MS + TICK_MS);
     expect(world.textChannels(/-r1-m/).length).toBe(0);
     const asked = await world.drive(
       world.admin().trySlash('tournament_cancel', { in: weeklyChannel(world), options: { reason: 'test' } }),

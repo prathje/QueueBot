@@ -45,7 +45,7 @@ describe('the settings', () => {
       countPatienceMs: HOUR,
       minTeams: 4,
       autoEnrolVoters: true,
-      checkinMinutes: 30,
+      checkinMinutes: 15,
     });
     expect(settings().slots.map(({ weekday, time }) => `${weekday} ${time}`)).toEqual([
       'friday 19:00',
@@ -76,7 +76,8 @@ describe('the settings', () => {
     ],
     [{ minTeams: 1 }, /minTeams/],
     [{ lockDelayMinutes: -1 }, /lockDelay/],
-    [{ checkInMinutes: 0 }, /checkIn/],
+    [{ checkInMinutes: -1 }, /checkIn/],
+    [{ startGraceMinutes: 31 }, /startGrace/],
     [{ nameTemplate: 'Weekly' }, /\{number\}/],
     [{ nameTemplate: `${'x'.repeat(100)}{number}` }, /too long/],
     [{ matchCountPatienceMinutes: -1 }, /matchCountPatienceMinutes/],
