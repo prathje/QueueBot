@@ -6,6 +6,7 @@ import type { Poll } from './cycle_data';
 import { ELIGIBILITY_TEXT } from './eligibility';
 import { buttonId } from './ids';
 import type { StatusPayload } from './render';
+import { AUTO_LARGE, AUTO_SMALL } from './team_size';
 import { discordTime, discordTimeWithRelative } from './time';
 import { countVoters, votersOf } from './weekly';
 import { plural, safeCut } from '../../utils/text';
@@ -28,7 +29,12 @@ function slotLines(poll: Poll): string {
 export function renderPoll(poll: Poll, mode: string, now: number, minMatches: number): StatusPayload {
   const open = poll.state === 'open' && now < poll.closesAt;
   const needed = playersNeeded(poll);
-  const size = poll.teamSize === 1 ? '1v1' : `teams of ${poll.teamSize}`;
+  const size =
+    poll.teamSizeMode === 'auto'
+      ? `teams of ${AUTO_SMALL}, or of ${AUTO_LARGE} if there are enough players`
+      : poll.teamSize === 1
+        ? '1v1'
+        : `teams of ${poll.teamSize}`;
   const lines: string[] = [];
   if (open) {
     lines.push(

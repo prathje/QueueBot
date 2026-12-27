@@ -54,13 +54,14 @@ import { cycleDecisions } from './cycle_decisions';
 import type { CycleData } from './cycle_data';
 import { activeEnrolments } from './enrolment';
 import { buttonId } from './ids';
-import { CouncilMeta, parseMeta, ServiceMeta } from './meta';
+import { CouncilMeta, parseMeta, ServiceMeta, toStoredMeta } from './meta';
 import { customIdsOf, OwnPosts } from './own_posts';
 import type { LiveMatch } from './ports';
 import { capacityRulesOf, TEXT } from './render';
 import type { PlaceProposal, RunnerSnapshot } from './runner';
 import { PostRecord, seatActionsOf, seatsOf, withSeatAction } from './seat_record';
 import { isGone } from './status_message';
+import type { SizeChoice } from './team_size';
 import { testPlayerName } from '../../utils/test_players';
 import { withTimeout } from '../../utils/timeout';
 import { withAction } from './undo';
@@ -137,6 +138,8 @@ export interface DeskHost {
   /** Whether this member is in the council at this moment. */
   mayDecide(member: GuildMember | null): boolean;
   lookUpNames(playerIds: readonly string[]): Promise<Record<string, string>>;
+  /** The team sizes a tournament can be converted to. */
+  sizes(): SizeChoice[];
   undecidedMatches(tournamentId: string): FlowContext['live'];
   undecidedMatch(matchId: string): LiveMatch | null;
   /** Why somebody forces a result (for the council) and what everybody may read; it goes into the log with the result. */
@@ -187,6 +190,7 @@ export const CONSOLE_ROOTS = [
   'pause',
   'resume',
   'postpone',
+  'size',
   'cancel',
   'warnings',
   'votes',
@@ -460,6 +464,7 @@ export class CouncilDesk {
       meta,
       state,
       rules: capacityRulesOf(record),
+      sizes: this.host.sizes(),
       now: this.host.now(),
       live: this.host.undecidedMatches(tournamentId),
       names,
@@ -683,7 +688,8 @@ export class CouncilDesk {
         change: (meta) => {
           this.requireCouncil(flow);
           const now = this.host.now();
-          const fresh = this.recheck(flow, shown, { ...ctx, meta, now });
+          const record = { ...ctx.record, meta: toStoredMeta(meta) };
+          const fresh = this.recheck(flow, shown, { ...ctx, record, rules: capacityRulesOf(record), meta, now });
           const changed = fresh.execute.kind === 'meta' ? fresh.execute.change(meta, now) : null;
           if (!changed || fresh.execute.kind !== 'meta') throw new RefusedError('That is not possible any more.');
           return withAction(changed, {

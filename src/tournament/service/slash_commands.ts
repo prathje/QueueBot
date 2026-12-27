@@ -41,6 +41,13 @@ export const tournamentCommands = [
         .setMaxValue(MAX_TEAM_SIZE)
         .setRequired(false),
     )
+    .addStringOption((option) =>
+      option
+        .setName('team_size_mode')
+        .setDescription('automatic: teams of 2, or of 3 if enough players are signed up when check-in opens')
+        .addChoices({ name: 'fixed', value: 'fixed' }, { name: 'automatic', value: 'auto' })
+        .setRequired(false),
+    )
     .addBooleanOption((option) =>
       option
         .setName('rated')

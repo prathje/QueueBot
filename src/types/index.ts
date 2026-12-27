@@ -1,5 +1,6 @@
 import type { MapSelectionConfig } from '../services/map_selection';
 import type { SettingsOverrides } from '../tournament/types';
+import type { TeamSizeMode } from '../tournament/service/team_size';
 
 export interface IPlayer {
   discordId: string;
@@ -295,6 +296,8 @@ export interface WeeklyConfig {
   matchCountPatienceMinutes?: number;
   /** Whether the voters of the winning time are enrolled right away. Defaults to true. */
   autoEnrolVoters?: boolean;
+  /** See `tournament.teamSizeMode`, which is the default. */
+  teamSizeMode?: TeamSizeMode;
   /** How long before the start check-in opens. Defaults to `tournament.checkinMinutes`, else 15. */
   checkInMinutes?: number;
   /** How long after the start check-in closes. Defaults to `tournament.startGraceMinutes`, else 5. */
@@ -335,6 +338,11 @@ export interface GamemodeTournamentConfig {
   reminders?: ReminderConfig;
   /** Players per team when a tournament is created without a team size, see defaultTeamSize(). */
   teamSize?: number;
+  /**
+   * 'auto': the sign-up starts with teams of two, and becomes a tournament with teams of three when check-in opens and
+   * there are enough players for `minTeams` of them. Needs a queue of each size. Defaults to 'fixed'.
+   */
+  teamSizeMode?: TeamSizeMode;
   /**
    * Whoever votes or contributes (time poll, maps, council election) needs at least this many rated queue matches in
    * this gamemode; games of tournaments do not count. Against accounts that are only there to vote. The council can

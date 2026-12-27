@@ -2,6 +2,7 @@
 import { checkinState, withCheckinState } from './check_ins';
 import { activeEnrolments } from './enrolment';
 import { closesAt, graceMinutesOf, ServiceMeta, StartTimes } from './meta';
+import { decideAgain } from './team_size';
 
 const MINUTE = 60_000;
 /** Who gets their start back, or a tournament that goes on, has at least this long to check in. */
@@ -43,8 +44,9 @@ function withoutCheckins(meta: ServiceMeta): ServiceMeta {
     Object.entries(meta.enrolments).map(([playerId, enrolment]) => [playerId, withCheckinState(enrolment, 0)]),
   );
   const { mapVote } = meta;
+  const size = meta.size ? { size: decideAgain(meta).size } : {};
   const reopened = meta.phase === 'checkin' && mapVote ? { mapVote: { ...mapVote, votes: {} } } : {};
-  return { ...rest, ...reopened, enrolments };
+  return { ...rest, ...reopened, ...size, enrolments };
 }
 
 /**

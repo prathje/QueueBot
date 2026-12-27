@@ -255,6 +255,7 @@ function reduce(draft: Draft, event: TournamentEvent, replaying?: Replaying): To
           withdrawn: false,
         }));
       draft.standby = event.standby.filter((player) => !players.includes(player));
+      if (event.settings) draft.settings = applySettingsPatch(draft.settings, { level: 'base' }, event.settings);
       return null;
     }
 

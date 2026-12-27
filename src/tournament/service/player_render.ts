@@ -30,7 +30,7 @@ import {
 } from './map_vote';
 import { closesAt, ServiceMeta } from './meta';
 import { discordTime, discordTimeWithRelative } from './time';
-import { drawnWhen } from './render';
+import { drawnWhen, lastConversion } from './render';
 import {
   allTeams,
   invitationsOf,
@@ -125,6 +125,11 @@ export function teamPanel(
   names: ReadonlyMap<string, string>,
 ): PlayerPanel {
   const team = teamOfPlayer(meta, playerId);
+  const converted = lastConversion(meta, teamSize);
+  const size = [
+    `Teams have **${plural(teamSize, 'player')}** in this tournament.`,
+    ...(converted ? [`🔁 ${converted}`] : []),
+  ];
   const nameOf = (other: string): string => plainName(names.get(other) || other, 30);
   if (!team) {
     const open = invitationsOf(meta, playerId);
@@ -132,6 +137,7 @@ export function teamPanel(
     return panel(
       notice,
       [
+        ...size,
         `You are in no team. Make one and invite ${teamSize === 2 ? 'a partner' : `up to ${teamSize - 1} players`}, or ` +
           `stay alone: then you are drafted into a team ${drawnWhen(meta)}.`,
         ...shown.map((invited) => {
@@ -174,14 +180,19 @@ export function teamPanel(
   return panel(
     notice,
     [
+      ...size,
       `Your team: ${bold(team.name)} (${members.length}/${teamSize}), captain ${mention(team.captain)}`,
       `Players: ${members.map((member) => mention(member.playerId)).join(' ')}`,
       ...(invited.length > 0 && (captain || !complete)
         ? [`Invited, no answer yet: ${invited.map(mention).join(' ')}`]
         : []),
       complete
-        ? 'The team is complete. **Everybody has to check in**, or the others are drafted into other teams.'
-        : `It is not complete. If it stays like this, its players are drafted into other teams ${drawnWhen(meta)}.`,
+        ? teamSize > 2
+          ? 'The team is complete. **Everybody has to check in**, or somebody else is drafted into it.'
+          : 'The team is complete. **Everybody has to check in**, or the others are drafted into other teams.'
+        : members.length > 1
+          ? `It is not complete. You stay together: ${teamSize - members.length === 1 ? 'the player' : 'the players'} it misses ${teamSize - members.length === 1 ? 'is' : 'are'} drafted into it ${drawnWhen(meta)}, if there are enough.`
+          : `It is not complete. If it stays like this, its players are drafted into other teams ${drawnWhen(meta)}.`,
     ],
     [
       ...(captain && !complete

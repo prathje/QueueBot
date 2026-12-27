@@ -4,11 +4,12 @@
  *
  * Membership is `teamId` on the sign-up records (enrolment.ts), so a player is in one team at most, and who is not
  * signed up any more is in none. The team itself only has its name, its captain and the open invitations. Capacity and
- * waitlist know nothing about teams except one thing: a complete team is not torn apart because the number of players
- * does not divide evenly, see `placesOf` in enrolment.ts.
+ * waitlist know nothing about teams except one thing: a team is not torn apart because the number of players does not
+ * divide evenly, see `placesOf` in enrolment.ts.
  *
- * When check-in closes, a team stays together if `teamSize` of its members checked in and have a place. Everybody else
- * goes into the draft, also the members of a team that is not complete.
+ * When check-in closes, the members of a team who checked in and have a place stay together. If they are fewer than
+ * `teamSize`, but at least two, the draft gives them the players they miss, as far as there are enough. Everybody else
+ * goes into the draft on their own.
  */
 import { plainName } from '../format';
 import {
@@ -128,7 +129,8 @@ const joined = (meta: ServiceMeta, playerId: string, teamId: string): ServiceMet
   ...meta,
   enrolments: { ...meta.enrolments, [playerId]: { ...meta.enrolments[playerId], teamId } },
 });
-const left = (meta: ServiceMeta, playerIds: readonly string[]): ServiceMeta => {
+/** Players leave the teams they are in. */
+export const takeOut = (meta: ServiceMeta, playerIds: readonly string[]): ServiceMeta => {
   const enrolments = { ...meta.enrolments };
   for (const playerId of playerIds) {
     const { teamId: _teamId, ...rest } = enrolments[playerId];
@@ -136,6 +138,12 @@ const left = (meta: ServiceMeta, playerIds: readonly string[]): ServiceMeta => {
   }
   return settleTeams({ ...meta, enrolments });
 };
+
+/** A team that ended by no fault of its captain does not count for how many they may make: `by` -1, and 1 to count it again. */
+export function refundTeam(meta: ServiceMeta, captainId: string, by: 1 | -1): ServiceMeta {
+  const record = recordOf(teamsOf(meta), captainId);
+  return withRecord(meta, captainId, { ...record, made: Math.max(0, record.made + by) });
+}
 
 export type TeamRefusal =
   | 'notEnrolled'
@@ -285,7 +293,7 @@ export function revokeInvite(meta: ServiceMeta, captainId: string, playerId: str
 /** The player stays signed up, on their own. */
 export function leaveTeam(meta: ServiceMeta, playerId: string): TeamResult {
   const team = teamOfPlayer(meta, playerId);
-  return team ? { ok: true, meta: left(meta, [playerId]), team } : refuse('noTeam');
+  return team ? { ok: true, meta: takeOut(meta, [playerId]), team } : refuse('noTeam');
 }
 
 /** The captain takes somebody out, e.g. who does not check in. */
@@ -294,7 +302,7 @@ export function dismissMember(meta: ServiceMeta, captainId: string, playerId: st
   if (!team) return refuse('noTeam');
   if (team.captain !== captainId) return refuse('notCaptain');
   if (playerId === captainId || teamOfPlayer(meta, playerId)?.id !== team.id) return refuse('notMember');
-  return { ok: true, meta: left(meta, [playerId]), team };
+  return { ok: true, meta: takeOut(meta, [playerId]), team };
 }
 
 export function disbandTeam(meta: ServiceMeta, captainId: string): TeamResult {
@@ -307,7 +315,7 @@ export function disbandTeam(meta: ServiceMeta, captainId: string): TeamResult {
 /** All members are on their own again. Null: there is no such team. */
 export function dissolveTeam(meta: ServiceMeta, teamId: string): ServiceMeta | null {
   if (!teamById(meta, teamId)) return null;
-  return left(
+  return takeOut(
     meta,
     membersOf(meta, teamId).map((member) => member.playerId),
   );

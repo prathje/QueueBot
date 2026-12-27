@@ -40,6 +40,7 @@ import {
   waitingPost,
 } from './weekly_render';
 import { plural } from '../../utils/text';
+import type { TeamSizeMode } from './team_size';
 
 /** The council has this long to take back that a poll was closed early, before the time is decided. */
 export const EARLY_CLOSE_DELAY_MS = 10 * 60 * 1000;
@@ -60,6 +61,7 @@ export interface WeeklyOrder {
   voters: string[];
   settings: WeeklySettings;
   teamSize: number;
+  teamSizeMode?: TeamSizeMode;
 }
 
 export interface CycleHost {
@@ -70,7 +72,9 @@ export interface CycleHost {
   mode: string;
   store: TournamentStore;
   now(): number;
+  /** Of a new poll; with an automatic size the smaller one. */
   teamSize(): number;
+  teamSizeMode(): TeamSizeMode;
   weeklyChannel(): TextChannel | null;
   councilChannel(): TextChannel | null;
   own: OwnPosts;
@@ -277,6 +281,7 @@ export class WeeklyCycle {
       ...pollTimes(settings, now),
       timezone: settings.timezone,
       teamSize: this.host.teamSize(),
+      ...(this.host.teamSizeMode() === 'auto' ? { teamSizeMode: 'auto' } : {}),
       minTeams: settings.minTeams,
       votes: {},
       nextSeq: 0,
@@ -349,6 +354,7 @@ export class WeeklyCycle {
         voters: result.voters,
         settings,
         teamSize: poll.teamSize,
+        ...(poll.teamSizeMode ? { teamSizeMode: poll.teamSizeMode } : {}),
       });
       return decided(tournament, result.voters.length);
     }

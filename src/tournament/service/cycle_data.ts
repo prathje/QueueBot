@@ -7,6 +7,7 @@ import type { RuleAction } from './eligibility';
 import { MetaVersionError } from './meta';
 import type { PostRecord } from './seat_record';
 import type { Ballots } from './weekly';
+import type { TeamSizeMode } from './team_size';
 
 export const CYCLE_VERSION = 1;
 /** So many polls that are over are remembered, so that their old messages are answered properly. */
@@ -50,7 +51,9 @@ export interface Poll extends Ballots {
   timezone: string;
   /** Epoch milliseconds, earliest first. */
   slots: number[];
+  /** With an automatic team size: the smaller one, which is enough to play. */
   teamSize: number;
+  teamSizeMode?: TeamSizeMode;
   minTeams: number;
   /** What the council had decided about who may vote when it opened, see eligibility.ts. */
   rule?: number | null;

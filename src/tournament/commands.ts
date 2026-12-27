@@ -135,16 +135,22 @@ export function gameSettings(state: TournamentState, encounter: EncounterState):
 
 /**
  * Check-in is closed: these are the teams (premade and drafted, seeded 1..n) and the standby players. Can be
- * repeated until the layout is frozen.
+ * repeated until the layout is frozen. `settings`: how large the teams are (and what goes with it), if that was decided
+ * after the tournament was created.
  */
 export function finaliseTeams(
   state: TournamentState,
-  input: { teams: TeamInit[]; standby?: PlayerId[] },
+  input: { teams: TeamInit[]; standby?: PlayerId[]; settings?: SettingsPatch },
   ctx: CommandContext,
 ): CommandResult {
   if (!isOrganiser(ctx)) return ORGANISER_ONLY;
   if (state.layout) return reject('wrongPhase', 'the layout is frozen, the teams can no longer be replaced');
-  const settings = currentSettings(state);
+  const issues = input.settings ? validateSettingsPatch(input.settings) : [];
+  if (issues.length > 0) return reject('invalidInput', issues.join('; '));
+  const { settings: patch } = input;
+  const settings = currentSettings(
+    patch ? { ...state, settings: applySettingsPatch(state.settings, { level: 'base' }, patch) } : state,
+  );
   const { teams } = input;
   if (teams.length === 0) return reject('invalidInput', 'no teams');
   if (settings.maxTeams !== undefined && teams.length > settings.maxTeams) {
@@ -162,7 +168,7 @@ export function finaliseTeams(
   const seeds = teams.map((team) => team.seed).sort((a, b) => a - b);
   if (seeds.some((seed, index) => seed !== index + 1)) return reject('invalidInput', 'seeds must be 1..n');
   const standby = [...new Set(input.standby ?? [])].filter((player) => !players.includes(player));
-  return emit(state, ctx, { type: 'teamsFinalised', teams, standby });
+  return emit(state, ctx, { type: 'teamsFinalised', teams, standby, ...(patch ? { settings: patch } : {}) });
 }
 
 /** Fixes format and number of rounds for the teams that are active now. Needs at least minTeams of them. */

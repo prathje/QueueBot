@@ -30,7 +30,7 @@ import type { TournamentPorts } from './ports';
 import type { TournamentImageRenderer } from './images';
 import { BUTTON_PREFIX } from './ids';
 import { closesAt, graceMinutesOf } from './meta';
-import { settingsOf, TEXT } from './render';
+import { settingsOf, sizeText, TEXT } from './render';
 import type { CouncilInteraction } from './council';
 import { ButtonReply, Clock, SIM_ACTIONS, systemClock, TournamentService } from './service';
 import { DEFAULT_SIMS } from './sims';
@@ -514,6 +514,8 @@ export class TournamentManager {
         }
         const name = interaction.options.getString('name') ?? undefined;
         const teamSize = interaction.options.getInteger('team_size') ?? undefined;
+        const typedMode = interaction.options.getString('team_size_mode');
+        const teamSizeMode = typedMode === 'auto' || typedMode === 'fixed' ? typedMode : undefined;
         const rated = interaction.options.getBoolean('rated') ?? undefined;
         const checkinMinutes = interaction.options.getInteger('checkin_minutes') ?? undefined;
         const graceMinutes = interaction.options.getInteger('grace_minutes') ?? undefined;
@@ -524,6 +526,7 @@ export class TournamentManager {
           createdBy: interaction.user.id,
           ...(name !== undefined ? { name } : {}),
           ...(teamSize !== undefined ? { teamSize } : {}),
+          ...(teamSizeMode !== undefined ? { teamSizeMode } : {}),
           ...(rated !== undefined ? { rated } : {}),
           ...(checkinMinutes !== undefined ? { checkinMinutes } : {}),
           ...(graceMinutes !== undefined ? { graceMinutes } : {}),
@@ -546,7 +549,7 @@ export class TournamentManager {
             `**Check-in:** ${discordTime(meta.checkinOpensAt, 'f')} (${plural(meta.checkinMinutes, 'minute')} before) to ` +
               `${discordTime(closesAt(meta), 't')} (${plural(graceMinutesOf(meta), 'minute')} after); then the teams are ` +
               'drawn and the first matches start.',
-            `${settings.teamSize === 1 ? '1v1' : `Teams of ${settings.teamSize}`}, at least ${plural(settings.minTeams, 'team')}, ` +
+            `${sizeText(settings, meta)}, at least ${plural(settings.minTeams, 'team')}, ` +
               `${settings.rated ? 'rated' : '**unrated** (a test)'}.`,
           ].join('\n'),
         );

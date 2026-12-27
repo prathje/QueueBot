@@ -709,8 +709,8 @@ describe('signing up', () => {
       expect(roster(world)).toEqual({ in: ['bob', 'carol'], waiting: ['dave'] });
       await world.advance(60 * 1000 + TICK_MS);
       expect(dmTexts(dave).at(-1)).toBe(
-        '🕐 A player withdrew from **Test Cup**, so your team is no longer complete: you are back on the waitlist at ' +
-          'position 1: 1 more player completes the next team.',
+        '🕐 The places in **Test Cup** have changed, and there is no complete team for you any more: you are back on ' +
+          'the waitlist at position 1: 1 more player completes the next team.',
       );
     });
 

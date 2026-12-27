@@ -597,6 +597,7 @@ export function renderConsole(
         ...(started ? [button('c_games', 'Matches & results', ButtonStyle.Primary)] : []),
         button('c_people', 'Players & teams', ButtonStyle.Primary),
         button('c_settings', 'Settings', ButtonStyle.Primary),
+        ...(started ? [] : [button('c_size', 'Team size')]),
         ...(started && !hasSeats ? [] : [button('c_votes', votes)]),
       ),
       row(

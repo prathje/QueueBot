@@ -9,6 +9,7 @@ import { setBarred, setClosed } from './election';
 import { setMapRemoved } from './map_vote';
 import { graceMinutesOf, ServiceMeta } from './meta';
 import { withGrace } from './start_times';
+import { describeSize, SizeEffect } from './team_size';
 import { mention } from '../../utils/test_players';
 import { plural } from '../../utils/text';
 import { dissolveTeam, membersOf, PremadeTeam, restoreTeam, teamById } from './teams';
@@ -25,7 +26,9 @@ export type CouncilEffect =
   /** How long after the start check-in closes. */
   | { kind: 'graceSet'; from: number; to: number }
   /** See check_ins.ts. */
-  | CheckinEffect;
+  | CheckinEffect
+  /** See team_size.ts. */
+  | SizeEffect;
 
 export function describeEffect(effect: CouncilEffect): string {
   switch (effect.kind) {
@@ -55,6 +58,8 @@ export function describeEffect(effect: CouncilEffect): string {
       return `checked ${mention(effect.playerId)} in`;
     case 'checkedOut':
       return `took the check-in of ${mention(effect.playerId)} back`;
+    case 'sizeSet':
+      return describeSize(effect);
   }
 }
 
@@ -90,6 +95,8 @@ export function inverseOf(effect: CouncilEffect, meta: ServiceMeta): CouncilEffe
     case 'checkedIn':
     case 'checkedOut':
       return checkinEffect(effect.playerId, effect.now, effect.was);
+    case 'sizeSet':
+      return { ...effect, from: { ...effect.from, ...effect.to }, to: effect.from };
   }
 }
 
@@ -123,6 +130,9 @@ export function applyEffect(
     case 'checkedIn':
     case 'checkedOut':
       return setCheckin(meta, effect.playerId, effect.now);
+    case 'sizeSet':
+      // Needs more than the effect, see convertTo and sizeTakenBack.
+      return null;
   }
 }
 

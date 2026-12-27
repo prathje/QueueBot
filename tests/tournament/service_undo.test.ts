@@ -3,7 +3,7 @@
  * teams, the maps, the election and the start, once all of it is undone everything is as it was.
  */
 import { checkinEffect, checkinState, setCheckin } from '../../src/tournament/service/check_ins';
-import { applyEffect, CouncilEffect } from '../../src/tournament/service/effects';
+import { applyEffect, CouncilEffect, describeEffect } from '../../src/tournament/service/effects';
 import { stand } from '../../src/tournament/service/election';
 import { applyEnrolment, CapacityRules } from '../../src/tournament/service/enrolment';
 import { proposeMap } from '../../src/tournament/service/map_vote';
@@ -18,6 +18,7 @@ import {
   teamById,
   teamsOf,
 } from '../../src/tournament/service/teams';
+import { convertByHand, SizeChoice } from '../../src/tournament/service/team_size';
 import { takeBack, withAction } from '../../src/tournament/service/undo';
 import { createRng } from '../../src/tournament/rng';
 
@@ -27,12 +28,16 @@ const START = T0 + 7 * 24 * 60 * MINUTE;
 const RULES: CapacityRules = { teamSize: 2, minTeams: 2 };
 const PLAYERS = ['1', '2', '3', '4', '5', '6', '7'];
 
+/** The rules follow the size, as they do for the service. */
+const rulesOf = (meta: ServiceMeta): CapacityRules => ({ ...RULES, teamSize: meta.size?.teamSize ?? RULES.teamSize });
+const SIZES: SizeChoice[] = [1, 2, 3].map((teamSize) => ({ teamSize, mapSelection: { mode: 'ban' } }));
+
 const ok = (result: { ok: true; meta: ServiceMeta } | { ok: false; refusal: string }): ServiceMeta => {
   if (!result.ok) throw new Error(result.refusal);
   return result.meta;
 };
 const act = (meta: ServiceMeta, type: 'enrol' | 'withdraw' | 'remove' | 'reinstate', playerId: string, at: number) => {
-  const { roster, changed } = applyEnrolment(meta, { type, playerId, at }, RULES);
+  const { roster, changed } = applyEnrolment(meta, { type, playerId, at }, rulesOf(meta));
   // The teams follow, as they do with every change the service stores.
   return changed ? settleTeams({ ...meta, enrolments: roster.enrolments, nextSeq: roster.nextSeq }) : null;
 };
@@ -50,7 +55,7 @@ function signedUp(): ServiceMeta {
   PLAYERS.forEach((playerId, index) => (meta = act(meta, 'enrol', playerId, T0 + index) as ServiceMeta));
   meta = ok(createTeam(meta, '1', 'Foxes', T0));
   meta = ok(invite(meta, '1', '4', 2, T0));
-  meta = ok(acceptInvite(meta, '4', 'p1', RULES, T0));
+  meta = ok(acceptInvite(meta, '4', 'p1', rulesOf(meta), T0));
   meta = ok(proposeMap(meta, '2', 'ctf_a', ['ctf_a', 'ctf_b'], T0));
   return ok(stand(meta, '3', T0));
 }
@@ -72,6 +77,7 @@ const essence = (meta: ServiceMeta): unknown => ({
   maps: meta.mapVote?.proposals,
   closed: meta.election?.closed === true,
   barred: meta.election?.barred ?? [],
+  size: [meta.size?.teamSize ?? 2, meta.size?.mode ?? 'fixed', meta.size?.mapSelection ?? { mode: 'ban' }],
 });
 
 const by = { by: 'judge' };
@@ -85,7 +91,7 @@ function remove(meta: ServiceMeta, type: 'removed' | 'readmitted', playerId: str
   return decide(meta, changed, { at, type, playerId, enrolment, ...(team ? { team } : {}) });
 }
 const effect = (meta: ServiceMeta, what: CouncilEffect, at: number): ServiceMeta | null =>
-  decide(meta, applyEffect(what, meta, RULES, 1), { at, type: 'effect', effect: what });
+  decide(meta, applyEffect(what, meta, rulesOf(meta), 1), { at, type: 'effect', effect: what });
 const dissolve = (meta: ServiceMeta, at: number): ServiceMeta | null => {
   const team = teamById(meta, 'p1');
   const members = membersOf(meta, 'p1').map((member) => member.playerId);
@@ -97,7 +103,7 @@ const move = (meta: ServiceMeta, startAt: number, at: number, opensAt = startAt 
   return withAction(moved, { ...by, at, type: 'startMoved', before, after: startTimesOf(moved) });
 };
 function undo(meta: ServiceMeta, id: string, at: number): ServiceMeta | string {
-  const taken = takeBack(meta, id, RULES, at);
+  const taken = takeBack(meta, id, rulesOf(meta), at);
   if ('refusal' in taken) return taken.refusal;
   return withAction(settleTeams(taken.meta), { ...taken.action, ...by, at, type: 'undo', target: id });
 }
@@ -109,6 +115,10 @@ const must = (meta: ServiceMeta | null): ServiceMeta => {
 const council = (meta: ServiceMeta, playerId: string, checkIn: boolean, at: number): ServiceMeta | null => {
   const was = checkinState(meta.enrolments[playerId]);
   return was > 0 === checkIn ? null : effect(meta, checkinEffect(playerId, was, checkIn ? at : -at), at);
+};
+const convert = (meta: ServiceMeta, wanted: number | 'auto', at: number): ServiceMeta | null => {
+  const converted = convertByHand(meta, wanted, SIZES, rulesOf(meta), at);
+  return converted && decide(meta, settleTeams(converted.meta), { at, type: 'effect', effect: converted.effect });
 };
 /** Check-in is open, and some have pressed the button. */
 function checkingIn(): ServiceMeta {
@@ -149,6 +159,8 @@ it.each(Array.from({ length: Number(process.env.EVENINGS ?? 300) }, (_, index) =
       () => effect(meta, { kind: 'mapRemoved', map: 'ctf_a' }, now),
       () => effect(meta, { kind: 'electionClosed' }, now),
       () => effect(meta, { kind: 'candidateOut', playerId: '3' }, now),
+      () => convert(meta, pick([1, 2, 3, 'auto'] as const), now),
+      () => convert(meta, pick([2, 3] as const), now),
       ...(open
         ? [
             () => move(meta, meta.startAt + 30 * MINUTE, now, meta.checkinOpensAt),
@@ -169,8 +181,8 @@ it.each(Array.from({ length: Number(process.env.EVENINGS ?? 300) }, (_, index) =
       const next = pick(decisions())();
       if (next && typeof next !== 'string') {
         meta = next;
-        const { id, type, target, playerId } = meta.council!.actions!.slice(-1)[0];
-        story.push(`${id} ${type} ${target ?? playerId ?? ''}`);
+        const { id, type, target, playerId, effect: what } = meta.council!.actions!.slice(-1)[0];
+        story.push(`${id} ${type} ${target ?? playerId ?? ''} ${what ? describeEffect(what) : ''}`);
       }
     }
     // Whatever stands and is no undo is taken back, in any order.

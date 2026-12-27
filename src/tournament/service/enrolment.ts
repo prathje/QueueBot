@@ -121,25 +121,39 @@ export function signUpsOf(roster: Roster): SignUp[] {
   return activeEnrolments(roster).map((enrolment) => ({ kind: 'player', id: enrolment.playerId }));
 }
 
+/** A premade team that plays together, with its players who are there. */
+export interface KeptTeam {
+  id: string;
+  players: string[];
+}
+
 /**
  * Who gets the places among these players (in sign-up order), and which premade teams stay together.
  *
  * With `maxTeams`, the places go to those who signed up first, team or not: a team is no way past the waitlist. Among
  * the players with a chance of a place the last ones are left over when they do not divide into teams; that is always a
- * player without a complete team, so that nobody tears a team apart by signing up.
+ * player without such a team, so that nobody tears a team apart by signing up.
+ *
+ * A complete team stays together. So does an incomplete one with at least two of its players here: others from this list
+ * fill it up (the draft picks who), as long as there are places for so many teams; the teams that signed up first come
+ * first, and the players of the others are on their own. With teams of two there is no such team.
  */
 export function placesOf(
   players: readonly Enrolment[],
   rules: CapacityRules,
-): { admitted: Enrolment[]; teams: Array<{ id: string; players: string[] }> } {
+): { admitted: Enrolment[]; /** Those with fewer than `teamSize` players are to be filled up. */ teams: KeptTeam[] } {
   const teamSize = Math.max(1, rules.teamSize);
   const inside = players.slice(0, rules.maxTeams === undefined ? players.length : rules.maxTeams * teamSize);
-  const teams: Array<{ id: string; players: string[] }> = [];
+  const teams: KeptTeam[] = [];
   if (teamSize > 1 && rules.premadeTeams !== false) {
+    const short: KeptTeam[] = [];
     for (const id of new Set(inside.map((enrolment) => enrolment.teamId))) {
+      if (id === undefined) continue;
       const members = inside.filter((enrolment) => enrolment.teamId === id).map((enrolment) => enrolment.playerId);
-      if (id !== undefined && members.length >= teamSize) teams.push({ id, players: members.slice(0, teamSize) });
+      if (members.length >= teamSize) teams.push({ id, players: members.slice(0, teamSize) });
+      else if (members.length > 1) short.push({ id, players: members });
     }
+    teams.push(...short.slice(0, Math.floor(inside.length / teamSize) - teams.length));
   }
   const together = new Set(teams.flatMap((team) => team.players));
   const alone = inside.filter((enrolment) => !together.has(enrolment.playerId));

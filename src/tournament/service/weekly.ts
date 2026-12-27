@@ -16,6 +16,7 @@ import {
   MAX_NAME_LENGTH,
   MAX_START_GRACE_MINUTES,
 } from './limits';
+import { canBeAuto, sizesOf } from './team_size';
 import { DEFAULT_TIMEZONE, isValidTimeZone, parseLocalDateTime, wallClockAt } from './time';
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -97,6 +98,9 @@ export function weeklySetupOf(gamemode: GamemodeConfig): WeeklySetup {
   }
   if (settings.checkinMinutes + settings.graceMinutes === 0) {
     issues.push('checkInMinutes and startGraceMinutes are both 0: nobody could check in');
+  }
+  if ((config.teamSizeMode ?? gamemode.tournament?.teamSizeMode) === 'auto' && !canBeAuto(sizesOf(gamemode))) {
+    issues.push('teamSizeMode auto needs a queue for teams of two and one for teams of three');
   }
   if (!settings.nameTemplate.includes('{number}')) issues.push('nameTemplate has to contain {number}');
   if (weeklyName(settings.nameTemplate, 'x'.repeat(20), 9999).length > MAX_NAME_LENGTH) {

@@ -46,6 +46,7 @@ import type {
   EncounterState,
   EventType,
   GameResult,
+  SettingsOverrides,
   SettingsPatch,
   SettingsScope,
   SettingsTarget,
@@ -74,7 +75,7 @@ import { applyEffect, CouncilEffect, isBeforeStartOnly } from './effects';
 import { electionOf, standings } from './election';
 import type { CycleData } from './cycle_data';
 import { cycleDecisions } from './cycle_decisions';
-import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment } from './enrolment';
+import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment, viewRoster } from './enrolment';
 import { openProposals, rankMaps } from './map_vote';
 import { MAX_START_AHEAD_MS, MAX_START_GRACE_MINUTES } from './limits';
 import { holdOf, keptOutOf } from './queue_hold';
@@ -101,6 +102,18 @@ import {
   withSeatAction,
 } from './seat_record';
 import { beforeStart, graceFrom, MIN_NOTICE_MINUTES, moveStart, startTimesOf } from './start_times';
+import {
+  AUTO_LARGE,
+  AUTO_SMALL,
+  canBeAuto,
+  convertByHand,
+  dissolvedBy,
+  modeOf,
+  openedBy,
+  SizeChoice,
+  teamsOfSize,
+  withSize,
+} from './team_size';
 import { allTeams, membersOf, teamById } from './teams';
 import { discordTime, discordTimeWithRelative, parseLocalDateTime, START_FORMAT } from './time';
 import { takeBack } from './undo';
@@ -117,6 +130,8 @@ export interface FlowContext {
   meta: ServiceMeta;
   state: TournamentState;
   rules: CapacityRules;
+  /** The team sizes the gamemode can play. */
+  sizes: readonly SizeChoice[];
   now: number;
   /** The undecided matches, by encounter. */
   live: ReadonlyMap<string, { matchId: string; gameNumber: number; state: string }>;
@@ -151,7 +166,17 @@ export type Execution =
       kind: 'meta';
       action: Pick<
         CouncilAction,
-        'type' | 'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'target' | 'effect' | 'checkins' | 'mapVotes'
+        | 'type'
+        | 'playerId'
+        | 'enrolment'
+        | 'team'
+        | 'before'
+        | 'after'
+        | 'target'
+        | 'effect'
+        | 'checkins'
+        | 'mapVotes'
+        | 'joined'
       >;
       change(meta: ServiceMeta, now: number): ServiceMeta | null;
       /** It still matters when the tournament is over. */
@@ -1305,7 +1330,9 @@ function settingsScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const { state, meta } = ctx;
   if (meta.phase === 'completed' || meta.phase === 'cancelled') return text('The tournament is over.');
   const [scope, key, raw] = path;
-  const levels = settingsLevels(state);
+  // The size of the teams is not in the log before they are made.
+  const sized = (settings: SettingsOverrides): SettingsOverrides => withSize(settings, ctx.record, meta);
+  const levels = { ...settingsLevels(state), tournament: sized(state.settings) };
   const inRounds = state.layout !== null && getPhase(state) === 'rounds' && formatOf(state) === 'swiss';
   const resolved = (at: SettingsScope, from = levels): TournamentSettings => resolveSettings(from, at);
   const show = (field: SettingField, from = levels): string => {
@@ -1396,7 +1423,7 @@ function settingsScreen(ctx: FlowContext, path: readonly string[]): Screen {
   const value =
     key === 'mapSelection' ? { ...resolved({ stage: 'main' }).mapSelection, mode: parsed.value } : parsed.value;
   const patch = (field.extra ? { extra: { [key]: value } } : { [key]: value }) as SettingsPatch;
-  const after = { ...levels, tournament: applySettingsPatch(state.settings, target, patch) };
+  const after = { ...levels, tournament: sized(applySettingsPatch(state.settings, target, patch)) };
   const lines = [`${settingName(key)}: ${show(field)} → **${show(field, after)}**`];
   if (settingValueText(key, value) === show(field)) {
     lines.push('This is the value it has already: nothing changes for the matches.');
@@ -1509,6 +1536,125 @@ function postponeScreen(ctx: FlowContext, path: readonly string[]): Screen {
       kind: 'meta',
       action: { type: 'startMoved', before: startTimesOf(meta), after },
       change: (current, at) => (beforeStart(current, at) ? moveStart(current, after, at) : null),
+    },
+  });
+}
+
+/** Teams of another size, or a size that follows the number of players. */
+function sizeScreen(ctx: FlowContext, [picked]: readonly string[]): Screen {
+  const { meta, rules, sizes, now } = ctx;
+  if (!beforeStart(meta, now)) return text('The teams are drawn: their size stays as it is.');
+  const mode = modeOf(meta);
+  const players = activeEnrolments(meta).length;
+  const current = `${teamsOfSize(rules.teamSize)}, ${mode === 'auto' ? 'automatic' : 'fixed'}`;
+  const teamsAt = (teamSize: number): number =>
+    viewRoster(meta, { ...rules, teamSize, premadeTeams: false }).capacity.teamCount;
+  const options = [
+    ...sizes
+      .filter(({ teamSize }) => teamSize !== rules.teamSize || mode === 'auto')
+      .map(({ teamSize }) => ({
+        value: String(teamSize),
+        label:
+          teamSize === rules.teamSize ? `Stay with ${teamsOfSize(teamSize)}` : `Convert to ${teamsOfSize(teamSize)}`,
+        description:
+          `${plural(players, 'player')} signed up: ${plural(teamsAt(teamSize), 'team')}` +
+          `${teamsAt(teamSize) < rules.minTeams ? ` (at least ${rules.minTeams} needed)` : ''}`,
+      })),
+    ...(canBeAuto(sizes) && mode !== 'auto'
+      ? [
+          {
+            value: 'auto',
+            label: 'Automatic',
+            description: `Teams of ${AUTO_LARGE} with ${rules.minTeams * AUTO_LARGE} or more players, else of ${AUTO_SMALL}`,
+          },
+        ]
+      : []),
+  ];
+  if (picked === undefined) {
+    if (options.length === 0) return text(`**Team size**: ${current}. This gamemode has no queue for another size.`);
+    return menu(`**Team size**, now: ${current}. Which one instead?`, options, 'Pick a team size');
+  }
+  if (!options.some(({ value }) => value === picked)) return text(STALE);
+  const wanted = picked === 'auto' ? 'auto' : Number(picked);
+  const converted = convertByHand(meta, wanted, sizes, rules, now);
+  if (!converted) return text(STALE);
+  const { effect } = converted;
+  const { teamSize = rules.teamSize } = effect.to;
+  const [was, is] = [viewRoster(meta, rules), viewRoster(converted.meta, { ...rules, teamSize })];
+  const { teamCount, canStart } = is.capacity;
+  const changes = teamSize !== rules.teamSize;
+  const names = (teams: ReadonlyArray<{ name: string }>): string =>
+    teams
+      .slice(0, 12)
+      .map((team) => `**${inlineName(team.name, 40)}**`)
+      .join(', ') + (teams.length > 12 ? ` and ${teams.length - 12} more` : '');
+  const list = (from: readonly Enrolment[], to: readonly Enrolment[]): string => {
+    const there = new Set(from.map(({ playerId }) => playerId));
+    const moved = to.filter(({ playerId }) => !there.has(playerId)).map(({ playerId }) => mention(playerId));
+    return moved.slice(0, 15).join(' ') + (moved.length > 15 ? ` and ${moved.length - 15} more` : '');
+  };
+  const [out, up] = [list(was.waitlist, is.waitlist), list(was.enrolled, is.enrolled)];
+  const levels = {
+    ...settingsLevels(ctx.state),
+    tournament: withSize(ctx.state.settings, ctx.record, converted.meta),
+  };
+  const { chosen } = planLayout(teamCount, levels);
+  const [dissolved, opened] = [dissolvedBy(converted.meta, effect), openedBy(converted.meta, effect)];
+  const compared = [...new Set([rules.teamSize, teamSize])]
+    .map((size) => `${plural(teamsAt(size), 'team')} of ${size}`)
+    .join(', ');
+  const places = rules.maxTeams === undefined ? '' : ` There are ${rules.maxTeams * teamSize} places.`;
+  return confirm({
+    title:
+      wanted === 'auto'
+        ? `Make the team size **automatic**${changes ? ` (${teamsOfSize(teamSize)} for now)` : ''}`
+        : changes
+          ? `Convert the tournament to **${teamsOfSize(teamSize)}**`
+          : `Stay with **${teamsOfSize(teamSize)}**, whatever the number of players`,
+    lines: [
+      ...(wanted === 'auto'
+        ? [
+            meta.phase === 'registration'
+              ? `When check-in opens, the bot converts to teams of ${AUTO_LARGE} if at least ` +
+                `${rules.minTeams * AUTO_LARGE} players are signed up. If too few of them check in, it goes back to ` +
+                `teams of ${AUTO_SMALL} when check-in closes.`
+              : `Check-in is open: the number of players (${players}) decides now. Teams of ${AUTO_LARGE} become teams ` +
+                `of ${AUTO_SMALL} when check-in closes and too few are there.`,
+          ]
+        : mode === 'auto'
+          ? ['The bot does not change the size by itself any more.']
+          : []),
+      `${plural(players, 'player')} signed up: ${compared}.${places}`,
+      ...(!canStart
+        ? [
+            `⚠️ **Too few players for now**: at least ${plural(rules.minTeams, 'team')} are needed, or it is cancelled when check-in closes.`,
+          ]
+        : chosen
+          ? [`Schedule: ${formatLayoutPreview(chosen, teamCount)}`]
+          : []),
+      ...(out ? [`Onto the waitlist: ${out}`] : []),
+      ...(up ? [`Get a place: ${up}`] : []),
+      ...(opened.length > 0 ? [`Premade teams that stay, with a free place: ${names(opened)}`] : []),
+      ...(dissolved.length > 0
+        ? [`**Premade teams that are dissolved** (more than ${plural(teamSize, 'player')}): ${names(dissolved)}`]
+        : []),
+      ...(changes
+        ? [
+            `The maps are those of the queue with ${teamsOfSize(teamSize)}, unless the players vote for others.`,
+            'It is announced in the weekly channel; the players of these premade teams get a DM.',
+          ]
+        : []),
+    ],
+    undo:
+      'Undo brings back the size and the premade teams as they were, without players who withdrew or joined another ' +
+      'team since. Not after the teams are drawn.',
+    danger: dissolved.length > 0,
+    fingerprint: `size:${JSON.stringify([rules.teamSize, mode, effect.to, dissolved.map(({ id }) => id)])}`,
+    execute: {
+      kind: 'meta',
+      action: { type: 'effect', effect },
+      change: (current, at) =>
+        beforeStart(current, at) ? (convertByHand(current, wanted, sizes, rules, at)?.meta ?? null) : null,
     },
   });
 }
@@ -1626,7 +1772,7 @@ function undoScreen(ctx: FlowContext, id: string): Screen {
     lines: [...taken.lines, ...seatLines(ctx, taken.meta, taken.action.effect)],
     undo: 'This undo can be undone itself.',
     // What it does has to be what was shown; the minutes until the start are not.
-    fingerprint: `${fingerprint}:${JSON.stringify([taken.print ?? taken.lines.length, taken.action.effect, meta.startAt, taken.action.enrolment?.status])}`,
+    fingerprint: `${fingerprint}:${JSON.stringify([taken.print ?? [taken.lines.length, taken.action.effect], meta.startAt, taken.action.enrolment?.status])}`,
     execute: {
       kind: 'meta',
       action: { type: 'undo', target: decision.id, ...taken.action },
@@ -1655,6 +1801,8 @@ export function screenOf(ctx: FlowContext, path: readonly string[]): Screen {
       return pauseScreen(ctx, false);
     case 'postpone':
       return postponeScreen(ctx, rest);
+    case 'size':
+      return sizeScreen(ctx, rest);
     case 'cancel':
       return cancelScreen(ctx);
     case 'warnings':

@@ -140,6 +140,8 @@ import {
   RunView,
   settingsOf,
   signUpOpen,
+  sizeAnnouncement,
+  sizeDms,
   startedAnnouncement,
   decidedLines,
   TEXT,
@@ -175,6 +177,19 @@ import {
 } from './running';
 import { EditOutcome, isGone, renderImages, StatusMessage, StatusView, uploadOf } from './status_message';
 import { DEFAULT_TIMEZONE, discordTime, discordTimeWithRelative, formatLocalDateTime, isValidTimeZone } from './time';
+import {
+  AUTO_SMALL,
+  canBeAuto,
+  decideAtCheckin,
+  describeSize,
+  fallBack,
+  mapSelectionFor,
+  modeOf,
+  SizeEffect,
+  sizeForLog,
+  sizesOf,
+  TeamSizeMode,
+} from './team_size';
 import { settleTeams, teamById } from './teams';
 import { isTestPlayer, mention, testPlayerId, testPlayerName } from '../../utils/test_players';
 import { forEachBounded, withTimeout } from '../../utils/timeout';
@@ -221,6 +236,8 @@ export interface CreateTournamentInput {
   /** Epoch milliseconds. */
   startAt: number;
   teamSize?: number;
+  /** auto: teams of two, or of three if there are enough players, see team_size.ts. Default: what the gamemode says. */
+  teamSizeMode?: TeamSizeMode;
   rated?: boolean;
   /** How long before the start check-in opens. */
   checkinMinutes?: number;
@@ -443,6 +460,18 @@ export function defaultTeamSize(gamemode: GamemodeConfig): number {
   return sizes.length > 0 ? Math.max(...sizes) : 2;
 }
 
+const SIZE_TEXT = {
+  notAuto: 'An automatic team size needs a queue for teams of two and one for teams of three in this gamemode.',
+  enough: (players: number): string => `${plural(players, 'player')} signed up when check-in opened`,
+  tooFew: (players: number): string => `only ${plural(players, 'player')} checked in`,
+};
+
+/** The record with this meta, for what goes by the record alone (the settings). */
+const withMeta = (record: TournamentRecord, meta: ServiceMeta): TournamentRecord => ({
+  ...record,
+  meta: toStoredMeta(meta),
+});
+
 function slugify(text: string): string {
   const slug = text
     .toLowerCase()
@@ -652,7 +681,8 @@ export class TournamentService {
       store: this.store,
       now: () => this.clock.now(),
       clicksWaiting: (deadline) => this.clicks.waiting(deadline, this.clock.now()),
-      teamSize: () => defaultTeamSize(this.gamemode),
+      teamSize: () => (this.weeklySizeMode() === 'auto' ? AUTO_SMALL : defaultTeamSize(this.gamemode)),
+      teamSizeMode: () => this.weeklySizeMode(),
       weeklyChannel: () => this.permanentWeekly(),
       councilChannel: () => this.councilChannel(),
       own: this.own,
@@ -721,6 +751,7 @@ export class TournamentService {
       access: () => this.councilAccess(),
       mayDecide: (member) => isCouncilMember(this.councilChannel(), member),
       lookUpNames: (playerIds) => this.lookUpNames(playerIds),
+      sizes: () => sizesOf(this.gamemode),
       undecidedMatches: (tournamentId) => this.runner.undecidedMatches(tournamentId),
       undecidedMatch: (matchId) => this.runner.undecidedMatch(matchId),
       noteForced: (matchId, by, note) => this.runner.noteForced(matchId, by, note),
@@ -1398,6 +1429,14 @@ export class TournamentService {
     });
   }
 
+  private sizeMode(): TeamSizeMode {
+    return this.gamemode.tournament?.teamSizeMode ?? 'fixed';
+  }
+
+  private weeklySizeMode(): TeamSizeMode {
+    return this.gamemode.tournament?.weekly?.teamSizeMode ?? this.sizeMode();
+  }
+
   /** Stores a new tournament (under the lock); the tick has to follow. */
   private async createInLock(input: CreateTournamentInput & WeeklyExtras): Promise<ServiceResult<TournamentSnapshot>> {
     const now = this.clock.now();
@@ -1412,7 +1451,16 @@ export class TournamentService {
       return fail(`${discordTime(input.startAt)} is more than a year away. Is the year right?`);
     }
 
-    const teamSize = input.teamSize ?? defaultTeamSize(this.gamemode);
+    const sizes = sizesOf(this.gamemode);
+    // Who asks for a size gets it; the automatic one is for who does not.
+    const mode = input.teamSizeMode ?? (input.teamSize === undefined ? this.sizeMode() : 'fixed');
+    if (mode === 'auto' && !canBeAuto(sizes)) return fail(SIZE_TEXT.notAuto);
+    if (mode === 'auto' && input.teamSize !== undefined && input.teamSize !== AUTO_SMALL) {
+      return fail(
+        `With an automatic team size the sign-up starts with teams of ${AUTO_SMALL}: leave the team size out.`,
+      );
+    }
+    const teamSize = mode === 'auto' ? AUTO_SMALL : (input.teamSize ?? defaultTeamSize(this.gamemode));
     if (!Number.isInteger(teamSize) || teamSize < 1 || teamSize > MAX_TEAM_SIZE) {
       return fail(`The team size has to be a whole number from 1 to ${MAX_TEAM_SIZE}.`);
     }
@@ -1432,15 +1480,13 @@ export class TournamentService {
     const timezone = input.timezone ?? this.gamemode.tournament?.timezone ?? DEFAULT_TIMEZONE;
     if (!isValidTimeZone(timezone)) return fail(`\`${timezone}\` is not a time zone the bot knows.`);
 
-    // The map is selected as in the gamemode's queue of the same team size (bans, if the queue bans), unless the
-    // gamemode's own tournament settings say how.
-    const queue = this.gamemode.queues.find((candidate) => candidate.playerCount === teamSize * 2);
-    const configured = this.gamemode.tournament?.settings?.base?.mapSelection;
-    const mapSelection: SettingsPatch =
-      queue?.mapSelection?.mode && configured === undefined
-        ? { mapSelection: { ...queue.mapSelection, mode: queue.mapSelection.mode } }
-        : {};
-    const base: SettingsPatch = { teamSize, rated: input.rated ?? true, ...mapSelection, ...input.base };
+    const mapSelection = mapSelectionFor(this.gamemode, teamSize);
+    const base: SettingsPatch = {
+      teamSize,
+      rated: input.rated ?? true,
+      ...(mapSelection ? { mapSelection } : {}),
+      ...input.base,
+    };
     const issues = validateSettingsPatch(base);
     if (issues.length > 0) return fail(`These settings do not work: ${issues.join('; ')}.`);
 
@@ -1492,6 +1538,7 @@ export class TournamentService {
         createdBy: input.createdBy,
         channels: this.channelIds(null),
       }),
+      ...(mode === 'auto' ? { size: { mode } } : {}),
       ...(await this.voteRuleNow()),
       ...(input.voters
         ? enrolVoters(
@@ -1927,7 +1974,8 @@ export class TournamentService {
       kind: 'weekly',
       id: order.tournamentId,
       startAt: order.startAt,
-      teamSize: order.teamSize,
+      ...(order.teamSizeMode === 'auto' ? {} : { teamSize: order.teamSize }),
+      teamSizeMode: order.teamSizeMode ?? 'fixed',
       checkinMinutes: settings.checkinMinutes,
       graceMinutes: settings.graceMinutes,
       timezone: settings.timezone,
@@ -2486,11 +2534,37 @@ export class TournamentService {
       }
       return this.onStartDue(current);
     }
+    current = await this.decideSize(current);
     const seenAt = current.meta.checkin?.seenAt;
     if (seenAt === undefined || now - seenAt < CHECKIN_NOTE_MS) return current;
     return this.mutate(current.record.id, (meta) =>
       meta.phase === 'checkin' && meta.checkin ? { ...meta, checkin: noteCheckin(meta.checkin, now) } : null,
     );
+  }
+
+  /** Check-in is open: the one time an automatic team size looks at the number of players, see decideAtCheckin. */
+  private async decideSize(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
+    const sizes = sizesOf(this.gamemode);
+    const now = this.clock.now();
+    if (!decideAtCheckin(snapshot.meta, capacityRulesOf(snapshot.record), sizes, now)) return snapshot;
+    let effect: SizeEffect | undefined;
+    const decided = await this.mutate(snapshot.record.id, (meta, record) => {
+      const result = decideAtCheckin(meta, capacityRulesOf(record), sizes, now);
+      effect = result?.effect;
+      if (!result || !effect) return result?.meta ?? null;
+      const reason = SIZE_TEXT.enough(result.players);
+      return withAction(result.meta, { at: now, by: 'system', type: 'effect', effect, reason });
+    });
+    if (effect) this.tellConversion(decided, effect, SIZE_TEXT.enough(activeEnrolments(decided.meta).length));
+    return decided;
+  }
+
+  /** The teams have another size: a post for everybody, and DMs to those whose team it changes something for. */
+  private tellConversion({ record, meta }: TournamentSnapshot, effect: SizeEffect, why?: string): void {
+    console.log(`Tournament ${record.name} (${record.id}): ${describeSize(effect)}`);
+    this.postLater(this.weeklyChannel(meta), sizeAnnouncement(record, meta, effect, why));
+    const texts = sizeDms(record, meta, effect);
+    this.dmLater([...texts.keys()], (playerId) => texts.get(playerId) as string);
   }
 
   /**
@@ -2574,19 +2648,22 @@ export class TournamentService {
    * finds the layout in the log and only changes the phase. Runs under the lock, so a check-in or withdrawal that
    * races the deadline is either before it (and counts) or after it (and is refused).
    */
-  private async onStartDue(snapshot: TournamentSnapshot): Promise<TournamentSnapshot> {
-    const { record, meta } = snapshot;
+  private async onStartDue(due: TournamentSnapshot): Promise<TournamentSnapshot> {
     const now = this.clock.now();
-    const settings = settingsOf(record);
-    const loaded = await loadLog(this.store, record.id);
-    if (!loaded) throw new TournamentGoneError(record.id);
+    let snapshot = due;
+    const { id } = due.record;
+    const loaded = await loadLog(this.store, id);
+    if (!loaded) throw new TournamentGoneError(id);
 
     if (!loaded.state.layout) {
       const postponed = await this.postponeStart(snapshot);
       if (postponed) return postponed;
     }
 
-    const left = loaded.state.layout ? new Set<string>() : await this.checkedInButGone(meta);
+    const left = loaded.state.layout ? new Set<string>() : await this.checkedInButGone(due.meta);
+    if (!loaded.state.layout) snapshot = await this.fallBackToSmall(snapshot, left);
+    const { record, meta } = snapshot;
+    const settings = settingsOf(record);
     const outcome = closeCheckIn(meta, capacityRulesOf(record), left);
     const names: Record<string, string> = {};
     let state = loaded.state;
@@ -2619,6 +2696,8 @@ export class TournamentService {
           );
         }
       }
+      const patch = sizeForLog(loaded.state.settings, record, meta);
+      const size = patch ? { settings: patch } : {};
       const together = runSettingsOf(settings).premadeTeams ? outcome.teams : [];
       const teams = buildTeams({
         seed: record.config.seed,
@@ -2642,7 +2721,7 @@ export class TournamentService {
             batch.run((before) => recordNoShow(before, { kind: 'other', playerId, note: LEFT_SERVER }, system));
           }
           const steps = [
-            batch.run((before) => finaliseTeams(before, { teams, standby: outcome.standby }, system)),
+            batch.run((before) => finaliseTeams(before, { teams, standby: outcome.standby, ...size }, system)),
             batch.run((before) => freezeLayout(before, system)),
             batch.advance(now),
           ];
@@ -2677,6 +2756,8 @@ export class TournamentService {
       return {
         ...current,
         phase: 'running',
+        // The log knows the size of the teams by now.
+        ...(current.size ? { settings: state.settings } : {}),
         run: { startedAt: now, names, announced: {}, ...(mapPool ? { mapPool } : {}) },
         ...(run.councilElection
           ? {
@@ -2712,6 +2793,25 @@ export class TournamentService {
     });
     this.dmLater(outcome.dropped, TEXT.droppedNoCheckinDm(record.name));
     return started;
+  }
+
+  /** Too few checked in for teams of three (an automatic size), but enough for teams of two, see fallBack. */
+  private async fallBackToSmall(snapshot: TournamentSnapshot, left: ReadonlySet<string>): Promise<TournamentSnapshot> {
+    const sizes = sizesOf(this.gamemode);
+    const now = this.clock.now();
+    if (!fallBack(snapshot.meta, capacityRulesOf(snapshot.record), sizes, left, now)) return snapshot;
+    let effect: SizeEffect | undefined;
+    let why = '';
+    const small = await this.mutate(snapshot.record.id, (meta, record) => {
+      const result = fallBack(meta, capacityRulesOf(record), sizes, left, now);
+      effect = result?.effect;
+      if (!result) return null;
+      why = SIZE_TEXT.tooFew(result.players);
+      return withAction(result.meta, { at: now, by: 'system', type: 'effect', effect: result.effect, reason: why });
+    });
+    // Everybody gets their team by DM in a moment.
+    if (effect) this.postLater(this.weeklyChannel(small.meta), sizeAnnouncement(small.record, small.meta, effect, why));
+    return small;
   }
 
   /** What the council has decided about who may vote, for a tournament that is created now. */
@@ -3238,9 +3338,9 @@ export class TournamentService {
       // A complete team is not torn apart for the last place, so making or leaving one can move other players.
       const settled =
         teamed.premade && (teamed.phase === 'registration' || teamed.phase === 'checkin')
-          ? resettle(teamed, capacityRulesOf(record), this.clock.now())
+          ? resettle(teamed, capacityRulesOf(withMeta(record, teamed)), this.clock.now())
           : teamed;
-      const next = settled.sims ? this.withSimsMoves(settled, record) : settled;
+      const next = settled.sims ? this.withSimsMoves(settled, withMeta(record, settled)) : settled;
       const stored = toStoredMeta(next);
       const result = await this.store.updateMeta(tournamentId, record.metaVersion, stored, this.clock.now());
       if (result.ok) {
@@ -3798,6 +3898,8 @@ export class TournamentService {
           `⏰ **${inlineName(record.name, 100)}**: check-in closes ${discordTimeWithRelative(closesAt(meta))}. Then the ` +
             `teams are drawn and the first matches start. The start stays ${discordTime(meta.startAt, 't')}.`,
         );
+      } else if (action?.effect?.kind === 'sizeSet') {
+        this.tellConversion(snapshot, action.effect);
       } else if (action?.effect?.kind === 'teamDissolved') {
         this.dmLater(action.effect.members, PLAYER_TEXT.takenOutDm(action.effect.team, record.name));
       } else if (action?.effect?.kind === 'checkedIn' || action?.effect?.kind === 'checkedOut') {
@@ -3872,7 +3974,7 @@ export class TournamentService {
     const removed = Object.values(meta.enrolments).filter((enrolment) => enrolment.status === 'removed').length;
     return [
       `**${plainName(record.name, MAX_NAME_LENGTH)}** · ${record.kind}${record.number !== undefined ? ` #${record.number}` : ''} · ` +
-        `${settings.rated ? 'rated' : 'unrated'} · teams of ${settings.teamSize}, at least ${plural(settings.minTeams, 'team')}`,
+        `${settings.rated ? 'rated' : 'unrated'} · teams of ${settings.teamSize}${modeOf(meta) === 'auto' ? ' (automatic)' : ''}, at least ${plural(settings.minTeams, 'team')}`,
       `id \`${record.id}\` · slug \`${record.slug}\` · gamemode \`${record.gamemodeId}\``,
       `status \`${record.status}\` · phase \`${meta.phase}\` (cached \`${record.phase}\`) · meta v${meta.v}, ` +
         `version ${record.metaVersion} · ${record.eventCount} events`,

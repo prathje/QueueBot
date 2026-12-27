@@ -8,14 +8,26 @@
 import { checkinState, decidedState, setCheckin, settleCheckins, checkinEffect } from './check_ins';
 import { applyEffect, CouncilEffect, describeEffect, inverseOf, isBeforeStartOnly } from './effects';
 import { electionOf } from './election';
-import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment, isActive } from './enrolment';
+import { activeEnrolments, applyEnrolment, CapacityRules, Enrolment, isActive, resettle } from './enrolment';
 import { mapVoteOf } from './map_vote';
 import { closesAt, CouncilAction, graceMinutesOf, ServiceMeta, StartTimes } from './meta';
 import { holdOf } from './queue_hold';
 import { beforeStart, checkinsOf, graceFrom, moveStart, startTimesOf, withCheckins, withGrace } from './start_times';
-import { membersOf, PremadeTeam, restoreWithTeam, teamById, teamsOf } from './teams';
+import { modeOf, sizeTakenBack } from './team_size';
+import {
+  membersOf,
+  PremadeTeam,
+  refundTeam,
+  restoreTeam,
+  restoreWithTeam,
+  teamById,
+  teamOfPlayer,
+  teamsOf,
+} from './teams';
 import { discordTimeWithRelative } from './time';
+import { inlineName } from '../format';
 import { mention } from '../../utils/test_players';
+import { plural } from '../../utils/text';
 
 /** Marks an action as undone (or as standing again); an undo that is undone brings its own target back. */
 function toggle(actions: CouncilAction[], id: string, undoneBy: string | undefined): void {
@@ -43,7 +55,7 @@ export type TakenBack =
       /** What the record needs so that this undo can be undone. */
       action: Pick<
         CouncilAction,
-        'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'effect' | 'checkins' | 'mapVotes'
+        'playerId' | 'enrolment' | 'team' | 'before' | 'after' | 'effect' | 'checkins' | 'mapVotes' | 'joined'
       >;
       lines: string[];
       /** What it leads to, where `lines` and `action` do not tell: the confirm step is shown again when it changes. */
@@ -94,8 +106,14 @@ export function takeBack(
   }
   const after = [...actions];
   toggle(after, id, 'next');
+  const about = root.effect?.kind;
+  if (root.playerId !== undefined || about === 'teamDissolved' || about === 'sizeSet') {
+    const taken = root.effect
+      ? takeBackEffect(meta, root.effect, after, rules, now, inForce)
+      : takeBackRemoval(meta, target, root, after, rules, now, canJoin);
+    return 'refusal' in taken || !beforeStart(meta, now) ? taken : withRejoined(meta, taken, after, rules, now);
+  }
   if (root.effect) return takeBackEffect(meta, root.effect, after, rules, now, inForce);
-  if (root.playerId !== undefined) return takeBackRemoval(meta, target, root, after, rules, now, canJoin);
   if (root.before) return takeBackMove(meta, target, actions, after, now);
   return { refusal: 'This cannot be undone: the match it ended is gone.' };
 }
@@ -129,6 +147,8 @@ const keyOf = (effect: CouncilEffect): string => {
     case 'checkedIn':
     case 'checkedOut':
       return `checkin:${effect.playerId}`;
+    case 'sizeSet':
+      return 'size';
   }
 };
 
@@ -155,6 +175,8 @@ function applies(meta: ServiceMeta, effect: CouncilEffect): boolean {
     case 'checkedIn':
     case 'checkedOut':
       return checkinState(meta.enrolments[effect.playerId]) === effect.now;
+    case 'sizeSet':
+      return meta.size?.teamSize === effect.to.teamSize;
   }
 }
 
@@ -191,6 +213,8 @@ function settled(meta: ServiceMeta, effect: CouncilEffect): TakenBack {
         meta,
         'Check-in is closed: who plays is changed with **Players & teams** → **Standby players** on the console.',
       );
+    case 'sizeSet':
+      return tooLate(meta, null, 'The teams are drawn: their size stays as it is.');
   }
 }
 
@@ -212,6 +236,7 @@ function takeBackEffect(
     (action) => action.type === 'effect' && !action.undoneBy && action.effect && keyOf(action.effect) === key,
   );
   if (decided.kind === 'graceSet') return takeBackGrace(meta, standing, after, now);
+  if (decided.kind === 'sizeSet') return takeBackSize(meta, standing, after, rules, now);
   if (decided.kind === 'checkedIn' || decided.kind === 'checkedOut') {
     return takeBackCheckin(meta, decided.playerId, standing, after);
   }
@@ -227,6 +252,20 @@ function takeBackEffect(
       effect = { kind: 'teamDissolved', team, members };
     } else {
       effect = teamToRestore(meta, decided, after);
+    }
+  }
+  if (effect.kind === 'teamRestored') {
+    const free = effect.members.filter((id) => isActive(meta.enrolments[id]) && !teamOfPlayer(meta, id));
+    if (free.length > rules.teamSize) {
+      return {
+        meta,
+        action: {},
+        lines: [
+          `Nothing changes for now: the team has ${plural(free.length, 'player')}, and a team has ${rules.teamSize} ` +
+            'now. It comes back when the conversion to this size is undone.',
+        ],
+        print: 'too big',
+      };
     }
   }
   const applied = applyEffect(effect, meta, rules, now);
@@ -282,6 +321,52 @@ function takeBackGrace(
     ],
     // The old end may pass while somebody reads this: that is no other decision.
     print: `grace:${wanted}`,
+  };
+}
+
+/** The team size (and who decides it) as the decisions that stand leave it, with the teams as they were, see team_size.ts. */
+function takeBackSize(
+  meta: ServiceMeta,
+  standing: readonly CouncilAction[],
+  after: readonly CouncilAction[],
+  rules: CapacityRules,
+  now: number,
+): TakenBack {
+  const back = sizeTakenBack(meta, after, rules, now);
+  if (!back) return { meta, action: {}, lines: [stillStands(standing[standing.length - 1])], print: 'nothing' };
+  const size = back.effect.to.teamSize ?? rules.teamSize;
+  const { meta: next, teams: restored } = rejoin(back.meta, after, { ...rules, teamSize: size }, now);
+  const effect = { ...back.effect, ...(restored.length > 0 ? { restored } : {}) };
+  const { broken } = effect;
+  const missing = lossesOf(after)
+    .filter(({ playerId, team }) => restored.includes(team.id) && teamOfPlayer(next, playerId)?.id !== team.id)
+    .map(({ playerId }) => playerId);
+  const teamNames = (ids: readonly string[], from: ServiceMeta): string =>
+    ids.map((id) => `**${inlineName(teamById(from, id)?.name ?? id, 40)}**`).join(', ');
+  const isDissolved = ({ team }: { team: PremadeTeam }): boolean => teamById(next, team.id) === null;
+  const dissolved = broken.filter(isDissolved).map(({ team }) => team.id);
+  const smaller = broken.filter((entry) => !isDissolved(entry)).flatMap(({ members }) => members);
+  return {
+    meta: next,
+    action: { effect },
+    lines: [
+      `With this the council ${describeEffect(effect)}.`,
+      ...(restored.length > 0 ? [`Premade teams that are back: ${teamNames(restored, next)}.`] : []),
+      ...(missing.length > 0
+        ? [
+            `Not back in their team, because they withdrew or are in another one: ${missing.slice(0, 20).map(mention).join(' ')}` +
+              `${missing.length > 20 ? ' …' : ''}.`,
+          ]
+        : []),
+      ...(smaller.length > 0
+        ? [`Joined after the conversion, and on their own again: ${smaller.slice(0, 20).map(mention).join(' ')}.`]
+        : []),
+      ...(dissolved.length > 0 ? [`Too big then, and dissolved: ${teamNames(dissolved, meta)}.`] : []),
+      ...(modeOf(next) === 'auto' && next.phase === 'checkin' && next.size?.decidedAt === undefined
+        ? ['The size is automatic again: the bot looks at once whether there are enough players for teams of three.']
+        : []),
+    ],
+    print: `size:${JSON.stringify([effect.to, [...restored], missing, broken.map(({ team, members }) => [team.id, members])])}`,
   };
 }
 
@@ -381,11 +466,128 @@ function teamToRestore(meta: ServiceMeta, decided: Dissolved, actions: readonly 
 function withFirstCaptain(meta: ServiceMeta, teamId: string, actions: readonly CouncilAction[]): ServiceMeta {
   const team = teamById(meta, teamId);
   const captain = actions
-    .map(({ team: known, effect }) => (known?.id === teamId ? known : effect && 'team' in effect ? effect.team : null))
+    .map(({ team: known, effect }) =>
+      known?.id === teamId
+        ? known
+        : effect && 'team' in effect
+          ? effect.team
+          : effect?.kind === 'sizeSet'
+            ? effect.broken.map(({ team: t }) => t).find(({ id }) => id === teamId)
+            : null,
+    )
     .find((known) => known?.id === teamId)?.captain;
   if (!team || !captain || team.captain === captain) return meta;
   if (!membersOf(meta, teamId).some((member) => member.playerId === captain)) return meta;
   return { ...meta, premade: { ...teamsOf(meta), teams: { ...teamsOf(meta).teams, [teamId]: { ...team, captain } } } };
+}
+
+/** That a decision took a player out of a premade team, which they have not been in since. */
+interface Loss {
+  playerId: string;
+  team: PremadeTeam;
+  at: number;
+  /** It was a conversion, to teams of this size: over once there are more players per team. */
+  size?: number;
+  /** Whether that decision is taken back by now (or the undo that did it is). */
+  released: boolean;
+}
+
+function lossesOf(actions: readonly CouncilAction[]): Loss[] {
+  const byId = new Map(actions.map((action) => [action.id, action]));
+  const losses = new Map<string, Loss>();
+  for (const action of actions) {
+    // An undo of an undo does what the decision itself did: what counts is whether that applied then, and does now.
+    let root: CouncilAction | undefined = action;
+    let applied = true;
+    while (root?.type === 'undo') {
+      root = byId.get(root.target as string);
+      applied = !applied;
+    }
+    const released = !root || (root.undoneBy === undefined) !== applied;
+    const { effect, team, playerId, at } = action;
+    const lose = (who: string, from: PremadeTeam, size?: number): void => {
+      losses.set(who, { playerId: who, team: from, at, size, released });
+    };
+    // removed, or let back in and barred again.
+    if (playerId !== undefined && team && (root?.type === 'removed') === applied) lose(playerId, team);
+    if (effect?.kind === 'teamDissolved') effect.members.forEach((who) => lose(who, effect.team));
+    if (effect?.kind === 'sizeSet') {
+      for (const broken of effect.broken) broken.members.forEach((who) => lose(who, broken.team, effect.to.teamSize));
+    }
+    // An undo from before they were listed: the team it brought back.
+    const joined = action.joined ?? (effect?.kind === 'teamRestored' ? effect.members : []);
+    joined.forEach((who) => losses.delete(who));
+  }
+  return [...losses.values()];
+}
+
+/**
+ * Whoever lost their place in a premade team by a decision that does not stand any more gets it back as soon as that is
+ * possible: they are signed up (still, not anew) and in no other team, the team is not dissolved by another decision,
+ * and it fits. A team that is gone comes back with all of them or not at all.
+ */
+function rejoin(
+  meta: ServiceMeta,
+  after: readonly CouncilAction[],
+  rules: CapacityRules,
+  now: number,
+): { meta: ServiceMeta; teams: string[] } {
+  const barred = new Set(
+    after.flatMap(({ type, effect, undoneBy }) =>
+      type === 'effect' && !undoneBy && effect?.kind === 'teamDissolved' ? [effect.team.id] : [],
+    ),
+  );
+  const free = lossesOf(after).filter(({ playerId, team, at, size, released }) => {
+    const enrolment = meta.enrolments[playerId];
+    return (
+      (size === undefined ? released : rules.teamSize > size) &&
+      isActive(enrolment) &&
+      enrolment.signedUpAt <= at &&
+      !barred.has(team.id) &&
+      !teamOfPlayer(meta, playerId)
+    );
+  });
+  let next = meta;
+  const teams: string[] = [];
+  for (const id of new Set(free.map(({ team }) => team.id))) {
+    const about = free
+      .filter(({ team }) => team.id === id)
+      .sort((a, b) => meta.enrolments[a.playerId].seq - meta.enrolments[b.playerId].seq);
+    const { team, size } = about[about.length - 1];
+    const gone = teamById(next, id) === null;
+    if (gone && about.length > rules.teamSize) continue;
+    const back = restoreTeam(
+      next,
+      team,
+      about.map(({ playerId }) => playerId),
+      rules.teamSize,
+    );
+    if (!back) continue;
+    next = withFirstCaptain(gone && size !== undefined ? refundTeam(back, team.captain, 1) : back, id, after);
+    teams.push(id);
+  }
+  return { meta: teams.length > 0 ? resettle(next, rules, now) : meta, teams };
+}
+
+function withRejoined(
+  meta: ServiceMeta,
+  taken: Exclude<TakenBack, { refusal: string }>,
+  after: readonly CouncilAction[],
+  rules: CapacityRules,
+  now: number,
+): TakenBack {
+  const teamSize = taken.meta.size?.teamSize ?? rules.teamSize;
+  const { meta: next, teams } = rejoin(taken.meta, after, { ...rules, teamSize }, now);
+  const joined = activeEnrolments(next)
+    .map(({ playerId }) => playerId)
+    .filter((playerId) => teamOfPlayer(next, playerId) && !teamOfPlayer(meta, playerId));
+  const names = teams.map((id) => `**${inlineName(teamById(next, id)?.name ?? id, 40)}**`).join(', ');
+  return {
+    ...taken,
+    meta: next,
+    action: { ...taken.action, joined },
+    lines: [...taken.lines, ...(teams.length > 0 ? [`Players who were in ${names} before are back in it.`] : [])],
+  };
 }
 
 // --- the sign-up list ---------------------------------------------------------------------------------------------

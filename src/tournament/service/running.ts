@@ -11,7 +11,7 @@ import { getPhase, nextActionFor } from '../queries';
 import { createRng, mixSeed } from '../rng';
 import type { TournamentRecord } from '../storage/types';
 import type { EncounterState, TeamInit, TournamentSettings, TournamentState } from '../types';
-import { activeEnrolments, CapacityRules, placesOf, Roster } from './enrolment';
+import { activeEnrolments, CapacityRules, KeptTeam, placesOf, Roster } from './enrolment';
 
 // --- settings of the Discord layer -------------------------------------------------------------------------------
 
@@ -186,8 +186,8 @@ export interface CheckInOutcome {
   dropped: string[];
   /** Checked in, but not a member of the server any more: dropped, a no-show. */
   gone: string[];
-  /** The premade teams that stay together: complete, checked in and admitted. */
-  teams: Array<{ id: string; players: string[] }>;
+  /** The premade teams that stay together, with their players who are here; the draft fills up those that are short. */
+  teams: KeptTeam[];
   teamCount: number;
   /** Whether there are enough teams to play. */
   canStart: boolean;
@@ -247,7 +247,7 @@ export interface DraftRequest {
   defaultOrdinal?: number;
   /** Display name per player, for the team names. */
   names: ReadonlyMap<string, string>;
-  /** Premade teams that play as they are; their players are among `players`. */
+  /** Premade teams that stay together, filled up if they are short; their players are among `players`. */
   premade?: ReadonlyArray<{ id: string; name: string; players: readonly string[] }>;
 }
 
@@ -255,8 +255,8 @@ export interface DraftRequest {
 const DRAFT_SALT = 0x0d4af7;
 
 /**
- * The teams of a tournament: premade ones as they are, the other players drafted with the core's `draftTeams` ('fair' by
- * rating or 'random'), deterministic from the seed, named after their players. Two teams never get the same name.
+ * The teams of a tournament: premade ones as they are (or filled up, under their own name), the other players drafted
+ * with the core's `draftTeams` ('fair' by rating or 'random'), deterministic from the seed, named after their players. Two teams never get the same name.
  *
  * Seeding: all teams stand in one list, by the sum of the ratings of their players, whether they were drafted or not. A
  * strong premade team is therefore a high seed and meets the other high seeds as late as they meet each other; it has

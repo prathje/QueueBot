@@ -108,6 +108,12 @@ function checked(all: ImageFile[]): ImageFile[] | null {
   return kept.length === 0 || bytes > MAX_TOTAL_BYTES ? null : kept;
 }
 
+/** The players of a premade team and, while it is short, how many it has. In front where the names of two may be cut. */
+function withCount(names: string, count: number, teamSize: number): string {
+  if (count >= teamSize) return names;
+  return teamSize > 2 ? `${count} of ${teamSize} · ${names}` : `${names} · ${count} of ${teamSize}`;
+}
+
 export interface RegistrationImageInput {
   record: TournamentRecord;
   meta: ServiceMeta;
@@ -182,7 +188,7 @@ export function registrationImages(input: RegistrationImageInput): ImageSet {
         ? `who has not checked in ${drawnWhen(meta)} is out`
         : settings.teamSize > 1
           ? premade
-            ? `complete teams stay together, the rest is drafted ${drawnWhen(meta)}`
+            ? `${settings.teamSize > 2 ? 'short teams are filled' : 'complete teams stay together'}, the rest is drafted ${drawnWhen(meta)}`
             : `teams of ${settings.teamSize} are drafted ${drawnWhen(meta)}`
           : undefined;
       const list = await renderer.registration({
@@ -193,9 +199,11 @@ export function registrationImages(input: RegistrationImageInput): ImageSet {
           ? {
               teams: teams.map(({ name, members }) => ({
                 name,
-                detail:
-                  members.map((id) => plainName(names.get(id) ?? UNKNOWN_PLAYER, PLAYER_NAME_LENGTH)).join(' & ') +
-                  (members.length < settings.teamSize ? ` · ${members.length} of ${settings.teamSize}` : ''),
+                detail: withCount(
+                  members.map((id) => plainName(names.get(id) ?? UNKNOWN_PLAYER, PLAYER_NAME_LENGTH)).join(' & '),
+                  members.length,
+                  settings.teamSize,
+                ),
               })),
             }
           : {}),

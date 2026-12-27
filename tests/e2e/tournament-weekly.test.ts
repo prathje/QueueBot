@@ -143,7 +143,8 @@ describe('the lock', () => {
     await pickAll(world, [...players, ...world.players('gus', 'hal')], 1);
     await passClose(world);
     expect(statusMessage(world).text).toContain('Teams of 2');
-    const said = [...weeklyChannel(world).history, ...councilChannel(world).history].flatMap((message) => [
+    // The council can convert it with a button of its own.
+    const said = weeklyChannel(world).history.flatMap((message) => [
       message.text,
       ...message.buttons.map(({ label }) => label),
     ]);

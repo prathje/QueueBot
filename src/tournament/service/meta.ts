@@ -18,6 +18,7 @@ import type { Enrolment, Roster } from './enrolment';
 import type { Election } from './election';
 import type { MapVote } from './map_vote';
 import type { SimsMeta } from './sims';
+import type { SizeMeta } from './team_size';
 import type { PremadeTeam, TeamsMeta } from './teams';
 import { DEFAULT_TIMEZONE } from './time';
 
@@ -159,6 +160,8 @@ export interface CouncilAction {
   /** undo of a move that opened check-in: who had checked in, for when it is undone. */
   checkins?: Record<string, number>;
   /** ... and what the players had voted for (map_vote.ts), which ends with check-in. */
+  /** An undo: who got back into a premade team with it. */
+  joined?: string[];
   mapVotes?: Record<string, string[]>;
   /** restarted: the game. */
   title?: string;
@@ -231,6 +234,8 @@ export interface ServiceMetaV1 extends Roster {
   council?: CouncilMeta;
   /** The premade teams, see teams.ts. Absent until somebody makes one. */
   premade?: TeamsMeta;
+  /** What was decided about the size of the teams before the start, see team_size.ts. Absent: as in the settings. */
+  size?: SizeMeta;
   /** The maps the players propose and vote for, see map_vote.ts. */
   mapVote?: MapVote;
   /** The council election, see election.ts. */
@@ -260,6 +265,11 @@ type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const isTime = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+export const isSizeMeta = (value: unknown): value is SizeMeta =>
+  isObject(value) &&
+  (value.teamSize === undefined || (Number.isInteger(value.teamSize) && (value.teamSize as number) >= 1)) &&
+  (value.mapSelection === undefined || (isObject(value.mapSelection) && typeof value.mapSelection.mode === 'string')) &&
+  (value.last === undefined || isObject(value.last));
 
 /**
  * `MIGRATIONS[n]` turns layout n into layout n + 1.
@@ -339,6 +349,7 @@ export function parseMeta(stored: TournamentMeta): ServiceMeta {
   if (meta.election !== undefined && !(isObject(meta.election) && isObject(meta.election.candidates))) {
     delete meta.election;
   }
+  if (meta.size !== undefined && !isSizeMeta(meta.size)) delete meta.size;
   if (meta.sims !== undefined && !(isObject(meta.sims) && isTime(meta.sims.gameSeconds))) delete meta.sims;
   if (meta.reminded !== undefined && !isObject(meta.reminded)) delete meta.reminded;
   if (meta.graceMinutes !== undefined && !(isTime(meta.graceMinutes) && meta.graceMinutes >= 0)) {

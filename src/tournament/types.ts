@@ -358,7 +358,8 @@ export interface PairedEncounter {
 }
 
 export type EventBody =
-  | { type: 'teamsFinalised'; teams: TeamInit[]; standby: PlayerId[] }
+  /** `settings`: what was decided about the size of the teams since the tournament was created. */
+  | { type: 'teamsFinalised'; teams: TeamInit[]; standby: PlayerId[]; settings?: SettingsPatch }
   | { type: 'layoutFrozen'; plan: LayoutPlan; teamOrder: TeamId[] }
   | { type: 'roundPaired'; round: number; encounters: PairedEncounter[]; scheduledStart: Timestamp }
   | { type: 'finalPaired'; encounter: PairedEncounter; scheduledStart: Timestamp }

@@ -34,13 +34,25 @@ import type {
   TournamentState,
 } from '../types';
 import { publicLines } from './council_render';
-import { CapacityRules, Enrolment, MAX_SIGN_UPS, RosterView, viewRoster } from './enrolment';
+import { CapacityRules, Enrolment, MAX_SIGN_UPS, RosterView, viewRoster, isActive } from './enrolment';
 import { BUTTON_PREFIX, buttonId } from './ids';
 import { closesAt, graceMinutesOf, ServiceMeta, ServicePhase } from './meta';
 import { electionOf, standings } from './election';
 import { proposalsOpen, rankMaps } from './map_vote';
 import { mapPhaseText, teamLines } from './player_render';
 import { closeCheckIn, runSettingsOf, standbyInUse } from './running';
+import {
+  AUTO_LARGE,
+  AUTO_SMALL,
+  dissolvedBy,
+  modeOf,
+  openedBy,
+  SizeEffect,
+  SizeMeta,
+  teamsOfSize,
+  withSize,
+} from './team_size';
+import { allTeams, membersOf, teamById } from './teams';
 import { discordTime, discordTimeWithRelative } from './time';
 import { mention } from '../../utils/test_players';
 import { plural, pluralWord, safeCut, titleName, wholeLines } from '../../utils/text';
@@ -55,12 +67,10 @@ const MAX_ENCOUNTER_FIELDS = 14;
 
 /** The settings of a tournament as they are now: what it was created with, and what the council changed since. */
 export function settingsLevelsOf(record: TournamentRecord): SettingsLevels {
-  const changed = (record.meta as { settings?: unknown } | undefined)?.settings;
-  return {
-    gamemode: record.config.gamemodeSettings,
-    tournament:
-      changed !== null && typeof changed === 'object' ? (changed as SettingsOverrides) : record.config.settings,
-  };
+  const meta = record.meta as { settings?: unknown; size?: SizeMeta; run?: unknown } | undefined;
+  const changed = meta?.settings;
+  const own = changed !== null && typeof changed === 'object' ? (changed as SettingsOverrides) : record.config.settings;
+  return { gamemode: record.config.gamemodeSettings, tournament: withSize(own ?? {}, record, meta) };
 }
 
 export function settingsOf(record: TournamentRecord): TournamentSettings {
@@ -170,8 +180,32 @@ export function registrationHint(view: RosterView, settings: TournamentSettings,
   return parts.join(' · ');
 }
 
-function formatText(settings: TournamentSettings, finalSettings: TournamentSettings): string {
-  const size = settings.teamSize === 1 ? '1v1' : `Teams of ${settings.teamSize}`;
+/** "Teams of 2", and when that can still change by itself. */
+export function sizeText(settings: Pick<TournamentSettings, 'teamSize' | 'minTeams'>, meta: ServiceMeta): string {
+  const { teamSize, minTeams } = settings;
+  const size = teamSize === 1 ? '1v1' : `Teams of ${teamSize}`;
+  if (modeOf(meta) !== 'auto' || (meta.phase !== 'registration' && meta.phase !== 'checkin')) return size;
+  const needed = plural(minTeams * AUTO_LARGE, 'player');
+  if (teamSize === AUTO_LARGE) return `${size} (of ${AUTO_SMALL} if fewer than ${needed} check in)`;
+  if (meta.size?.decidedAt !== undefined) return size;
+  return `${size} (of ${AUTO_LARGE} if at least ${needed} are signed up when check-in opens)`;
+}
+
+/** The last time the size of the teams changed, for the players. Null: it did not. */
+export function lastConversion(meta: ServiceMeta, teamSize: number): string | null {
+  const { last } = meta.size ?? {};
+  if (!last || last.from === teamSize) return null;
+  return (
+    `This tournament had ${teamsOfSize(last.from)} before; it has **${teamsOfSize(teamSize)}** now. ` +
+    (last.dissolved > 0
+      ? `${plural(last.dissolved, 'premade team')} had too many players for that and ` +
+        `${last.dissolved === 1 ? 'was' : 'were'} dissolved.`
+      : 'The premade teams were kept.')
+  );
+}
+
+function formatText(settings: TournamentSettings, finalSettings: TournamentSettings, meta: ServiceMeta): string {
+  const size = sizeText(settings, meta);
   const bestOf =
     finalSettings.bestOf === settings.bestOf
       ? `best of ${settings.bestOf}`
@@ -407,6 +441,7 @@ export function renderStatus(
     ...timeLines(meta),
     `**Phase:** ${starting ? '⏳ Starting: sign-up and check-in are closed' : PHASE_TEXT[meta.phase]}`,
     meta.phase === 'checkin' ? checkinLine(record, meta) : null,
+    meta.phase === 'registration' || meta.phase === 'checkin' ? lastConversionLine(meta, settings.teamSize) : null,
     meta.phase === 'cancelled' && meta.cancellation ? `**Reason:** ${inlineName(meta.cancellation.reason, 300)}` : null,
   ].filter((line): line is string => line !== null);
 
@@ -414,7 +449,7 @@ export function renderStatus(
     .setTitle(`🏆 ${titleName(record.name)}`)
     .setDescription(description.join('\n'))
     .setColor(COLORS[meta.phase])
-    .addFields({ name: 'Format', value: formatText(settings, finalSettings) });
+    .addFields({ name: 'Format', value: formatText(settings, finalSettings, meta) });
 
   const live = meta.phase === 'registration' || meta.phase === 'checkin';
   if (live && withImages) {
@@ -455,7 +490,7 @@ export function renderStatus(
         : meta.phase === 'checkin'
           ? `Check in to play: who has not checked in ${drawnWhen(meta)} is out. Late sign-ups go to the end of the list.`
           : (runSettingsOf(settings).premadeTeams && settings.teamSize > 1
-              ? `Sign up alone or make a team. Who has no complete team is drafted ${drawnWhen(meta)}. `
+              ? `Sign up alone or make a team. ${settings.teamSize > 2 ? 'Teams that are not complete are filled up, and the others are drafted' : 'Who has no complete team is drafted'} ${drawnWhen(meta)}. `
               : `Sign up alone; the teams are drafted ${drawnWhen(meta)}. `) +
             `You can withdraw until ${graceMinutesOf(meta) === 0 ? 'the start' : 'then'}.`,
     });
@@ -499,6 +534,11 @@ export function renderStatus(
     components: [row, ...(choices.length > 0 ? [new ActionRowBuilder<ButtonBuilder>().addComponents(...choices)] : [])],
   };
 }
+
+const lastConversionLine = (meta: ServiceMeta, teamSize: number): string | null => {
+  const text = lastConversion(meta, teamSize);
+  return text && `🔁 ${text}`;
+};
 
 /** What the players decide themselves: the teams they made. Each list has a budget, so that the embed stays small. */
 function communityFields(
@@ -583,7 +623,7 @@ function renderRunStatus(
   const embed = new EmbedBuilder()
     .setTitle(`🏆 ${titleName(record.name)}`)
     .setColor(COLORS[meta.phase])
-    .addFields({ name: 'Format', value: formatText(settings, finalSettings) });
+    .addFields({ name: 'Format', value: formatText(settings, finalSettings, meta) });
 
   const council = publicLines(state);
   if (council.length > 0) embed.addFields({ name: 'Council', value: clipLines(council, 'decision') });
@@ -729,6 +769,7 @@ export function nextActionText(state: TournamentState, playerId: string, now: nu
 
 // --- announcements -----------------------------------------------------------------------------------------------
 
+const lowerFirst = (text: string): string => text.charAt(0).toLowerCase() + text.slice(1);
 const channelLink = (channelId: string): string => `<#${channelId}>`;
 
 /** The first post in the LFG channel; `roleId` is pinged when given. */
@@ -736,9 +777,85 @@ export function createdAnnouncement(record: TournamentRecord, meta: ServiceMeta,
   const settings = settingsOf(record);
   return (
     `${roleId ? `<@&${roleId}> ` : ''}🏆 **${inlineName(record.name, 100)}** is open for sign-up` +
-    `${settings.rated ? '' : ' (unrated test)'}: ${settings.teamSize === 1 ? '1v1' : `teams of ${settings.teamSize}`}, ` +
+    `${settings.rated ? '' : ' (unrated test)'}: ${lowerFirst(sizeText(settings, meta))}, ` +
     `start ${discordTimeWithRelative(meta.startAt)}. Enrol in ${channelLink(meta.channels.weeklyChannelId)}.`
   );
+}
+
+/** Everybody is told that the teams have another size. `why`: only what everybody may read. */
+export function sizeAnnouncement(
+  record: TournamentRecord,
+  meta: ServiceMeta,
+  effect: SizeEffect,
+  why?: string,
+): string {
+  const { teamSize = effect.from.teamSize } = effect.to;
+  const name = `**${inlineName(record.name, 100)}**`;
+  if (teamSize === effect.from.teamSize) {
+    return `🔁 ${name}: the team size is ${modeOf(meta) === 'auto' ? 'automatic' : 'fixed'} now. ${sizeText(settingsOf(record), meta)}.`;
+  }
+  const names = (teams: ReadonlyArray<{ name: string }>): string =>
+    teams
+      .slice(0, 10)
+      .map((team) => `**${inlineName(team.name, 40)}**`)
+      .join(', ') + (teams.length > 10 ? ` and ${teams.length - 10} more` : '');
+  const [dissolved, opened] = [dissolvedBy(meta, effect), openedBy(meta, effect)];
+  const lines = [
+    `🔁 ${name} is played with **${teamsOfSize(teamSize)}** now (before: ${teamsOfSize(effect.from.teamSize)})` +
+      `${why ? `: ${why}` : ''}. Everybody stays signed up.`,
+    ...(opened.length > 0
+      ? [
+          `The premade teams stay together and have room for more: ${names(opened)}. Invite somebody with **Team** on the ` +
+            'tournament message; a team that is still short when the teams are drawn is filled up by the draft.',
+        ]
+      : []),
+    ...(dissolved.length > 0
+      ? [`Dissolved, because they had more players than a team has now: ${names(dissolved)}.`]
+      : []),
+  ];
+  return safeCut(lines.join('\n'), 2000);
+}
+
+/** What the players hear by DM whose premade team another size changes something for. */
+export function sizeDms(record: TournamentRecord, meta: ServiceMeta, effect: SizeEffect): Map<string, string> {
+  const { teamSize = effect.from.teamSize } = effect.to;
+  const texts = new Map<string, string>();
+  const [size, name] = [teamsOfSize(teamSize), `**${inlineName(record.name, 100)}**`];
+  const called = (team: { name: string }): string => `**${inlineName(team.name, 60)}**`;
+  for (const team of openedBy(meta, effect)) {
+    const members = membersOf(meta, team.id);
+    const free = teamSize - members.length;
+    for (const { playerId } of members) {
+      texts.set(
+        playerId,
+        `🔁 ${name} has ${size} now. Your team ${called(team)} stays together and has ` +
+          `${plural(free, 'free place')}: ${playerId === team.captain ? 'you' : 'your captain'} can invite somebody with ` +
+          `**Team** in <#${meta.channels.weeklyChannelId}>. ` +
+          (members.length > 1
+            ? 'If it is still short when the teams are drawn, the draft fills it up.'
+            : 'If you are still alone when the teams are drawn, you are drafted into a team.'),
+      );
+    }
+  }
+  for (const team of allTeams(meta).filter(({ id }) => effect.restored?.includes(id))) {
+    for (const { playerId } of membersOf(meta, team.id)) {
+      texts.set(playerId, `🔁 ${name} has ${size} again, and you are back in your team ${called(team)}.`);
+    }
+  }
+  for (const { team, members } of effect.broken) {
+    const why =
+      teamById(meta, team.id) === null
+        ? `Your team ${called(team)} had more players and was dissolved`
+        : `There is no room for you in ${called(team)} any more`;
+    for (const playerId of members) {
+      if (!isActive(meta.enrolments[playerId]) || texts.has(playerId)) continue;
+      texts.set(
+        playerId,
+        `🔁 ${name} has ${size} now. ${why}: you are still signed up, on your own. You can make or join another team.`,
+      );
+    }
+  }
+  return texts;
 }
 
 export function checkinAnnouncement(record: TournamentRecord, meta: ServiceMeta, where: 'weekly' | 'lfg'): string {
@@ -922,8 +1039,8 @@ export const TEXT = {
     `✅ You have moved up from the waitlist: you are now enrolled in **${inlineName(name, 100)}** ` +
     `(start ${discordTimeWithRelative(start)}).`,
   demotedDm: (name: string, position: number | null, view: RosterView): string =>
-    `🕐 A player withdrew from **${inlineName(name, 100)}**, so your team is no longer complete: you are back ` +
-    `${waitlistText(position, view)}.`,
+    `🕐 The places in **${inlineName(name, 100)}** have changed, and there is no complete team for you any more: you ` +
+    `are back ${waitlistText(position, view)}.`,
   checkinOpenDm: (name: string, times: Times, weeklyChannelId: string): string =>
     `🟡 Check-in is open for **${inlineName(name, 100)}** (start ${discordTimeWithRelative(times.startAt)}). ` +
     `Press **Check in** in <#${weeklyChannelId}> to confirm that you are there: who has not checked in ` +
