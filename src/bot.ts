@@ -63,7 +63,20 @@ export const DEFAULT_GAMEMODE_CONFIGS: GamemodeConfig[] = [
     id: 'gctf',
     pingRole: 'gctf-lfg',
     displayName: 'gCTF - Grenade Capture the Flag',
-    tournament: { enabled: true },
+    tournament: {
+      enabled: true,
+      weekly: {
+        enabled: true,
+        // Friday after work; on the weekend from the morning to the late evening.
+        slots: [
+          { weekday: 'friday', time: '19:00' },
+          { weekday: 'friday', time: '21:00' },
+          ...(['saturday', 'sunday'] as const).flatMap((weekday) =>
+            ['11:00', '14:00', '17:00', '19:00', '21:00'].map((time) => ({ weekday, time })),
+          ),
+        ],
+      },
+    },
     queues: [
       {
         id: 'gctf_1v1',
